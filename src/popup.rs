@@ -89,7 +89,7 @@ pub enum Act {
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), DotColor(Option<u32>), PickDotColor, Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 按入口锚点打开插件自定义面板 */ PlugPanel(String, At), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, PickPlayer, ResetPlayer, Reload,
+    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 按入口锚点打开插件自定义面板 */ PlugPanel(String, At), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, PickPlayer, ResetPlayer, PickFont, AddApps, RemoveApp(String), BadgeMenu, BadgeSource(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -1956,7 +1956,7 @@ impl App {
             Kind::Tray => {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
                 let ic = tray::snap(|_| true);
-                let (show, rest) = self.cfg.tray_view(&ic);
+                let (show, rest) = if p.tab == 1 { self.cfg.tray_view(&ic) } else { self.visible_tray(&ic) };
                 // 没有顶栏、从 Dock 上打开的：全都列在这里，也就没有常驻不常驻
                 let all = self.dock_fill();
                 let edit = p.tab == 1 && !all;
@@ -2918,6 +2918,7 @@ impl App {
                     g.own_tab && g.viewport.has(m.0, m.1)
                 };
                 if own_blank { return self.run(Act::Group(crate::launcher::Do::BlankMenu)); }
+                return self.open_sub(vec![mi(t!("set.apps.add"), Act::AddApps)], x, y);
             }
         }
         let Some(a) = a else { return };
@@ -3615,6 +3616,22 @@ impl App {
                 if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
                 return self.flip(k);
             }
+            Act::BadgeMenu => {
+                let Some(p) = &self.pop else { return };
+                let r = p.hit().map(|i| p.hits[i].0).unwrap_or_default();
+                let at = At::Point((p.surf.x - self.screen.left) as f32 / self.scale + r.x,
+                    (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.);
+                let v = crate::caldav::sources().into_iter().filter(|s| s.enabled).map(|s| {
+                    let checked = s.id == self.cfg.badge_source;
+                    mi(&s.name, Act::BadgeSource(s.id)).check(checked)
+                }).collect::<Vec<_>>();
+                if v.is_empty() { return; }
+                return self.open_sub_at(v, at);
+            }
+            Act::BadgeSource(_) | Act::RemoveApp(_) => {
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                return self.setting(a);
+            }
             Act::Drop(k, opts) => {
                 let Some(cur) = self.cfg.pick(k).map(|p| *p.0 as usize) else { return };
                 let Some(p) = &self.pop else { return };
@@ -3789,11 +3806,17 @@ impl App {
                 self.save_cfg();
                 return self.draw_prefs();
             }
-            Act::PickManager | Act::PickPlayer => {
-                let (what, key) = if matches!(a, Act::PickPlayer) { ("idle-player", crate::helper::PLAYER) } else { ("task-manager", crate::helper::MANAGER) };
+            Act::PickManager | Act::PickPlayer | Act::PickFont | Act::AddApps => {
+                let (what, key) = match a {
+                    Act::PickPlayer => ("idle-player", crate::helper::PLAYER),
+                    Act::PickFont => ("font", crate::helper::FONT),
+                    Act::AddApps => ("custom-apps", crate::helper::APPS),
+                    _ => ("task-manager", crate::helper::MANAGER),
+                };
+                let current = if key == crate::helper::FONT { self.cfg.custom_font.clone() } else { String::new() };
                 let ui = self.ctl.0 as isize;
                 std::thread::spawn(move || {
-                    let Some(path) = crate::helper::ask(&["--pick", what]) else { return };
+                    let Some(path) = crate::helper::ask(&["--pick", what, &current]) else { return };
                     PICKED.lock().unwrap().push((key.into(), path));
                     unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
                 });
@@ -4032,7 +4055,7 @@ impl App {
                         if self.cfg.groups.iter().any(|g| g.fold) { m.push(go(t!("group.unfold.all"), Do::FoldAll(false))); }
                     }
                 }
-                m.extend([sep(), go(t!("group.new"), Do::New(String::new()))]);
+                m.extend([sep(), go(t!("group.new"), Do::New(String::new())), mi(t!("set.apps.add"), Act::AddApps)]);
                 return open_menu(self, m);
             }
             Do::OpenFolder(n) => {

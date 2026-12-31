@@ -151,7 +151,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, cal_badges = false, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
     }
@@ -160,7 +160,7 @@ opts! {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
         divider_width = 13.0, 4.0, 64.0; dock_visible = 100.0, 30.0, 100.0;
         bar_reveal_ms = 200.0, 0.0, 1000.0;
-        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
+        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 100.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
@@ -173,7 +173,7 @@ opts! {
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
-        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
+        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 6;
         lang = 0, crate::lang::OPTIONS.len() as u8; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3; isle_shot_secs = 0, 6;
@@ -309,6 +309,9 @@ pub struct Config {
     pub task_manager: String,
     /// 专辑封面在没有播放时打开的本地程序。由用户选择，不接受插件脚本指定的路径。
     pub idle_player: String,
+    pub custom_font: String,
+    pub custom_apps: Vec<String>,
+    pub badge_source: String,
     /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
     pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
@@ -387,19 +390,30 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), custom_font: String::new(), custom_apps: vec![], badge_source: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
-pub fn local_exe_path(path: &str) -> bool {
+pub fn valid_font(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control) && name.encode_utf16().count() < 32
+}
+
+pub fn local_exe_path(path: &str) -> bool { local_program(path, &["exe"]) }
+
+fn local_program(path: &str, extensions: &[&str]) -> bool {
     let p = std::path::Path::new(path);
     matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
-        && p.is_absolute() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && p.is_absolute() && p.extension().is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
         && !path.contains(['"', '\n', '\r', '\0'])
 }
 
 impl Config {
+    pub fn add_custom_app(&mut self, path: &str) {
+        if local_program(path, &["exe", "lnk"]) && !self.custom_apps.iter().any(|t| t.eq_ignore_ascii_case(path)) {
+            self.custom_apps.push(path.into());
+        }
+    }
     pub fn bin_visible(&self) -> bool { self.show_bin || self.pins.iter().any(|p| p.target == crate::drop::BIN) }
 
     pub fn task_manager_target(&self) -> &str {
@@ -513,6 +527,9 @@ impl Config {
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
                 "task_manager" if local_exe_path(v) => c.task_manager = v.into(),
+                "custom_font" if valid_font(v) => c.custom_font = v.into(),
+                "custom_app" => { c.add_custom_app(v); }
+                "badge_source" if !v.chars().any(char::is_control) => c.badge_source = v.into(),
                 "idle_player" if local_exe_path(v) => c.idle_player = v.into(),
                 "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
@@ -575,6 +592,9 @@ impl Config {
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
         if !self.task_manager.is_empty() { s += &format!("task_manager={}\n", self.task_manager); }
+        if !self.custom_font.is_empty() { s += &format!("custom_font={}\n", self.custom_font); }
+        if !self.badge_source.is_empty() { s += &format!("badge_source={}\n", self.badge_source); }
+        for path in &self.custom_apps { s += &format!("custom_app={path}\n"); }
         if !self.idle_player.is_empty() { s += &format!("idle_player={}\n", self.idle_player); }
         if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
@@ -919,6 +939,16 @@ mod tests {
         let saved = Config::parse(&c.text());
         assert!(saved.preview_feishu && !saved.preview_dingtalk);
         assert!(!look_ok("preview_feishu", "1") && !look_ok("preview_dingtalk", "1"));
+    }
+    #[test]
+    fn custom_apps_font_and_calendar_round_trip() {
+        let c = Config::parse("custom_app=C:\\Games\\App.exe\ncustom_app=c:\\games\\app.EXE\ncustom_app=D:\\工具.lnk\ncustom_app=C:\\x.bat\ncustom_app=relative.exe\nfont=5\ncustom_font=Test 字体\ncal_badges=1\nbadge_source=holidays");
+        let saved = Config::parse(&c.text());
+        assert_eq!(saved.custom_apps, [r"C:\Games\App.exe", r"D:\工具.lnk"]);
+        assert_eq!(saved.font, 5);
+        assert_eq!(saved.custom_font, "Test 字体");
+        assert!(saved.cal_badges && !Config::default().cal_badges);
+        assert_eq!(saved.badge_source, "holidays");
     }
     #[test]
     fn genie_and_tray_options_round_trip() {

@@ -150,6 +150,10 @@ struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, b
 /// 前 OLD 套的数值不要改：有人正用着。后面几套各有各的轮廓，不带配色
 #[cfg(test)]
 const OLD: usize = 15;
+fn material_alpha(style: u8) -> f32 {
+    match style { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 }
+}
+
 const fn fresh(name: &'static str, note: &'static str, (style, alpha): (u8, f32), radius: f32, bar: (u8, f32), float: (f32, f32), finish: u8) -> Preset {
     Preset { name, note, style, alpha, blur: 1.0, radius, margin: 0.0, bar, tile: true, look: 0, pill: 0, pal: 0, finish, float: Some(float) }
 }
@@ -1559,6 +1563,8 @@ impl App {
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
+            let custom = self.cfg.font == 5 && !self.cfg.custom_font.is_empty();
+            r.choice_row(t!("set.font.custom"), if custom { &self.cfg.custom_font } else { t!("set.font.choose") }, custom, Act::PickFont);
             r.switch(t!("set.desk.ink"), t!("set.desk.ink.sub"), self.cfg.desk_ink, Act::Toggle("desk_ink"));
             r.pick(t!("set.win.btn"), "win_btn", &["macOS", "Windows"]);
             r.head(t!("set.ui"));
@@ -2130,6 +2136,18 @@ impl App {
         r.flip(t!("set.apps.junk"), "apps_junk");
         if !self.cfg.hidden.is_empty() { let fg = r.g.fg(); r.btns(vec![(&t!("set.apps.unhide", self.cfg.hidden.len()), fg, Act::AppsUnhide)]); }
         r.note(t!("set.apps.note"));
+        r.head(t!("set.apps.custom"));
+        for path in &self.cfg.custom_apps {
+            r.row();
+            let file = crate::launcher::Item::file(path);
+            r.seen(&file.name, path);
+            let w = (r.e() - r.x() - 108.).max(0.);
+            r.g.text(&file.name, R::new(r.x(), r.y + 3., w, 21.), LABEL_SIZE, false, Al::L, r.g.fg());
+            r.g.text(path, R::new(r.x(), r.y + 24., w, 17.), 11., false, Al::L, r.g.fg2());
+            r.btn(R::new(r.e() - 96., r.y + 9., 96., 27.), t!("set.apps.remove"), r.g.fg(), Act::RemoveApp(path.clone()));
+            r.y += 46.;
+        }
+        r.btns(vec![(t!("set.apps.add"), r.g.fg(), Act::AddApps)]);
     }
 
     /// 文件夹展开面板的实时效果预览：拖动图标大小、间距、圆角、背景透明度滑块时逐帧同步展示
@@ -2236,6 +2254,15 @@ impl App {
             r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
             r.switch(t!("set.cal_show"), t!("set.cal_show.sub"), self.cfg.cal_show, Act::Toggle("cal_show"));
             r.flip(t!("set.week_sun"), "week_sun");
+            r.flip(t!("set.cal.badges"), "cal_badges");
+            if self.cfg.cal_badges {
+                let sources = crate::caldav::sources();
+                let source = sources.iter().find(|s| s.enabled && s.id == self.cfg.badge_source);
+                if sources.iter().any(|s| s.enabled) {
+                    r.choice_row(t!("set.cal.source"), source.map_or(t!("set.cal.choose"), |s| s.name.as_str()), source.is_some(), Act::BadgeMenu);
+                }
+                r.note(t!("set.cal.badges.sub"));
+            }
             r.head(t!("cal.sec"));
             self.calendar_list(r);
             r.note(t!("cal.foot"));
@@ -3200,7 +3227,8 @@ impl App {
         let shown = x.fields_shown(|k| self.cfg.val(&x.id, k));
         let multi = |r: &mut Rows| r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
         let mut multi_shown = false;
-        for (fi, f) in x.fields.iter().enumerate() {
+        for (fi, root) in x.field_rows() {
+            let f = &x.fields[fi];
             if !shown.get(fi).copied().unwrap_or(false) { continue; }
             if f.isle_multi {
                 if !multi_shown {
@@ -3211,7 +3239,7 @@ impl App {
                 }
                 if !self.cfg.isle_multi { continue; }
             }
-            let parent = if f.isle_multi { Some(":isle_multi") } else { f.when.first().map(|(k, _)| k.as_str()) };
+            let parent = if f.isle_multi { Some(":isle_multi") } else { root.map(|i| x.fields[i].key.as_str()) };
             let is_sub = parent.is_some();
             if group_parent != parent {
                 flush_group(r, &mut group_parent, group_top, group_bot);
@@ -3260,6 +3288,7 @@ impl App {
                 r.sub = true;
                 r.switch(t!("set.isle.lyric.progress"), t!("set.isle.lyric.progress.sub"),
                     self.cfg.isle_lyric_progress, Act::Toggle("isle_lyric_progress"));
+                if is_sub { group_bot = r.y; }
             }
         }
         flush_group(r, &mut group_parent, group_top, group_bot);
@@ -4433,6 +4462,7 @@ impl App {
                             crate::config::log(&format!("日历：删除来源失败 {e}"));
                             return self.draw_prefs_now();
                         }
+                        if self.cfg.badge_source == id { self.cfg.badge_source.clear(); self.save_cfg(); }
                         crate::caldav::refresh(self.ctl.0 as isize);
                         if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.cal_auth = false; p.scroll = 0.0; }
                         self.calendar_timer();
@@ -4592,8 +4622,7 @@ impl App {
                 if k == "motion_style" { self.glide.put("motion-demo", 0.0); }
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
                 // 换材质时给一个合适的起始浓度，之后可再细调
-                let a = |s: u8| match s { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 };
-                if k == "style" { self.cfg.alpha = a(i); self.cfg.blur = 1.0; }
+                if k == "style" { self.cfg.alpha = material_alpha(i); self.cfg.blur = 1.0; }
                 let b = |s: u8| match s { LIQUID => 0.70, CLEAR => 0.45, SOLID => 1.0, _ => 0.80 };
                 if k == "panel_style" && i > 0 { self.cfg.panel_alpha = b(i - 1); }
                 if k == "apps_view" { if let Some(p) = self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { (p.tab, p.scroll) = (0, 0.0); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
@@ -4603,7 +4632,7 @@ impl App {
                 }
                 if k == "apps_style" && i > 0 { self.cfg.apps_alpha = b(i - 1); }
                 if k == "switcher_style" && i > 0 { self.cfg.switcher_alpha = b(i - 1); }
-                if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
+                if k == "bar_style" && i > 0 { self.cfg.bar_alpha = material_alpha(i - 1); }
             }
             Act::SwitcherKey(on) => {
                 if self.cfg.alt_tab == on { return; }
@@ -4625,6 +4654,8 @@ impl App {
             Act::Layout(i) => { self.undo_look = None; if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
+            Act::RemoveApp(path) => self.cfg.custom_apps.retain(|p| p != &path),
+            Act::BadgeSource(id) => self.cfg.badge_source = id,
             Act::PickDotColor => {
                 let Some(owner) = self.prefs_mut().map(|p| p.surf.hwnd.0 as isize) else { return };
                 let ui = self.ctl.0 as isize;
@@ -4868,6 +4899,17 @@ mod tests {
         assert_eq!(Config::parse(&c.text()).zones, c.zones);
         c.flip_user();
         assert_eq!(c.zones[0], left);
+    }
+    #[test]
+    fn dock_margin_and_material_reset() {
+        assert_eq!(Config::parse("margin=140").margin, 100.0);
+        assert_eq!(Config::parse("margin=65").margin, 65.0);
+        for (style, expected) in [(FROST, 0.42), (LIQUID, 0.24), (CLEAR, 0.0), (SOLID, 1.0)] {
+            let mut o = Opts { style, bar_style: style + 1, ..Opts::default() };
+            onboarding::reset(&mut o, "alpha");
+            onboarding::reset(&mut o, "bar_alpha");
+            assert_eq!((o.alpha, o.bar_alpha), (expected, expected));
+        }
     }
     #[test]
     fn presets() {

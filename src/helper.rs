@@ -83,6 +83,26 @@ pub fn child(size: i32, tile: bool, list: bool) {
 type Slot = Arc<Mutex<(bool, Option<OwnedHandle>)>>;
 pub const MANAGER: &str = "#pick-task-manager";
 pub const PLAYER: &str = "#pick-idle-player";
+pub const FONT: &str = "#pick-font";
+pub const APPS: &str = "#pick-custom-apps";
+
+pub fn pick_font(current: &str) {
+    use windows::Win32::Graphics::Gdi::LOGFONTW;
+    use windows::Win32::UI::Controls::Dialogs::*;
+    let mut font = LOGFONTW::default();
+    let mut flags = CF_SCREENFONTS | CF_FORCEFONTEXIST | CF_NOVERTFONTS | CF_NOSIZESEL | CF_NOSTYLESEL;
+    if crate::config::valid_font(current) {
+        for (to, ch) in font.lfFaceName.iter_mut().zip(current.encode_utf16()) { *to = ch; }
+        flags |= CF_INITTOLOGFONTSTRUCT;
+    }
+    let mut dialog = CHOOSEFONTW {
+        lStructSize: size_of::<CHOOSEFONTW>() as u32, lpLogFont: &mut font, Flags: flags, ..Default::default()
+    };
+    if unsafe { ChooseFontW(&mut dialog) }.as_bool() {
+        let n = font.lfFaceName.iter().position(|&c| c == 0).unwrap_or(font.lfFaceName.len());
+        print!("{}", String::from_utf16_lossy(&font.lfFaceName[..n]));
+    }
+}
 /// 选择程序或图标文件的子进程：文件对话框会把 Shell 和扩展加载进来，用完即退出。结果写到标准输出
 pub fn pick_file(program_title: Option<&str>) {
     use windows::core::{PCWSTR, PWSTR};
@@ -128,7 +148,7 @@ pub fn pick_backup(save: bool) {
     }
 }
 /// 选择要放进分组的文件或文件夹，可以多选；每行输出一个
-pub fn pick_many(dir: bool) {
+pub fn pick_many(dir: bool, apps: bool) {
     use windows::core::HSTRING;
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
@@ -139,7 +159,12 @@ pub fn pick_many(dir: bool) {
             // 选中快捷方式时要它本身，不要它指向的文件
             let o = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_NODEREFERENCELINKS;
             d.SetOptions(if dir { o | FOS_PICKFOLDERS } else { o })?;
-            d.SetTitle(&HSTRING::from(t!("group.pick")))?;
+            if apps {
+                use windows::core::w;
+                use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("*.exe, *.lnk"), pszSpec: w!("*.exe;*.lnk") }])?;
+            }
+            d.SetTitle(&HSTRING::from(if apps { t!("set.apps.add") } else { t!("group.pick") }))?;
             d.Show(None)?;
             let v = d.GetResults()?;
             (0..v.GetCount()?).map(|i| { let p = v.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?; let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); Ok(s) }).collect()

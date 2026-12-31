@@ -352,6 +352,44 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: Option<[f32; 3]>) -> [(f32, u
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
 }
 
+// 常驻和系统提升的图标可超过自动上限。先按实际宽度布局，若托盘被截断，
+// 给「更多」留出位置。只收起本屏放不下的项，不改常驻偏好和排序。
+fn arrange_tray(zones: &mut [Vec<Piece>; 3], x0: f32, x1: f32, space: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
+    let layout = |rows: &[Vec<Piece>; 3]| {
+        let ws: [Vec<f32>; 3] = std::array::from_fn(|z| rows[z].iter().map(|p| p.w).collect());
+        arrange([&ws[0], &ws[1], &ws[2]], x0, x1, space)
+    };
+    let pos = layout(zones);
+    let tray = |p: &Piece| matches!(p.hit, Hit::Tray(..) | Hit::More);
+    for (z, &(_, from, to)) in pos.iter().enumerate() {
+        let row = &mut zones[z];
+        if !row[..from].iter().chain(&row[to..]).any(tray) { continue; }
+        let mut at = row.iter().position(tray).unwrap();
+        let mut room: f32 = row[from..to].iter().filter(|p| tray(p) || matches!(p.d, D::TraySpace)).map(|p| p.w).sum();
+        // 左侧和中间区域尾部的时钟等也需要预留空间。
+        if z != 2 {
+            room -= row[to..].iter().filter(|p| !tray(p) && !matches!(p.d, D::TraySpace)).map(|p| p.w).sum::<f32>();
+        }
+        // 极窄时该区没有完整的托盘格子，把入口挪到优先保留的一端。
+        if room < 24.0 {
+            row.retain(|p| !tray(p) && !matches!(p.d, D::TraySpace));
+            at = if z == 2 { row.len() } else { 0 };
+        } else {
+            room -= 24.0;
+            row.retain(|p| {
+                if matches!(p.hit, Hit::Tray(..)) {
+                    if room < p.w { return false; }
+                    room -= p.w;
+                    true
+                } else { p.hit != Hit::More && !matches!(p.d, D::TraySpace) }
+            });
+        }
+        row.insert(at.min(row.len()), Piece { w: 24.0, hit: Hit::More, d: D::Glyph(0xE70D) });
+        return layout(zones);
+    }
+    pos
+}
+
 /// 叠成两行时的字号：两行都要放进顶栏
 // 测量和绘制必须用相同字号，双行给上下两行各留出行距。
 fn plugin_font(size: Option<f32>, bar: f32, height: f32, stacked: bool) -> f32 {
@@ -665,8 +703,7 @@ impl App {
         let mut eq = None;
         let mut slot_right: Option<i32> = None;
         let away = self.away();
-        let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
-        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, space);
+        let pos = arrange_tray(&mut zones, plate.x + pad, plate.x + plate.w - pad, space);
         let cards = if c.float_islands {
             let cards = floating::plates(&zones, &pos, plate);
             self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur);
@@ -1333,13 +1370,25 @@ impl App {
         else { self.pop.as_ref().filter(|p| p.surf.hwnd.0 as isize == h).map(|p| (p.surf.x + x, p.surf.y + y)) }
     }
 
+    /// 使用上次真正画出的图标来分配面板和拖动位置。图标数组在刷新时可能重排。
+    pub(crate) fn visible_tray(&self, icons: &[tray::Icon]) -> (Vec<usize>, Vec<usize>) {
+        let (mut show, mut rest) = self.cfg.tray_view(icons);
+        if !self.dock_fill() && self.bar.hits.iter().any(|(_, h)| *h == Hit::More) {
+            show.retain(|&i| {
+                let icon = &icons[i];
+                if self.bar.hits.iter().any(|(_, h)| *h == Hit::Tray(icon.hwnd, icon.uid)) { true }
+                else { rest.push(i); false }
+            });
+        }
+        (show, rest)
+    }
     fn tray_drop_at(&self, d: &TrayDrag, sx: i32, sy: i32) -> (TrayDrop, bool) {
         let s = self.scale;
         if let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Tray) && p.tab == 0) {
             let (px, py) = ((sx - p.surf.x) as f32 / s, (sy - p.surf.y) as f32 / s);
             let (pw, ph) = (p.surf.w as f32 / s - 2.0 * M, p.surf.h as f32 / s - 2.0 * M);
             let ic = tray::snap(|_| true);
-            let (_, rest) = self.cfg.tray_view(&ic);
+            let (_, rest) = self.visible_tray(&ic);
             let peers = rest.iter().filter(|&&i| (ic[i].hwnd, ic[i].uid) != (d.hwnd, d.uid)).count();
             if let Some(idx) = tray_drop_pop(px, py, pw, ph, peers, d.from == TrayFrom::Bar) {
                 return (TrayDrop::Pop(idx), false);
@@ -1473,7 +1522,7 @@ impl App {
         let ic = tray::snap(|_| true);
         if let Some(live) = ic.iter().find(|i| (i.hwnd, i.uid) == (d.hwnd, d.uid)) {
             let key = self.cfg.tray_key(live, &ic);
-            let (bar_vis, pop_vis) = self.cfg.tray_view(&ic);
+            let (bar_vis, pop_vis) = self.visible_tray(&ic);
             let peers = |v: &[usize]| -> Vec<String> {
                 v.iter().filter(|&&i| (ic[i].hwnd, ic[i].uid) != (d.hwnd, d.uid)).map(|&i| self.cfg.tray_key(&ic[i], &ic)).collect()
             };
@@ -1499,7 +1548,7 @@ impl App {
                 _ => {}
             }
         }
-        let (_, rest_after) = self.cfg.tray_view(&ic);
+        let (_, rest_after) = self.visible_tray(&ic);
         if d.opened || (rest_after.is_empty() && matches!(self.pop, Some(Popup { kind: Kind::Tray, tab: 0, .. }))) {
             self.close_pop();
         }
@@ -1779,7 +1828,7 @@ mod tests {
         assert_eq!((spread(4, 3, true), spread(1, 9, true)), (vec![-7.0, 0.0, 7.0], vec![-7.0, 0.0, 7.0]));
         assert_eq!((spread(2, 5, true), spread(3, 5, true), spread(1, 5, false)), (vec![0.0], vec![0.0], vec![0.0]));
     }
-    use super::{arrange, balance, island_space, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use super::{arrange, arrange_tray, balance, island_space, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
     #[test]
     fn sensor_reserves_only_the_top_right_corner() {
@@ -1827,6 +1876,23 @@ mod tests {
         assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, None)[2], (300.0, 1, 3));
         // 有灵动岛：空位始终在正中，右侧放不下的舍弃，左侧也不越过
         assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, Some([400., 200., 400.])), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+    }
+    #[test]
+    fn tray_reserves_more_before_clipping_pinned_icons() {
+        for z in [0, 1, 2] {
+            for already_more in [true, false] {
+                let mut zones: [Vec<Piece>; 3] = Default::default();
+                let row = &mut zones[z];
+                if already_more { row.push(Piece { w: 24., hit: Hit::More, d: D::Glyph(0xE70D) }); }
+                for i in 0..24 { row.push(Piece { w: 27., hit: Hit::Tray(1, i), d: D::Tray(i as usize) }); }
+                row.push(Piece { w: 80., hit: Hit::Clock, d: D::Gap });
+                let (_, a, b) = arrange_tray(&mut zones, 0., 440., None)[z];
+                let visible = &zones[z][a..b];
+                assert_eq!(visible.iter().filter(|p| p.hit == Hit::More).count(), 1);
+                assert!(visible.iter().any(|p| matches!(p.hit, Hit::Tray(..))));
+                assert!(visible.iter().any(|p| p.hit == Hit::Clock));
+            }
+        }
     }
     #[test]
     fn shifted_island_reserves_only_the_intersection() {

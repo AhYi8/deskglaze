@@ -923,7 +923,7 @@ pub(crate) fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) 
     (g.edge, g.shadow, g.cast) = (c.edge, c.shadow, crate::gfx::cast(c.shadow_dist, c.shadow_angle));
     crate::wall::set_power(c.lens_power);
     g.finish.set(c.finish);
-    g.set_font(c.font);
+    g.set_font(c.font, &c.custom_font);
     fx::SPEED.store((c.rate() * 100.0) as u32, SeqCst);
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
@@ -1724,7 +1724,7 @@ impl App {
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
         );
-        if layer_look(&n) != layer_look(old) { self.layer_redraw(); }
+        if layer_look(&n) != layer_look(old) || n.custom_font != old.custom_font { self.layer_redraw(); }
         if glass != self.g.has_glass() {
             self.tray_drag_cancel();
             self.toast = None;
@@ -3655,6 +3655,18 @@ impl App {
                 for (k, f) in v {
                     if k == crate::settings::DOT_PICKER {
                         if let Ok(color) = f.parse::<u32>() { self.setting(Act::DotColor(Some(color))); }
+                    } else if k == crate::helper::FONT && crate::config::valid_font(&f) {
+                        let old = self.cfg.clone();
+                        self.cfg.custom_font = f;
+                        self.cfg.font = 5;
+                        self.apply(&old);
+                    } else if k == crate::helper::APPS {
+                        let old = self.cfg.clone();
+                        for path in f.lines() {
+                            self.cfg.add_custom_app(path);
+                            self.cfg.hidden.retain(|t| !t.eq_ignore_ascii_case(path));
+                        }
+                        self.apply(&old);
                     } else if k == crate::helper::MANAGER || k == crate::helper::PLAYER {
                         if crate::config::local_exe_path(&f) {
                             if k == crate::helper::PLAYER { self.cfg.idle_player = f; self.dirty_docks(); }
