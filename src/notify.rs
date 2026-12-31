@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForeg
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, /** 代记提醒的来源进程，系统通知等未知来源为 0 */ pub pid: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
-pub enum Cmd { Sync, /** 通知库变了，看看通知有没有变 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
+pub enum Cmd { Sync, /** 先查通知库索引头，必要时同步 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
@@ -132,7 +132,8 @@ pub fn clear_disabled_previews(cfg: &crate::config::Opts) {
 }
 
 static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
+static TX: OnceLock<Sender<Cmd>> = OnceLock::new();
+static CHECK_QUEUED: AtomicBool = AtomicBool::new(false);
 
 pub fn allowed() -> bool { ALLOWED.load(std::sync::atomic::Ordering::Relaxed) }
 /// 离屏自检用编造的通知时打开：真实的通知不再读进来，点了、清了也不会动到系统里的
@@ -155,7 +156,7 @@ pub fn send(c: Cmd) {
         }
         return;
     }
-    if let Some(t) = TX.get() { let _ = t.lock().unwrap().send(c); }
+    if let Some(t) = TX.get() { let _ = t.send(c); }
 }
 
 /// 弹过的（横幅或灵动岛），新的在前：很多应用的通知弹完就被系统收走，留着才能回看。只在内存里，主人点过、清掉的不留
@@ -244,36 +245,40 @@ fn merge(list: Vec<Note>, shown: Vec<Note>, skip: impl Fn(&Note) -> bool) -> Vec
     v
 }
 
-/// 通知库的索引头（48 字节，只含变更计数，不含通知内容）变了就同步一次。
-/// 目录监听不可用：系统会延迟更新内存映射文件的时间戳。由界面线程现有的每秒定时器调用。
+/// 界面线程每秒只投递一次检查。通知线程忙时，至多留一项待处理，不合并用户操作。
 pub fn poll() {
+    if !allowed() || faked() { return; }
+    if let Some(tx) = TX.get() { queue_check(tx, &CHECK_QUEUED); }
+}
+fn queue_check(tx: &Sender<Cmd>, queued: &AtomicBool) {
+    if !queued.swap(true, Relaxed) && tx.send(Cmd::Check).is_err() { queued.store(false, Relaxed); }
+}
+/// 目录监听不可靠，系统会延迟更新内存映射文件的时间戳。只在通知线程读变更计数。
+fn index_header() -> Option<[u8; 48]> {
     use std::io::Read;
-    static LAST: Mutex<([u8; 48], Pace)> = Mutex::new(([0; 48], Pace { want: 0, sent: None, moved: None }));
-    if !allowed() { return; }
     static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
     let p = PATH.get_or_init(|| std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm"));
     let mut b = [0u8; 48];
-    if std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_err() { return; }
-    let mut l = LAST.lock().unwrap();
-    let changed = l.0 != b;
-    l.0 = b;
-    if l.1.step(changed, &IDLE, Instant::now()) { send(Cmd::Check); }
+    std::fs::File::open(p).ok()?.read_exact(&mut b).ok()?;
+    Some(b)
 }
-/// 连着几次同步都没发现通知有变化。有变化就清零
-static IDLE: AtomicU32 = AtomicU32::new(0);
 /// 通知库一直在变、通知却没变（系统或别的应用在反复写库，也可能是我们的读取引起的）时，同步越来越稀，免得跟着空转
-struct Pace { /** 还要同步几次 */ want: u8, sent: Option<Instant>, /** 库上次变化 */ moved: Option<Instant> }
+#[derive(Default)]
+struct Pace { idle: u32, /** 还要同步几次 */ want: u8, sent: Option<Instant>, /** 库上次变化 */ moved: Option<Instant> }
 impl Pace {
+    fn observed(&mut self, same: bool, check: bool) {
+        if !same { self.idle = 0; } else if check { self.idle = self.idle.saturating_add(1); }
+    }
     fn gap(idle: u32) -> Duration { Duration::from_secs(match idle { 0..=5 => 0, n => (1u64 << (n - 5).min(5)).min(30) }) }
-    fn step(&mut self, changed: bool, idle: &AtomicU32, now: Instant) -> bool {
-        let mut gap = Self::gap(idle.load(Relaxed));
+    fn step(&mut self, changed: bool, now: Instant) -> bool {
+        let mut gap = Self::gap(self.idle);
         if changed {
             // 变化后下一秒再补一次，避免计数先于通知可读
             self.want = 2;
             self.moved = Some(now);
         } else if self.moved.is_none_or(|t| now - t > gap + Duration::from_secs(5)) {
             // 隔了比同步间隔还久都没再变：消停了，恢复随到随读
-            idle.store(0, Relaxed);
+            self.idle = 0;
             gap = Duration::ZERO;
         }
         if self.want == 0 || self.sent.is_some_and(|t| now - t < gap) { return false; }
@@ -959,7 +964,7 @@ fn mark_payload_results(asked: &mut HashMap<u32, u8>, queried: &[u32], found_ids
 
 pub fn start(ui: HWND) {
     let (tx, rx) = channel();
-    if TX.set(Mutex::new(tx)).is_err() { return; }
+    if TX.set(tx).is_err() { return; }
     let ui = ui.0 as isize;
     let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
@@ -975,17 +980,24 @@ pub fn start(ui: HWND) {
         // 系统横幅现在是不是由我们关着；已经确认处理过横幅设置的应用；每条通知读取正文的尝试状态
         let (mut quiet, mut known, mut asked): (bool, HashSet<String>, HashMap<u32, u8>) = (false, HashSet::new(), HashMap::new());
         let mut sq: Option<Option<Sq>> = None;
-        let mut cmd = Some(Cmd::Sync);
-        loop {
+        let (mut header, mut pace) = ([0u8; 48], Pace::default());
+        for cmd in std::iter::once(Cmd::Sync).chain(rx) {
             let mut recheck_banners = false;
-            let check = matches!(cmd, Some(Cmd::Check));
-            match cmd.take() {
-                Some(Cmd::Ask) => {
+            let check = matches!(cmd, Cmd::Check);
+            match cmd {
+                Cmd::Check => {
+                    CHECK_QUEUED.store(false, Relaxed);
+                    if !allowed() || faked() { continue; }
+                    let Some(next) = index_header() else { continue };
+                    let changed = std::mem::replace(&mut header, next) != next;
+                    if !pace.step(changed, Instant::now()) { continue; }
+                }
+                Cmd::Ask => {
                     let ok = l.RequestAccessAsync().and_then(|o| o.join()).ok() == Some(UserNotificationListenerAccessStatus::Allowed);
                     if !ok { crate::tasks::launch("ms-settings:privacy-notifications", ""); }
                 }
-                Some(Cmd::Quiet) => { recheck_banners = true; }
-                Some(c @ (Cmd::Remove(_) | Cmd::RemoveMany(_) | Cmd::Clear)) => {
+                Cmd::Quiet => { recheck_banners = true; }
+                c @ (Cmd::Remove(_) | Cmd::RemoveMany(_) | Cmd::Clear) => {
                     let ids: Vec<u32> = match c {
                         Cmd::Remove(id) => vec![id],
                         Cmd::RemoveMany(v) => v,
@@ -1081,8 +1093,8 @@ pub fn start(ui: HWND) {
                     }
                     seen = next;
                     first = false;
-                    if !same { IDLE.store(0, Relaxed); } else if check { IDLE.fetch_add(1, Relaxed); }
-                    if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
+                    pace.observed(same, check);
+                    if same { continue; }
                 }
             } else {
                 was = None;
@@ -1097,7 +1109,6 @@ pub fn start(ui: HWND) {
                 if !faked() { *list = all; }
             }
             tell();
-            match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }
         }
     });
 }
@@ -1205,13 +1216,32 @@ mod tests {
         assert_eq!(ids(merge((0..9).map(|i| n(i, "a", &i.to_string(), i as i64)).collect(), vec![], |_| false)), [8, 7, 6, 5, 4]);
     }
 
+    #[test]
+    fn pending_index_checks_coalesce_without_losing_commands() {
+        let (tx, rx) = channel();
+        let queued = AtomicBool::new(false);
+        queue_check(&tx, &queued);
+        tx.send(Cmd::Remove(42)).unwrap();
+        for _ in 0..120 { queue_check(&tx, &queued); }
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Check)));
+        queued.store(false, Relaxed);
+        queue_check(&tx, &queued);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Remove(42))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Check)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        drop(rx);
+        queued.store(false, Relaxed);
+        queue_check(&tx, &queued);
+        assert!(!queued.load(Relaxed));
+    }
+
     /// 每秒检查一次，跑 secs 秒，moves 说这一秒库有没有变。返回同步的时刻
     fn paced(secs: u64, useful: bool, moves: impl Fn(u64, &[u64]) -> bool) -> Vec<u64> {
-        let (mut p, idle, t0, mut at) = (Pace { want: 0, sent: None, moved: None }, AtomicU32::new(0), Instant::now(), vec![]);
+        let (mut p, t0, mut at) = (Pace::default(), Instant::now(), vec![]);
         for s in 0..secs {
-            if p.step(moves(s, &at), &idle, t0 + Duration::from_secs(s)) {
+            if p.step(moves(s, &at), t0 + Duration::from_secs(s)) {
                 at.push(s);
-                if useful { idle.store(0, Relaxed); } else { idle.fetch_add(1, Relaxed); }
+                p.observed(!useful, true);
             }
         }
         at
@@ -1271,7 +1301,7 @@ mod tests {
     pub static ASKED: AtomicU32 = AtomicU32::new(0);
     /// 通知中心里先留几条通知再手动运行：反复同步 8 秒，通知没变就不该再向系统取。期间可以增减通知，看列表跟不跟得上
     #[test]
-    #[ignore]
+    #[ignore = "需要系统通知访问权限和通知中心中的真实通知，持续同步 8 秒"]
     fn sync_many_times() {
         start(HWND::default());
         std::thread::sleep(Duration::from_millis(500));
@@ -1355,7 +1385,7 @@ mod tests {
 
     /// 动真实的系统设置：关掉所有应用的系统横幅再还原，前后必须一模一样。手动运行
     #[test]
-    #[ignore]
+    #[ignore = "会暂时修改本机所有应用的通知横幅设置，仅限手动验证"]
     fn banners_round_trip() {
         assert!(!mine_file().exists(), "有上次留下的记录，先运行 deskglaze --restore");
         let snap = || apps().into_iter().map(|a| { let v = banner(&a); (a, v) }).collect::<Vec<_>>();
@@ -1381,7 +1411,7 @@ mod tests {
 
     /// 从真实的通知库里取链接。先发一条带协议链接的通知，再手动运行
     #[test]
-    #[ignore]
+    #[ignore = "需要系统通知访问权限和一条包含指定协议链接的测试通知"]
     fn real_links() {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         let l = UserNotificationListener::Current().unwrap();
@@ -1417,7 +1447,7 @@ mod tests {
     }
     /// 读本机商店应用的清单，只读不启动。手动运行
     #[test]
-    #[ignore]
+    #[ignore = "依赖本机已安装的 Microsoft Store 记事本及其应用清单"]
     fn packed_real() {
         for a in ["Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe!App", "No.Such_8wekyb3d8bbwe!App"] {
             println!("{a} {:?}", packed(a));

@@ -70,14 +70,24 @@ fn topmost(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & W
 /// 这块屏上最靠前的最大化窗口；再后面的都被它挡着。
 /// 展开动画还没播到头的不算：真窗口透明着，缩略图却照样不透明，这时就盖的话，窗口还没到，先冒出一条线。
 /// 等它露出来时 fx 会来通知（NOTE_SEAM）；在那之前接着给它后面的那个盖
-fn front(mon: isize) -> Option<HWND> {
+fn fronts(mons: &mut [(isize, bool, Option<HWND>)]) {
+    if mons.is_empty() { return; }
+    let mut left = mons.len();
     let mut h = unsafe { GetTopWindow(None) }.ok();
     while let Some(w) = h {
         let big = unsafe { IsZoomed(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && !crate::fx::is_faded(w);
-        if big && crate::view::mon_of(w.0 as isize) == mon && crate::tasks::cloaked(w) == 0 { return Some(w); }
+        if big {
+            let mon = crate::view::mon_of(w.0 as isize);
+            if let Some((_, _, found)) = mons.iter_mut().find(|m| m.0 == mon && m.2.is_none()) {
+                if crate::tasks::cloaked(w) == 0 {
+                    *found = Some(w);
+                    left -= 1;
+                    if left == 0 { break; }
+                }
+            }
+        }
         h = unsafe { GetWindow(w, GW_HWNDNEXT) }.ok();
     }
-    None
 }
 
 struct Seam { mon: isize, low: bool, win: isize, hwnd: HWND, thumb: isize, at: RECT, from: RECT, fallback: bool }
@@ -282,14 +292,16 @@ fn schedule_async_retry(posted: &Cell<bool>, notify: impl FnOnce() -> bool) -> b
 fn refresh() {
     for i in 0..4 {
         follow();
-        let mons = MONS.with(|m| m.borrow().clone());
+        let mut mons: Vec<_> = MONS.with(|m| m.borrow().iter().map(|&(mon, top)| (mon, top, None)).collect());
         // 建、挪窗口时系统可能又送来事件：先记下待补刷，退出借用后再跑一轮，避免丢掉 Win+D 最小化通知
         let busy = SEAMS.with(|s| {
             let Ok(mut v) = s.try_borrow_mut() else { AGAIN.set(true); return true; };
             AGAIN.set(false);
             v.retain(|s| mons.iter().any(|m| m.0 == s.mon && (m.1 || s.low)));
-            for (m, top) in mons {
-                let win = front(m).filter(|h| !topmost(*h));
+            // 一轮补刷只遍历一次 Z 序。最前方的最大化窗口置顶时，这块屏仍不盖缝。
+            fronts(&mut mons);
+            for (m, top, win) in mons {
+                let win = win.filter(|h| !topmost(*h));
                 for low in [false, true] {
                     let want = win.filter(|_| low || top).and_then(|h| gap_of(h, low).map(|g| (h, g)));
                     v.retain(|s| s.mon != m || s.low != low || want.is_some_and(|w| w.0 == hw(s.win)));
@@ -479,7 +491,7 @@ mod tests {
     }
 
     /// 真的建一个最大化的窗口（会在屏幕上闪一下），只动自己的窗口：cargo test live_seam -- --ignored --nocapture
-    #[test] #[ignore]
+    #[test] #[ignore = "需要交互式桌面，创建并最大化真实测试窗口检查边缘像素"]
     fn live_seam() {
         use windows::Win32::Graphics::Gdi::*;
         use windows::Win32::UI::HiDpi::*;

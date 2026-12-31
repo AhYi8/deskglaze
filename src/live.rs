@@ -3,6 +3,7 @@
 //! 子进程是按不可信的对方来读的：长度有上限，字段逐个校验，没有权限的操作在这边再拦一次。
 use crate::panel::{self, El};
 use crate::plugin::Line;
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::collections::VecDeque;
@@ -66,29 +67,31 @@ pub(crate) struct Feed { q: Mutex<Rows>, bell: Condvar, lines: usize, bytes: usi
 pub(crate) enum Fed { New, /** 盖掉了还没处理的旧的 */ Over, /** 放不下 */ Full, /** 已经关了 */ Shut }
 impl Feed {
     pub(crate) fn new(lines: usize, bytes: usize) -> Feed { Feed { q: Default::default(), bell: Condvar::new(), lines, bytes } }
-    fn put(&self, q: &mut Rows, text: &str) -> Fed {
+    fn put(&self, q: &mut Rows, text: Cow<'_, str>) -> Fed {
         if q.shut { return Fed::Shut; }
-        let (id, key) = sort(text);
+        let (id, key) = sort(&text);
         // 越过点击、重新载入这些去改前面的，先后就乱了
         if let Some(old) = key.as_ref().and_then(|_| q.v.iter_mut().rev().filter(|r| r.id == id).take_while(|r| r.key.is_some()).find(|r| r.key == key)) {
             q.bytes = q.bytes - old.text.len() + text.len();
-            old.text = text.into();
+            old.text = text.into_owned();
             return Fed::Over;
         }
         // 空着的时候再长也收，不然它永远过不去
         if !q.v.is_empty() && (q.v.len() >= self.lines || q.bytes + text.len() > self.bytes) { return Fed::Full; }
         q.bytes += text.len();
-        q.v.push_back(Row { id: id.into(), key, text: text.into() });
+        q.v.push_back(Row { id: id.into(), key, text: text.into_owned() });
         self.bell.notify_all();
         Fed::New
     }
     /// 不等：放不下就说放不下
-    pub(crate) fn send(&self, text: &str) -> Fed { self.put(&mut self.q.lock().unwrap(), text) }
+    pub(crate) fn send(&self, text: &str) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Borrowed(text)) }
+    /// 宿主已经拼好了整条事件，队列接管这份字符串，更新旧事件也无需复制。
+    fn send_owned(&self, text: String) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Owned(text)) }
     /// 放不下就等到有空位
     pub(crate) fn wait(&self, text: &str) -> Fed {
         let mut q = self.q.lock().unwrap();
         loop {
-            match self.put(&mut q, text) { Fed::Full => q = self.bell.wait(q).unwrap(), r => return r }
+            match self.put(&mut q, Cow::Borrowed(text)) { Fed::Full => q = self.bell.wait(q).unwrap(), r => return r }
         }
     }
     pub(crate) fn next(&self) -> Option<String> {
@@ -565,7 +568,7 @@ fn cpu_job(c: &Child) -> Option<windows::Win32::Foundation::HANDLE> {
 impl Worker {
     fn send(&self, s: String) {
         let Some(t) = &self.tx else { return };
-        if t.feed.send(&s) != Fed::Full { return; }
+        if t.feed.send_owned(s) != Fed::Full { return; }
         #[cfg(not(test))]
         crate::config::log("插件进程一直不处理消息，重新启动它");
         t.feed.shut(true);
@@ -646,8 +649,8 @@ impl Worker {
         let msg = format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name));
         if name.starts_with('@') && name != "@reply" {
             if let Some(r) = self.tx.as_ref().and_then(|t|t.render.as_ref()) {
+                if name != "@layers" { r.feed.send_owned(msg); return; }
                 r.feed.send(&msg);
-                if name != "@layers" { return; }
             }
         }
         self.send(msg);
@@ -1169,6 +1172,19 @@ mod tests {
         let at = |id: &str, l: &str, what: &str, x: i32| ev(id, "layer", &format!("{{\"name\":{},\"type\":\"{what}\",\"x\":{x}}}", q(l)));
         let all = |f: &Feed| std::iter::from_fn(|| f.next()).collect::<Vec<_>>();
         let f = Feed::new(99, 1 << 20);
+        let first = ev("a", "spectrum.detail", "{\"seq\":1}");
+        let allocation = first.as_ptr();
+        assert_eq!(f.send_owned(first), Fed::New);
+        let queued = f.next().unwrap();
+        assert_eq!(queued.as_ptr(), allocation);
+        assert_eq!(f.send_owned(ev("a", "spectrum.detail", "{\"seq\":2}")), Fed::New);
+        let next = ev("a", "spectrum.detail", "{\"seq\":3000}");
+        let allocation = next.as_ptr();
+        assert_eq!(f.send_owned(next), Fed::Over);
+        let actual = f.next().unwrap();
+        assert_eq!(actual.as_ptr(), allocation);
+        assert_eq!(actual, ev("a", "spectrum.detail", "{\"seq\":3000}"));
+        assert_eq!(f.q.lock().unwrap().bytes, 0);
         let odd = "a\",\"type\":\"down";
         // 只留最新的位置；别的插件、别的图层各算各的，名字里有引号也分得清
         for x in 0..50 { f.send(&at("a", odd, "move", x)); f.send(&at("b", "p", "move", x)); f.send(&at("a", "p", "move", x)); }

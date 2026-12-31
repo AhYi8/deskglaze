@@ -5,14 +5,14 @@ use crate::popup::*;
 use crate::*;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::SystemInformation::*;
 
 /// 曲线保留的秒数
 const KEEP: usize = 60;
+const TOP: usize = 10;
 
 #[derive(Clone, Default)]
 pub struct Proc { pub name: String, pub cpu: f32, pub mem: u64, /** 主人自己开的那些进程，能从面板里结束 */ pub ids: Vec<crate::end::Proc> }
@@ -32,38 +32,69 @@ pub struct Snap {
     pub write: f64,
     /// (盘符, 已用, 总量)
     pub disks: Vec<(char, u64, u64)>,
-    pub procs: Vec<Proc>,
+    pub procs: Arc<[Proc]>,
+    top: [[usize; TOP]; 2],
     pub count: usize,
 }
-pub static SNAP: Mutex<Option<Snap>> = Mutex::new(None);
-/// 线程序号：加一即让旧线程退出；0 表示没有在采样
-static GEN: AtomicU32 = AtomicU32::new(0);
-/// 正在运行的采样：0 无 1 简要（控制中心）2 完整
-static MODE: AtomicU32 = AtomicU32::new(0);
+impl Snap {
+    /// 只在采样后选一次前十项。相等时保持原顺序，面板动画期间直接复用。
+    fn rank(&mut self) {
+        let mut order: Vec<_> = (0..self.procs.len()).collect();
+        let n = order.len().min(TOP);
+        for (tab, top) in self.top.iter_mut().enumerate() {
+            let cmp = |&a: &usize, &b: &usize| {
+                let (x, y) = (&self.procs[a], &self.procs[b]);
+                let mem = y.mem.cmp(&x.mem);
+                let by = if tab == 0 { y.cpu.total_cmp(&x.cpu).then(mem) } else { mem };
+                by.then(a.cmp(&b))
+            };
+            if order.len() > n { order.select_nth_unstable_by(n, cmp); }
+            order[..n].sort_unstable_by(cmp);
+            top[..n].copy_from_slice(&order[..n]);
+        }
+    }
+    fn ranked(&self, tab: usize) -> impl Iterator<Item = &Proc> {
+        self.top[usize::from(tab != 0)].iter().take(self.procs.len()).map(|&i| &self.procs[i])
+    }
+}
+pub static SNAP: Mutex<Option<Arc<Snap>>> = Mutex::new(None);
+/// UI 持有唯一发送端，切换模式或关闭时释放，立即唤醒等待中的旧线程。
+static RUN: Mutex<Option<(bool, mpsc::Sender<()>)>> = Mutex::new(None);
 
 /// full 为假时只看处理器和内存，给控制中心用
 pub fn start(ui: HWND, full: bool) {
-    let want = if full { 2 } else { 1 };
-    if MODE.swap(want, SeqCst) == want { return; }
-    let gen = GEN.fetch_add(1, SeqCst) + 1;
+    let mut run = RUN.lock().unwrap();
+    if run.as_ref().is_some_and(|(mode, _)| *mode == full) { return; }
+    *run = None;
     *SNAP.lock().unwrap() = None;
+    let (tx, stop) = mpsc::channel::<()>();
     let ui = ui.0 as isize;
-    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+    let worker = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        if stop.try_recv() != Err(mpsc::TryRecvError::Empty) { return; }
         let mut s = Sampler::new(full);
         s.read();
         // 占用率要两次采样才算得出，第一次间隔短一点
-        let mut ms = 250;
-        loop {
-            for _ in 0..ms / 50 { std::thread::sleep(std::time::Duration::from_millis(50)); if GEN.load(SeqCst) != gen { return; } }
-            ms = 1000;
+        let mut wait = Duration::from_millis(250);
+        while matches!(stop.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Timeout)) {
+            wait = Duration::from_secs(1);
             s.read();
-            if GEN.load(SeqCst) != gen { return; }
-            *SNAP.lock().unwrap() = Some(s.out.clone());
+            if full { s.out.rank(); }
+            let snapshot = Arc::new(s.out.clone());
+            {
+                let mut out = SNAP.lock().unwrap();
+                // 采样中途也可能已关闭或重开，不能覆盖新线程的快照。
+                if stop.try_recv() != Err(mpsc::TryRecvError::Empty) { return; }
+                *out = Some(snapshot);
+            }
             unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_MON), LPARAM(0)); }
         }
     });
+    if worker.is_ok() { *run = Some((full, tx)); }
 }
-pub fn stop() { if MODE.swap(0, SeqCst) != 0 { GEN.fetch_add(1, SeqCst); *SNAP.lock().unwrap() = None; } }
+pub fn stop() {
+    let mut run = RUN.lock().unwrap();
+    if run.take().is_some() { *SNAP.lock().unwrap() = None; }
+}
 
 #[link(name = "ntdll")]
 unsafe extern "system" { fn NtQuerySystemInformation(class: i32, buf: *mut c_void, len: u32, need: *mut u32) -> i32; }
@@ -327,7 +358,7 @@ impl app::App {
         // 占用最多的应用
         // 屏幕矮的话少列几个，保证下面的按钮还在屏幕里
         let tall = (self.screen.bottom - self.screen.top) as f32 / self.scale;
-        let rows = ((tall - 90.0 - y - 88.0) / 24.0).floor().clamp(6.0, 10.0);
+        let rows = ((tall - 90.0 - y - 88.0) / 24.0).floor().clamp(6.0, TOP as f32);
         let list = R::new(x0, y, cw, 34.0 + rows * 24.0 + 4.0);
         g.fill(list, g.soft(12.0), g.card());
         g.text(t!("monitor.top"), R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
@@ -339,10 +370,8 @@ impl app::App {
             g.text(t, q, 11.5, p.tab == i, Al::C, if p.tab == i { rgba(0xFFFFFF, 1.0) } else { fg });
             hits.push((q, Act::Tab(i)));
         }
-        let mut v: Vec<&Proc> = s.procs.iter().collect();
-        if p.tab == 0 { v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))); } else { v.sort_by(|a, b| b.mem.cmp(&a.mem)); }
         let turn = p.turn(g, &p.tab.to_string(), R { y: y + 32.0, h: list.h - 32.0, ..list });
-        for (i, q) in v.into_iter().take(rows as usize).enumerate() {
+        for (i, q) in s.ranked(p.tab).take(rows as usize).enumerate() {
             let r = R::new(list.x + 12.0, y + 34.0 + i as f32 * 24.0, cw - 24.0, 24.0);
             g.text(&q.name, R { w: r.w - 180.0, ..r }, 12.5, false, Al::L, fg);
             if !q.ids.is_empty() {
@@ -388,6 +417,25 @@ impl app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_monitor_rows_match_stable_sort_for_both_tabs() {
+        let mut snap = Snap::default();
+        for count in [0, 1, TOP, TOP + 1, 513, 6] {
+            snap.procs = (0..count).map(|i| Proc {
+                name: i.to_string(), cpu: (i % 5) as f32, mem: (i % 3) as u64, ids: vec![],
+            }).collect();
+            snap.rank();
+            let published = snap.clone();
+            assert!(Arc::ptr_eq(&published.procs, &snap.procs));
+            for tab in [0, 1] {
+                let mut reference: Vec<_> = snap.procs.iter().collect();
+                if tab == 0 { reference.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))); }
+                else { reference.sort_by(|a, b| b.mem.cmp(&a.mem)); }
+                assert!(published.ranked(tab).map(|p| &p.name).eq(reference.iter().take(TOP).map(|p| &p.name)));
+            }
+        }
+    }
+
     #[test]
     fn samples() {
         let mut s = Sampler::new(true);

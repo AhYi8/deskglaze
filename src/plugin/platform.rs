@@ -103,6 +103,7 @@ impl Host {
     pub fn spectrum_detail(&mut self, s: &crate::beat::Spectrum) {
         self.silent_seq = s.silent.then_some(s.seq);
         let now = std::time::Instant::now();
+        let mut messages = SpectrumMessages { frame: s, first: None, others: Vec::new() };
         for p in &mut self.list {
             let Some(r) = p.spectrum_request() else { continue };
             let state = p.state();
@@ -110,7 +111,7 @@ impl Host {
             // 切换订阅时，队列里可能还剩上一种分辨率的帧。
             if !s.silent && (s.bands.len() < r.bands as usize || r.wave && s.wave.is_empty()) { continue; }
             if !state.frame_due(now, r.fps, s.silent) { continue; }
-            self.live.event(&p.id, "spectrum.detail", &spectrum_message(s, r));
+            self.live.event(&p.id, "spectrum.detail", messages.get(r));
         }
     }
     /// 复用每秒的宿主时钟，切歌、暂停、跳转及首次订阅立即投递。
@@ -146,6 +147,26 @@ impl Instance {
         if now + Duration::from_millis(2) < due { return false; }
         self.spectrum_due = Some(if due + gap <= now { now + gap } else { due + gap });
         true
+    }
+}
+/// 同一帧按授权后的频带数和波形开关共享正文。帧率只影响各插件是否到期。
+/// 最常见的单种订阅不分配额外容器，下一帧不保留任何波形数据。
+type SpectrumBody = ((u16, bool), String);
+struct SpectrumMessages<'a> {
+    frame: &'a crate::beat::Spectrum,
+    first: Option<SpectrumBody>,
+    others: Vec<SpectrumBody>,
+}
+impl SpectrumMessages<'_> {
+    fn get(&mut self, req: crate::beat::SpecReq) -> &str {
+        let key = (req.bands, req.wave);
+        let first = self.first.get_or_insert_with(|| (key, spectrum_message(self.frame, req)));
+        if first.0 == key { return &first.1; }
+        let index = self.others.iter().position(|body| body.0 == key).unwrap_or_else(|| {
+            self.others.push((key, spectrum_message(self.frame, req)));
+            self.others.len() - 1
+        });
+        &self.others[index].1
     }
 }
 fn spectrum_message(s: &crate::beat::Spectrum, r: crate::beat::SpecReq) -> String {
@@ -542,6 +563,29 @@ mod tests {
         assert!(!p.watches("spectrum.detail"));
         p.ext.clear_live();
         assert!(p.spectrum_request().is_none());
+    }
+
+    #[test]
+    fn spectrum_shares_only_matching_authorized_shapes_in_one_frame() {
+        use crate::beat::{SpecReq, Spectrum};
+        let frame = Spectrum { seq: 9, bands: vec![0.25; 32], wave: vec![0.5, -0.5], ..Default::default() };
+        let mut messages = SpectrumMessages { frame: &frame, first: None, others: Vec::new() };
+        let full = SpecReq { bands: 32, fps: 60, wave: true };
+        let plain = SpecReq { wave: false, ..full };
+        let low = SpecReq { bands: 8, ..plain };
+        let first = messages.get(full).as_ptr();
+        assert_eq!(messages.get(SpecReq { fps: 24, ..full }).as_ptr(), first);
+        assert!(messages.others.is_empty());
+        let other = messages.get(plain).as_ptr();
+        for req in [low, full, plain] {
+            let body = messages.get(req);
+            assert_eq!(body, spectrum_message(&frame, req));
+            let parsed: V = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["bands"].as_array().unwrap().len(), req.bands as usize);
+            assert_eq!(parsed["wave"], if req.wave { json!([500, -500]) } else { json!([]) });
+        }
+        assert_eq!(messages.get(SpecReq { fps: 30, ..plain }).as_ptr(), other);
+        assert_eq!(messages.others.len(), 2);
     }
 
     #[test]
