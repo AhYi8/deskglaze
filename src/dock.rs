@@ -303,8 +303,8 @@ const SWAY: f32 = 0.9;
 const POKES: usize = 4;
 /// 晃到剩多少像素就算停了，再小看不出来
 const SWAY_END: f32 = 0.4;
-/// 只有图标在晃时隔多久画一次：约 60 帧，高刷新率屏幕不必每帧重画整个 Dock
-const SWAY_GAP: std::time::Duration = std::time::Duration::from_millis(11);
+/// 只有图标在晃时隔多久画一次：约 40 帧，肉眼差别很小，显卡和桌面合成都省得多
+const SWAY_GAP: std::time::Duration = std::time::Duration::from_millis(22);
 const SWAY_FADE: f32 = 5.5;
 const SWAY_TURN: f32 = 15.0;
 /// 从 t 秒往后最多还能晃到最远处的几成
