@@ -64,6 +64,7 @@ pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Pa
     /** 列表往前、往后翻一页 */ Leaf(bool), /** 只从中转站拿走，不动原文件 */ Unfile(usize), /** 勾选文件 */ Mark(usize), /** 撤销清空 */ Unclear,
     /** 换一种写法复制，或者打开 */ ClipDo(usize), ClipPin(usize), ClipDel(usize), /** 重试刚才没复制成功的 */ Again,
     /** 用新的倒计时换掉正在走的 */ Swap, /** 不动正在走的倒计时 */ Nah, /** 自定义时长加减 */ Mins(bool),
+    /** 删除通知页上指定的一条或本页全部 */ RemoveNotes(Option<usize>),
     /** 音量条 */ Vol, /** 换输出设备 */ Out(usize), Headset, Dismiss, Inbox, /** 切到正在用摄像头（真）或麦克风的应用 */ Who(bool), MicMute,
     /** 固定为主活动，再点一次取消 */ Lead(A), /** 拖着文件时的落点：假是暂存，真是复制路径 */ Put(bool), /** 切到结束了的任务的窗口 */ Past(usize) }
 
@@ -355,6 +356,7 @@ fn seek_at(track: R, x: f32) -> f32 { ((x - track.x) / track.w).clamp(0., 1.) }
 
 pub struct Island {
     pub surf: Surface,
+    frosted: bool,
     /// 当前与目标尺寸；动画期间固定的画布
     cur: (f32, f32),
     to: (f32, f32),
@@ -436,14 +438,21 @@ impl Island {
     pub(crate) fn offering(&self) -> bool {
         self.flash.as_ref().or(self.tip.as_ref()).is_some_and(|v| crate::capture_offer::picture(&v.0))
     }
-    pub fn new(scale: f32) -> windows::core::Result<Island> {
-        let surf = Surface::bare(SURF_CLASS, false, scale)?;
+    fn surface(scale: f32, glass: Option<&Gfx>) -> windows::core::Result<Surface> {
+        let surf = match glass {
+            Some(g) => Surface::new(g, SURF_CLASS, false, scale)?,
+            None => Surface::bare(SURF_CLASS, false, scale)?,
+        };
         crate::drop::watch(surf.hwnd, crate::drop::Accept::Files);
         unsafe {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
+        Ok(surf)
+    }
+    pub fn new(scale: f32, glass: Option<&Gfx>) -> windows::core::Result<Island> {
+        let surf = Self::surface(scale, glass)?;
+        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -548,7 +557,23 @@ fn beside(v: &[(f32, bool)], room: f32, most: usize) -> Vec<usize> {
 const NOTE_X: f32 = 40.0;
 fn mix(a: C, b: C, t: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * t; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
-fn hms(s: f32) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) } }
+// 按时间格式预留空间，数字跳动和分钟进位都不会移动旁边的活动。
+fn time_sample(seconds: f32) -> &'static str {
+    if seconds >= 360000. { "888:88:88" } else if seconds >= 3600. { "88:88:88" } else { "88:88" }
+}
+
+fn horizontal_offset(percent: i32, screen: f32, expanded: f32, compact: f32) -> f32 {
+    // 按固定的展开宽度定位。活动数量或歌词宽度变化时，仅在即将越界时才移动。
+    let room = |width: f32| ((screen - width) * 0.5 - 24.).max(0.);
+    let center = room(expanded) * percent.clamp(-100, 100) as f32 / 100.;
+    let limit = room(compact);
+    center.clamp(-limit, limit)
+}
+
+fn lyric_width(custom: u32, screen: f32, auto: impl FnOnce() -> f32) -> f32 {
+    if custom == 0 { return auto(); }
+    (custom as f32).clamp(160., 960.).min((screen - 48.).max(160.))
+}
 fn base_name(p: &str) -> String { p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p).to_string() }
 
 // 设备异常断开或应用崩溃时，ConsentStore 可能永久保留 Stop=0。
@@ -721,6 +746,7 @@ pub fn hush_flip(s: &str, app: &str, name: &str) -> String {
 impl App {
     /// 正在播放的内容能不能上岛：视频默认不上，主人还可以单独去掉某个应用
     pub fn isle_hears(&self) -> bool {
+        if !self.module_on("show_music") { return false; }
         let set = |k| self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or("");
         media::get(|n| player_visible(&n.app, n.playing, &self.wins)
             && (!n.video || set(plugin::ISLE_VIDEO) == "1")
@@ -742,9 +768,10 @@ impl App {
     fn acts(&self) -> Vec<A> {
         let s = &self.isle;
         let mut v = vec![];
-        if s.timer.is_some() { v.push(A::Timer); }
+        let open = self.island.as_ref().is_some_and(|i| i.open);
+        if s.timer.is_some() && (open || self.module_on("show_timer")) { v.push(A::Timer); }
         v.extend((0..s.jobs.len()).map(A::Job));
-        if s.watch.is_some() { v.push(A::Watch); }
+        if s.watch.is_some() && (open || self.module_on("show_watch")) { v.push(A::Watch); }
         // 音乐和插件按主人排的先后；暂停的音乐让位，不要紧的插件排最后
         let (mut paused, mut low) = (None, vec![]);
         for id in self.plugins.isle_line() {
@@ -761,7 +788,7 @@ impl App {
         }
         v.extend(paused);
         if s.mic.is_some() || s.cam.is_some() { v.push(A::Privacy); }
-        if !s.shelf.is_empty() { v.push(A::Shelf); }
+        if !s.shelf.is_empty() && self.module_on("show_files") { v.push(A::Shelf); }
         v.extend(low);
         // 主人固定的主活动放最前；它不在的时候照常排，回来了又到最前
         if let Some(k) = s.lead.as_ref().and_then(|l| v.iter().position(|a| self.act_key(*a).as_ref() == Some(l))) { let a = v.remove(k); v.insert(0, a); }
@@ -777,18 +804,20 @@ impl App {
         self.plugins.isle().and_then(|p| p.ext.island.as_ref()?.option(k)).unwrap_or("")
     }
     fn isle_opt(&self, k: &str) -> u32 { self.isle_option(k).parse().unwrap_or(0) }
+    // 未声明开关的旧版或第三方提供者沿用原有行为。
+    fn module_on(&self, key: &str) -> bool { self.isle_option(key) != "0" }
     /// 可访问的活动和系统能力。页签的样式、排列和折叠由提供者决定。
     fn pages(&self) -> Vec<A> {
         let v = self.acts();
         let mut o = vec![A::Tools];
         o.extend(v.iter().copied().filter(|a| matches!(a, A::Music(_))));
         o.extend(v.iter().copied().filter(|a| !matches!(a, A::Music(_) | A::Tools | A::Shelf) && !matches!(a, A::Job(k) if *k > 0)));
-        if self.isle.jobs.is_empty() && !self.isle.past.is_empty() { o.push(A::Past); }
-        if self.audio.is_some() || self.isle.headset.is_some() { o.push(A::Sound); }
-        o.push(A::Shelf);
+        if self.feat("jobs") && self.isle.jobs.is_empty() && !self.isle.past.is_empty() { o.push(A::Past); }
+        if self.module_on("show_audio") && (self.audio.is_some() || self.isle.headset.is_some()) { o.push(A::Sound); }
+        if self.module_on("show_files") { o.push(A::Shelf); }
         if self.feat("hist") { o.push(A::Clips); }
-        if self.isle_opt("forecast") == 1 && self.isle_opt("scene") == 1 { o.push(A::Weather); }
-        o.push(A::Notes);
+        if self.isle_opt("forecast") == 1 && self.isle_opt("scene") == 1 && self.module_on("show_weather") { o.push(A::Weather); }
+        if self.module_on("show_notes") { o.push(A::Notes); }
         o
     }
     /// 只当小圆点的插件
@@ -806,6 +835,9 @@ impl App {
     fn isle_rest(&self) -> Vec<String> {
         // 不显示就不取，天气也不联网
         if !self.feat("idle") && !self.island.as_ref().is_some_and(|i| i.peek) { return vec![]; }
+        self.home_slots()
+    }
+    fn home_slots(&self) -> Vec<String> {
         let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let slots = [self.isle_opt("left"), self.isle_opt("right"), self.isle_opt("third"), self.isle_opt("fourth")];
         let v = &slots[..match self.isle_opt("slots") { 1 => 1, 3 => 3, 4 => 4, _ => 2 }];
@@ -903,8 +935,10 @@ impl App {
                 };
                 width.max(min)
             }
-            A::Timer => h + tw(&hms(self.isle.left().unwrap_or(0.0)), 12.0) + 14.0,
-            A::Watch => h + tw(&hms(self.isle.passed().unwrap_or(0.0)), 12.0) + 14.0,
+            A::Timer | A::Watch => {
+                let seconds = if a == A::Timer { self.isle.timer.map(|t| t.1) } else { self.isle.passed() };
+                h + self.g.width(time_sample(seconds.unwrap_or_default()), 12., true).ceil() + 16.
+            }
             A::Job(k) => h + tw(&self.isle.jobs[k].name, 12.0).min(150.0) + 56.0,
             A::Shelf => h + tw(&t!("island.files", self.isle.shelf.len()), 8.0) + 14.0,
             A::Privacy => h + tw(self.isle.cam.as_ref().or(self.isle.mic.as_ref()).map(String::as_str).unwrap_or(""), 12.0).min(160.0) + 16.0,
@@ -915,21 +949,39 @@ impl App {
                 } else {
                     let b = p.isle_bar();
                     let lead = if p.cover || b.icon != 0 || b.value.is_some() { h } else { 14.0 };
-                    let text = if matches!(a, A::Music(_)) && p.may("media") {
-                        // 双行模式按曲目信息定宽。短句不缩窄，长歌名也不会与歌手拼成超长一行。
-                        match self.isle_option("music") {
+                    let mode = if matches!(a, A::Music(_)) && p.may("media") { self.isle_option("music") } else { "" };
+                    let auto = || {
+                        // 按曲目信息定宽，不随每一句歌词变化。
+                        let text = match mode {
                             "{lyric}" => media::get(|n| tw(&n.title, 12.).max(tw(&n.artist, 12.)).clamp(144., 192.)),
                             "{title}" => media::get(|n| tw(&n.title, 24.).clamp(24., 300.)),
                             _ => None,
-                        }
-                    } else { None };
-                    lead + text.unwrap_or_else(|| tw(&b.text, 24.).clamp(24., 300.)) + if p.anim { 34. } else { 14. }
+                        };
+                        lead + text.unwrap_or_else(|| tw(&b.text, 24.).clamp(24., 300.)) + if p.anim { 34. } else { 14. }
+                    };
+                    if mode == "{lyric}" {
+                        lyric_width(self.isle_opt("lyric_width"), (self.screen.right - self.screen.left) as f32 / self.scale, auto)
+                    } else { auto() }
                 }
             }
         }
     }
+    // 细线、胶囊、展开窗、菜单和遮挡判定共用一个中心。两侧给动画和阴影留空间。
+    fn island_offset(&self) -> f32 {
+        let percent = self.isle_option("offset").parse::<i32>().unwrap_or(0);
+        if percent == 0 { return 0.; }
+        let dots = self.isle_dots(&self.isle_side()).len() as f32;
+        let span = (self.capsule_width() + 2. * dots * (self.isle_h() + 6.)).max(self.indicator().size().0);
+        let logical = horizontal_offset(percent, (self.screen.right - self.screen.left) as f32 / self.scale, self.isle_w(), span);
+        (logical * self.scale).round() / self.scale
+    }
+
+    pub(crate) fn island_slot(&self) -> (f32, f32) {
+        let gap = self.island_gap();
+        (gap, if gap > 0. { self.island_offset() } else { 0. })
+    }
     /// 顶栏要让出的宽度
-    pub fn island_gap(&self) -> f32 {
+    fn island_gap(&self) -> f32 {
         if self.away() || self.cfg.low() || self.isle_quiet() || !self.island.as_ref().is_some_and(|i| i.visible()) { return 0.0; }
         let n = if self.island.as_ref().is_some_and(|i| i.flash.is_some()) { 0 } else { self.isle_dots(&self.isle_side()).len() };
         self.island_compact().map(|c| c.0 + if self.notch() { 28.0 } else { 16.0 } + n as f32 * 2.0 * (self.isle_h() + 6.0)).unwrap_or(0.0)
@@ -1069,7 +1121,27 @@ impl App {
                 i.eq = None;
             }
         }
-        if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
+        let frost = want && self.isle_opt("material") == 3;
+        if frost && !self.cfg.needs_glass() && !self.g.has_glass() { self.g.enable_glass(true); }
+        let glass = (frost && self.g.has_glass()).then_some(&self.g);
+        if !want { self.island = None; }
+        else if let Some(i) = &mut self.island {
+            if i.frosted != glass.is_some() {
+                if let Ok(surf) = Island::surface(self.scale, glass) {
+                    i.surf = surf;
+                    i.frosted = glass.is_some();
+                    i.passing = false;
+                    i.mouse = None;
+                    i.live = false;
+                }
+            }
+        } else { self.island = Island::new(self.scale, glass).ok(); }
+        if !self.module_on("show_files") {
+            if let Some(i) = &mut self.island {
+                if let Some((_, open)) = i.over.take() { i.open = open; }
+                i.aim = None;
+            }
+        }
         // 关闭截图预览时释放图片，保留其他功能需要的剪贴板监听。
         if !want || self.cfg.isle_shot_secs == 0 {
             crate::capture_offer::cancel_pending_reads();
@@ -1652,11 +1724,16 @@ impl App {
         self.update_input();
         self.isle_notes_load();
         let c = self.island_compact();
-        let was = self.island_gap();
         let calm = !self.island_motion_ok();
         let page = self.stage().0;
         let line_box = self.indicator().size();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(page), self.feat("bounce"));
+        // 收起时提前请求播放器图标，避免首次展开才开始异步加载。
+        if matches!(page, A::Music(_)) && self.isle_opt("cover_player") == 1
+            && self.island.as_ref().is_some_and(|i| !i.open && i.requested != Some((page, false)))
+            && self.plugins.isle().is_some_and(|p| p.may("media")) {
+            let _ = self.player_icon();
+        }
         if let Some(i) = &mut self.island {
             if i.requested != Some((page, i.open)) {
                 let was_open = i.requested.is_some_and(|(_, open)| open);
@@ -1772,7 +1849,7 @@ impl App {
         self.sync_win_v_hook();
         if !moving_now { self.flush_win_v_pending_pick(); }
         self.sync_hover_clip_preview();
-        if self.island_gap() != was { self.draw_bar(); }
+        if self.cfg.bar_on() && self.island_slot() != self.bar.isle_slot { self.draw_bar(); }
     }
     /// 现在调音量，岛会不会显示；条件和 island_flash 里的一致，只在主位上调用
     pub fn isle_volume(&self) -> bool { !self.full && self.feat("volume") && self.island.as_ref().is_some_and(|i| !i.open && !i.inbox.active() && !(i.key && i.busy())) }
@@ -2085,6 +2162,7 @@ impl App {
         self.draw_bar();
     }
     pub fn isle_drop(&mut self, files: Vec<String>) {
+        if !self.module_on("show_files") { return; }
         let (mut path, mut was) = (false, None);
         if let Some(i) = &mut self.island { path = i.aim.take() == Some(true); was = i.over.take().map(|o| o.1); (i.leaving, i.mouse) = (false, None); }
         if path {
@@ -2111,6 +2189,7 @@ impl App {
     }
     /// 拖着文件经过：展开成两个落点；只高亮，松手才执行
     pub fn isle_over(&mut self, x: i32, y: i32) {
+        if !self.module_on("show_files") { return; }
         let n = crate::drop::FILES.load(std::sync::atomic::Ordering::Relaxed);
         let Some(i) = self.island.as_mut().filter(|_| n > 0) else { return };
         let first = i.over.is_none();
@@ -2157,9 +2236,12 @@ impl App {
     fn isle_notes_load(&mut self) {
         if !self.isle_reads() { return; }
         let v = notify::recent(|n| self.cfg.mutes.iter().any(|m| m == crate::center::group_key(n)));
-        let w = self.isle_w() - 36.0 - NOTE_X;
+        let buttons = if self.isle_opt("note_actions") == 1 { 36. } else { 0. };
+        let w = self.isle_w() - 36.0 - NOTE_X - buttons;
         if self.isle.notes.0 == w && self.isle.notes.1.iter().map(|n| &n.0).eq(&v) { return; }
         let v = v.into_iter().map(|n| { let b = crate::center::wrap(&n.body, 2, w, |s| self.g.width(s, 12.0, false)); (n, b) }).collect();
+        // 等待插件重画期间，旧按钮不能删除新排到同一位置的通知。
+        if let Some(i) = &mut self.island { i.hits.retain(|h| !matches!(h.1, Do::RemoveNotes(_))); }
         self.isle.notes = (w, v);
     }
     /// 来了新通知，或者有的被清掉了
@@ -2168,10 +2250,10 @@ impl App {
         self.prune_notices();
         if self.isle_reads() { self.island_update(); }
     }
-    pub fn feat_note(&self) -> bool { self.feat("note") }
+    pub fn feat_note(&self) -> bool { self.module_on("show_notes") && self.feat("note") }
     /// 通知并入灵动岛；返回是否已处理
     pub fn isle_note(&mut self, n: &notify::Note) -> bool {
-        if self.island.is_none() || !self.feat("note") { return false; }
+        if self.island.is_none() || !self.feat_note() { return false; }
         if self.island_queue() { self.enqueue_notice(n); return true; }
         let body = n.body.lines().next().unwrap_or("").to_string();
         self.island_flash(Flash::Msg(self.note_icon(n), 0x0A84FF, t!("island.note", n.app, n.title), if body.is_empty() { t!("island.note.open").into() } else { body }, Some(n.act())));
@@ -2210,6 +2292,7 @@ impl App {
     }
 
     fn open_island_page(&mut self, page: A) {
+        if !self.pages().contains(&page) { return; }
         let Some(i) = &mut self.island else { return };
         i.open = true;
         self.isle.page = Some(page);
@@ -2305,6 +2388,18 @@ impl App {
                 let to = !s.hush.unwrap_or(false);
                 s.hush = sys::mic_mute(Some(to));
                 sys::MIC_OURS.store(s.hush == Some(true), std::sync::atomic::Ordering::Relaxed);
+            }
+            Do::RemoveNotes(index) => {
+                if !self.isle_reads() || !self.plugins.island_frame().is_some_and(|f| f.rev == self.plugins.island_rev) { return; }
+                let page = &self.isle.notes.1;
+                let notes: Vec<_> = page.iter().enumerate().filter(|(i, _)| index.is_none_or(|k| *i == k))
+                    .map(|(_, (note, _))| note.clone()).collect();
+                if notes.is_empty() { return; }
+                notify::dismiss_recent(&notes);
+                self.remove_notices(|n| notes.contains(n));
+                self.island_update();
+                self.anim();
+                return;
             }
             Do::El(n) => {
                 match self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) {
@@ -2523,7 +2618,8 @@ impl App {
         let lyrics = self.isle_option("music") == "{lyric}" && provider.is_some_and(|p| p.may("media"));
         let lyric_mode = self.cfg.isle_lyric_progress && lyrics;
         let player_icon = if matches!(act,A::Music(_)) && provider.is_some_and(|p| p.may("media"))
-            && current.is_some_and(|f| f.layers.iter().any(|v| v.source == plugin::Resource::MediaSource)) {
+            && current.into_iter().chain(self.island.as_ref().and_then(|i| i.outgoing.as_deref()))
+                .any(|f| f.layers.iter().any(|v| v.source == plugin::Resource::MediaSource)) {
             self.player_icon()
         } else { None };
         let logo = self.alert_logo();
@@ -2531,6 +2627,7 @@ impl App {
             self.isle.notes.1.iter().take(6).map(|(n,_)|self.island_logo(n)).collect()
         } else { vec![] };
         let (y, hh) = self.isle_placement();
+        let shift = (self.island_offset() * self.scale).round() as i32;
         let bar_bold = self.cfg.bar_bold;
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
@@ -2576,11 +2673,12 @@ impl App {
             C { a: if hot { 0.75 } else { 0.38 }, ..ink }
         } else { rgba(0xFFFFFF, if hot { 0.9 } else { 0.6 }) });
         if full_line || line && !i.moving() {
+            if i.frosted { i.surf.glass(None, 0., 0.); }
             let (cw, sensor_h) = if full_line { line_box } else { (cw, sensor_h) };
             // 窗口就是感应区：比线大一圈，鼠标靠近就算；没有顶栏时矮一些，少挡下面窗口的标题栏
             let (zw, zh) = (cw + cw.min(120.), sensor_h);
             let (pw, ph) = ((zw * s).round() as i32, (zh * s).round() as i32);
-            i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top, pw, ph.max(tall));
+            i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2 + shift, self.screen.top, pw, ph.max(tall));
             g.ink.set(self.bar.ink);
             let ink = g.fg();
             g.ink.set(0);
@@ -2622,6 +2720,9 @@ impl App {
         let compact_scale = if side.is_empty() { slot_scale(act, hh, lyrics) } else { 1. };
         let pairs = motion::Pair::iter(small.filter(|_|!quiet && !protected && !matches!(act,A::Plug(_))),expanded,compact_scale);
         let shared = pairs.clone().next().is_some();
+        let album = pairs.clone().find(|pair| pair.small.source == plugin::Resource::Artwork);
+        let badge = |v: &plugin::Visual| big && v.source == plugin::Resource::MediaSource
+            && album.is_some() && !pairs.clone().any(|pair| pair.contains(v));
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
         // 悬浮的胶囊：窗口仍从屏幕上沿开始，上面那条空隙也归岛管
@@ -2630,7 +2731,7 @@ impl App {
         let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0 + lead);
         let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
         let grew = pw > i.surf.w || ph.max(tall) > i.surf.h;
-        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph.max(tall));
+        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2 + shift, self.screen.top + off.min(0), pw, ph.max(tall));
         let r = R::new((w - i.cur.0) / 2.0, if notch { 0.0 } else { 2.0 + lead }, i.cur.0, i.cur.1);
         let rad = if notch { (r.h * 0.42).min(13.0 + 15.0 * p) } else { (r.h / 2.0).min(30.0) };
         let rad = match (small.and_then(|f|f.radius),expanded.and_then(|f|f.radius)) {
@@ -2773,8 +2874,14 @@ impl App {
         let cache = !crate::raster::active() && big && (i.moving() || i.go.active() || words) && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
+        let rad = shape.h / 2.0 * (1.0 - corner) + rad.min(shape.h / 2.0) * corner;
+        if i.frosted {
+            // 刘海的上角在屏幕外裁掉，细线与胶囊间过渡时同步淡出模糊层。
+            let extra = if notch { rad * k } else { 0. };
+            let plate = R::new(shape.x, shape.y - extra, shape.w, shape.h + extra);
+            i.surf.glass((k > 0. && base.a > 0.).then_some(plate), rad, g.blur * k);
+        }
         let presented = i.surf.try_draw_in(g, 255, None, |g| {
-            let rad = shape.h / 2.0 * (1.0 - corner) + rad.min(shape.h / 2.0) * corner;
             let notch = notch && k > 0.0;
             if k < 1.0 {
                 let span = (line_box.0 + line_box.0.min(120.)).min(w);
@@ -2793,7 +2900,8 @@ impl App {
                         g.line_path(&o, rgba(0, 0.108 * p * g.shadow / passes as f32), step as f32 * 18. / passes as f32);
                     }
                 }
-                g.path(&path, base);
+                // 分层窗口中完全透明的像素会穿透，保留最低可命中的透明度。
+                g.path(&path, C { a: base.a.max(1. / 255.), ..base });
                 if let Some(f) = frame.filter(|f| !f.draw.is_empty()) {
                     g.layer(shape,&path,show);
                     crate::canvas::draw(g,shape,1.0,s,&f.draw,|_,_|None);
@@ -3052,20 +3160,31 @@ impl App {
             if let Some(f)=frame.filter(|_|flash.is_none() && !protected && !(big && matches!(act,A::Plug(_)))) {
                 let k = if big { 1. } else { compact_scale };
                 for v in &f.layers {
-                    if pairs.clone().any(|pair|pair.contains(v)) {continue;}
+                    if badge(v) || pairs.clone().any(|pair|pair.contains(v)) {continue;}
                     if let Some(q)=chrome::region(r,v.rect,k) {visual(g,act,v,q,v.radius*k);}
                 }
             }
             if fade { g.unlayer(); } else { g.clip(None); }
             if shared {
                 g.layer(shape,&path,turn);
-                for pair in pairs {
+                for pair in pairs.clone() {
                     let (q,radius)=pair.at(bounds,p);
                     visual(g,act,pair.small,q,radius);
                 }
                 g.unlayer();
+                // 播放器角标位于共享封面上层，随展开内容一起淡入，不能被封面盖到动画结束。
+                if let Some(album) = album.as_ref().filter(|_| big && show > 0. && !protected) {
+                    for v in frame.into_iter().flat_map(|f| &f.layers).filter(|v| badge(v)) {
+                        if let Some(q) = album.overlay(bounds, p, v.rect).or_else(|| chrome::region(r, v.rect, 1.)) {
+                            g.layer(shape, &path, show * turn);
+                            visual(g, act, v, q, v.radius);
+                            g.unlayer();
+                        }
+                    }
+                }
             }
         });
+        drop(pairs);
         if i.moving() && (!i.open || !interactive) { hits.clear(); acts.clear(); }
         if presented { (i.hits, i.acts) = (hits, acts); }
         // Keep the meter subscription while resizing. The overlay itself is suppressed by beat_tick.
@@ -3472,6 +3591,16 @@ mod tests {
         assert_eq!(beside(&[(10.0, false), (10.0, false), (10.0, false), (10.0, true)], 500.0, 3), [0, 1, 3]);
     }
     #[test]
+    fn horizontal_position_respects_screen_edges() {
+        assert_eq!(horizontal_offset(0, 1280., 520., 200.), 0.);
+        assert_eq!(horizontal_offset(-100, 1280., 520., 200.), -356.);
+        assert_eq!(horizontal_offset(75, 1280., 520., 200.), 267.);
+        assert_eq!(horizontal_offset(900, 1280., 520., 200.), 356.);
+        assert_eq!(horizontal_offset(-100, 480., 520., 200.), 0.);
+        assert_eq!(horizontal_offset(75, 1280., 520., 560.), 267.);
+        assert_eq!(horizontal_offset(-100, 1280., 520., 960.), -136.);
+    }
+    #[test]
     fn provider_motion() {
         assert_eq!(Motion::read("220,40,450,19"), Motion { hover: 220, line: 40, leave: 450, frequency: 19 });
         for bad in ["", "50,20", "0,10,220,27", "50,20,80,999", "50,20,80,22,"] {
@@ -3491,7 +3620,13 @@ mod tests {
     }
     #[test]
     fn clock() {
-        assert_eq!((hms(65.2), hms(3700.0), hms(-1.0)), ("1:05".into(), "1:01:40".into(), "0:00".into()));
+        for t in [0., 4., 59., 60., 599., 600., 610., 611., 612., 3599.] {
+            assert_eq!(time_sample(t), "88:88");
+        }
+        assert_eq!(time_sample(3600.), time_sample(35999.));
+        assert_eq!(lyric_width(0, 1280., || 222.), 222.);
+        assert_eq!(lyric_width(550, 1280., || panic!()), 550.);
+        assert_eq!(lyric_width(9999, 800., || panic!()), 752.);
         assert_eq!(base_name("C:\\a\\b.txt"), "b.txt");
         let mut s = Isle { timer: Some((Instant::now() + std::time::Duration::from_secs(60), 60.0, None)), ..Default::default() };
         assert!(s.running() && s.left().unwrap() > 59.0);

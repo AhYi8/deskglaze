@@ -643,7 +643,7 @@ impl App {
         // 灵动岛只在主位上
         if let Some(i) = self.island.as_ref().filter(|i| !self.away() && i.visible()) {
             let (w, h) = i.size();
-            o += &format!(",\"island\":{{{},\"open\":{}}}", rect((sw - w) / 2.0, (i.surf.y - q.top) as f32 / s, w, h), i.open || i.flash.is_some());
+            o += &format!(",\"island\":{{{},\"open\":{}}}", rect((i.surf.x - q.left) as f32 / s + (i.surf.w as f32 / s - w) / 2., (i.surf.y - q.top) as f32 / s, w, h), i.open || i.flash.is_some());
         }
         o
     }

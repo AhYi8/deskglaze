@@ -819,10 +819,28 @@ impl Rows<'_> {
         (n, (self.w - 36.0 - 12.0 * (n - 1) as f32) / n as f32)
     }
     fn field(&mut self, t: &str, v: &str, on: bool, a: Act) {
+        self.text_field(t, v, on, a, false);
+    }
+    fn text_field(&mut self, t: &str, v: &str, on: bool, a: Act, compact: bool) {
         self.row();
         let g = self.g;
-        self.label(t);
-        let r = R::new(self.l(), self.y + 6.0, self.e() - self.l(), 26.0);
+        self.seen(t, "");
+        let x = self.x();
+        let available = self.e() - x;
+        let label = g.width(t, LABEL_SIZE, false).ceil() + 12.;
+        let left = field_start(available, self.l() - x, label, compact);
+        if let Some(w) = left {
+            g.text(t, R::new(x, self.y, w, CONTROL_ROW), LABEL_SIZE, false, Al::L, g.fg());
+        } else {
+            // 窄窗口保留完整说明，输入框换到下一行。
+            self.y += 6.;
+            for line in crate::panel::wrap_kept(g, t, LABEL_SIZE, available, usize::MAX).iter() {
+                g.text(line, R::new(x, self.y, available, 18.), LABEL_SIZE, false, Al::L, g.fg());
+                self.y += 18.;
+            }
+        }
+        let start = x + left.unwrap_or(0.);
+        let r = R::new(start, self.y + 6.0, self.e() - start, 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
         let cx = self.cursor.draw(g, v, R::new(r.x + 9.0, r.y, r.w - 18.0, r.h), 12.5, false, on);
@@ -849,6 +867,11 @@ impl Rows<'_> {
         self.hit(b, drop_a);
         self.y += 38.0;
     }
+}
+
+fn field_start(width: f32, default: f32, label: f32, compact: bool) -> Option<f32> {
+    let left = if compact { (width - 196.).max(label) } else { default.max(label) };
+    (left + 100. <= width).then_some(left)
 }
 
 /// 方案文件，就是一份完整的配置
@@ -2879,6 +2902,7 @@ impl App {
         // 分类和商店的是同一套
         let ups = tips.values().filter(|t| t.up.is_some()).count();
         if !oops.is_empty() { r.note(&oops); }
+        r.note(t!("set.plugins.resources"));
         // 选着的那一类可能随着最后一个插件卸载、更新完没有了
         let pick = if r.plug == HAVE || r.plug == UP && ups > 0 || kinds.iter().any(|k| k.0 == r.plug) { r.plug } else { "" };
         if !kind.is_empty() {
@@ -3169,10 +3193,21 @@ impl App {
             }
         };
         let shown = x.fields_shown(|k| self.cfg.val(&x.id, k));
+        let multi = |r: &mut Rows| r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+        let mut multi_shown = false;
         for (fi, f) in x.fields.iter().enumerate() {
             if !shown.get(fi).copied().unwrap_or(false) { continue; }
-            let is_sub = !f.when.is_empty();
-            let parent = f.when.first().map(|(k, _)| k.as_str());
+            if f.isle_multi {
+                if !multi_shown {
+                    flush_group(r, &mut group_parent, group_top, group_bot);
+                    r.sub = false;
+                    multi(r);
+                    multi_shown = true;
+                }
+                if !self.cfg.isle_multi { continue; }
+            }
+            let parent = if f.isle_multi { Some(":isle_multi") } else { f.when.first().map(|(k, _)| k.as_str()) };
+            let is_sub = parent.is_some();
             if group_parent != parent {
                 flush_group(r, &mut group_parent, group_top, group_bot);
             }
@@ -3204,7 +3239,7 @@ impl App {
                         let ph = opts.iter().find(|(_, val)| val.is_empty()).map(|(label, _)| label.as_str());
                         r.field_combo(&f.name, cur, ph, focused, Act::PlugFocus(k.clone()), Act::PlugFieldDrop(k));
                     } else {
-                        r.field(&f.name, cur, focused, Act::PlugFocus(k));
+                        r.text_field(&f.name, cur, focused, Act::PlugFocus(k), x.is_provider());
                     }
                 }
             }
@@ -3275,7 +3310,7 @@ impl App {
             let active = self.plugins.isle().is_some_and(|p| p.id == x.id);
             if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
             if active { r.note(t!("set.isle.active")); }
-            r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            if !multi_shown { multi(r); }
             r.switch(t!("set.isle.fullscreen"), t!("set.isle.fullscreen.sub"), self.cfg.isle_fullscreen, Act::Toggle("isle_fullscreen"));
             r.switch(t!("set.isle.motion"), t!("set.isle.motion.sub"), self.cfg.isle_motion, Act::Toggle("isle_motion"));
             r.dropdown(t!("set.isle.shots"), "isle_shot_secs", &["set.off", "set.sec.1", "set.sec.2", "set.sec.3", "set.sec.4", "set.sec.5"]);
@@ -4710,6 +4745,13 @@ fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_fields_keep_their_full_labels() {
+        assert_eq!(field_start(690., 214., 243., true), Some(494.));
+        assert_eq!(field_start(400., 142., 243., true), Some(243.));
+        assert_eq!(field_start(320., 142., 243., true), None);
+        assert_eq!(field_start(690., 214., 155., false), Some(214.));
+    }
     #[test]
     fn plugin_toggle_only_hits_the_switch() {
         let row = R::new(18., 50., 500., 56.);

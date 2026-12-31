@@ -99,6 +99,9 @@ impl App {
         if let Some((level, charging)) = self.st.battery {
             v["battery"] = json!({"level":level,"charging":charging});
         }
+        if a == A::Tools && self.isle_opt("home_slots") == 1 {
+            v["homeSlots"] = json!(self.home_slots());
+        }
         let data=match a {
             A::Tools=>{
                 let n=unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -152,7 +155,7 @@ impl App {
                 json!({"items":items,"at":at,"total":total,"undo":!s.undo.is_empty(),"count":self.isle_picked().len()})
             }
             A::Drop if p.may("files")=>json!({}),
-            A::Notes if p.may("notifications")=>json!({"allowed":notify::allowed(),
+            A::Notes if p.may("notifications")=>json!({"allowed":notify::allowed(),"canDismiss":self.isle_opt("note_actions")==1,
                 "items":s.notes.1.iter().take(6).map(|(n,b)| json!({"app":short(&n.app),"title":short(&n.title),
                     "lines":b.iter().map(|l|short(l)).collect::<Vec<_>>()})).collect::<Vec<_>>()}),
             _=>Value::Null
@@ -162,10 +165,10 @@ impl App {
         if a == A::Tools && self.isle_opt("overview") == 1 {
             let (cpu, memory) = plugin::load();
             let mut overview = json!({"cpu":cpu,"memory":memory});
-            if p.may("files") { overview["files"] = json!(s.shelf.len()); }
+            if p.may("files") && self.module_on("show_files") { overview["files"] = json!(s.shelf.len()); }
             if p.may("clipboard") && self.feat("hist") { overview["clipboard"] = json!(s.clips.len()); }
-            if p.may("audio") { overview["volume"] = json!(self.st.vol.map(|(v,m)| if m {0.0} else {v})); }
-            if p.may("window") { overview["jobs"] = json!(s.jobs.len()); }
+            if p.may("audio") && self.module_on("show_audio") { overview["volume"] = json!(self.st.vol.map(|(v,m)| if m {0.0} else {v})); }
+            if p.may("window") && self.feat("jobs") { overview["jobs"] = json!(s.jobs.len()); }
             if p.may("media") && self.isle_hears() {
                 overview["media"] = json!(media::get(|m| short(&m.title)));
             }
@@ -217,7 +220,7 @@ impl Isle {
             (A::Timer, "add") if (1..=86400).contains(&k) => Do::Add(k as u32),
             (A::Music(_), "player") if p.may("media") => Do::Player,
             (A::Music(_), "media") if k < 3 && p.may("media") => Do::Media(k as u8),
-            (A::Music(_), "seek") if p.may("media") => Do::Seek,
+            (A::Music(_), "seek") if p.may("media") && media::get(|n| n.seek) == Some(true) => Do::Seek,
             (A::Music(_) | A::Sound, "mute") if p.may("audio") => Do::Mute,
             (A::Sound, "volume") if p.may("audio") => Do::Vol,
             (A::Sound, "output") if p.may("audio") && k < s.outs.len() => Do::Out(k),
@@ -245,6 +248,13 @@ impl Isle {
                 _ => return None,
             },
             (A::Notes, _) if p.may("notifications") => {
+                if p.ext.island.as_ref()?.option("note_actions") == Some("1") {
+                    match key {
+                        "remove" if b.starts_with("remove.") && k < s.notes.1.len() => return Some(Do::RemoveNotes(Some(k))),
+                        "clear" if b == "clear" && !s.notes.1.is_empty() => return Some(Do::RemoveNotes(None)),
+                        _ => {}
+                    }
+                }
                 let action = match key {
                     "ask" => Act::NoteAsk,
                     "note" => s.notes.1.get(k)?.0.act(),
@@ -320,13 +330,13 @@ mod tests {
     }
     #[test]
     fn bindings_are_page_and_permission_scoped() {
-        let s = Isle::default();
+        let mut s = Isle::default();
         let mut acts = vec![];
         let plug = |perms: &str| {
             plugin::test_plugin(
                 "host",
                 &format!(
-                    "api=10\nprovides=island-host\njs=main.js\nopt_scene=1\npermissions={perms}"
+                    "api=10\nprovides=island-host\njs=main.js\nopt_scene=1\nopt_note_actions=1\npermissions={perms}"
                 ),
             )
         };
@@ -343,6 +353,19 @@ mod tests {
         assert!(s.bind(&p, A::Shelf, "file.0", &mut acts).is_none());
         assert!(s.bind(&p, A::Shelf, "copy", &mut acts).is_none());
         assert!(s.bind(&p, A::Shelf, "file.C:\\test", &mut acts).is_none());
+        let allowed = plug("island,notifications");
+        assert!(s.bind(&allowed, A::Notes, "clear", &mut acts).is_none());
+        s.notes.1.push((notify::Note { id: 8, pid: 0, app: "test".into(), aumid: "app".into(),
+            title: "title".into(), body: "body".into(), time: 0 }, vec![]));
+        for action in ["remove.0", "clear"] {
+            assert!(s.bind(&p, A::Notes, action, &mut acts).is_none());
+            assert!(s.bind(&allowed, A::Tools, action, &mut acts).is_none());
+        }
+        for bad in ["remove", "remove.1", "remove.-1", "clear.0"] {
+            assert!(s.bind(&allowed, A::Notes, bad, &mut acts).is_none());
+        }
+        assert_eq!(s.bind(&allowed, A::Notes, "remove.0", &mut acts), Some(Do::RemoveNotes(Some(0))));
+        assert_eq!(s.bind(&allowed, A::Notes, "clear", &mut acts), Some(Do::RemoveNotes(None)));
         assert!(acts.is_empty());
     }
 }

@@ -158,7 +158,7 @@ impl App {
     pub(super) fn island_popup(&mut self, m: Vec<popup::Mi>) {
         // 灵动岛自身的导航/右键菜单先结束剪贴板接管，但保留展开态以继续切页
         self.end_clips_session_keep_open();
-        let x = (self.screen.right - self.screen.left) as f32 / self.scale / 2. - 100.;
+        let x = (self.screen.right - self.screen.left) as f32 / self.scale / 2. + self.island_offset() - 100.;
         let at = if self.cfg.low() {
             popup::At::Point(x, 44.)
         } else {

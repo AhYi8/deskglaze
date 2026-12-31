@@ -219,6 +219,18 @@ pub fn recent(skip: impl Fn(&Note) -> bool) -> Vec<Note> {
     let shown = SHOWN.lock().unwrap().clone();
     merge(list, shown, skip)
 }
+/// 只清理岛上选中的快照。插件提示共用 PLUG 编号，已过期的横幅也只需移除本地记录。
+pub fn dismiss_recent(notes: &[Note]) {
+    forget(|n| notes.contains(n));
+    let mut ids = Vec::new();
+    LIST.lock().unwrap().retain(|n| {
+        if !notes.contains(n) { return true; }
+        if n.plug().is_none() { ids.push(n.id); }
+        false
+    });
+    if !ids.is_empty() { send(Cmd::RemoveMany(ids)); }
+}
+
 fn merge(list: Vec<Note>, shown: Vec<Note>, skip: impl Fn(&Note) -> bool) -> Vec<Note> {
     let mut v = list;
     for n in shown {

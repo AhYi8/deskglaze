@@ -2377,18 +2377,28 @@ impl App {
                 let sound = if expanded { 62.0 + extra } else { 34.0 };
                 if g.dry.get() { return sound + 16.0 + 34.0 + if p.mixer.is_some() { 6.0 } else { 0.0 }; }
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
-                let header = |hits: &mut Vec<(R, Act)>, y, title: &str, open, action| {
-                    let h = R::new(r.x + 6.0, y + 3.0, cw - 130.0, 28.0);
+                // 从右往左按实际翻译宽度留出按钮空间，折叠、静音和系统设置各自响应点击。
+                let link = |hits: &mut Vec<(R, Act)>, y: f32, right: f32, label: &str, action| {
+                    let width = (g.width(label, 11.5, false).ceil() + 14.0).max(38.0);
+                    let q = R::new(right - width, y + 4.0, width, 26.0);
+                    p.hover(g, q, 8.0, q.has(mx, my));
+                    g.text(label, q, 11.5, false, Al::C, g.accent);
+                    hits.push((q, action));
+                    q.x - 2.0
+                };
+                let header = |hits: &mut Vec<(R, Act)>, y, right: f32, title: &str, open, action| {
+                    let h = R::new(r.x + 6.0, y + 4.0, right - r.x - 6.0, 26.0);
                     p.hover(g, h, 8.0, h.has(mx, my));
                     g.glyph(if open { 0xE70D } else { 0xE76C }, R::new(h.x, h.y, 23.0, h.h), 10.0, g.fg2());
                     g.text(title, R::new(h.x + 25.0, h.y, h.w - 25.0, h.h), 12.0, true, Al::L, g.fg());
                     hits.push((h, action));
                 };
                 g.fill(R { h: sound, ..r }, g.soft(14.0), g.card());
-                header(hits, y, t!("control.sound"), expanded, Act::SoundFold);
-                let mr = R::new(r.x + cw - 104.0, y + 3.0, 90.0, 28.0);
-                g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.5, false, Al::R, g.accent);
-                hits.push((mr, Act::Mute));
+                let edge = r.x + cw - 6.0;
+                let settings = Act::Launch(r"%SystemRoot%\System32\control.exe".into(), "mmsys.cpl".into());
+                let right = link(hits, y, edge, t!("control.more_sound"), settings);
+                let right = link(hits, y, right, if m { t!("control.unmute") } else { t!("island.mute") }, Act::Mute);
+                header(hits, y, right, t!("control.sound"), expanded, Act::SoundFold);
                 if expanded {
                     slider(g, hits, r.x + 12.0, y + 30.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol);
                 }
@@ -2406,10 +2416,9 @@ impl App {
                 g.fill(R { y: top, h, ..r }, g.soft(14.0), g.card());
                 let title = t!("control.mixer");
                 let counted = p.mixer.as_ref().filter(|m| !m.rows.is_empty()).map(|m| format!("{title} ({})", m.rows.len()));
-                header(hits, top, counted.as_deref().unwrap_or(title), p.mixer.is_some(), Act::Mixer);
-                let more = R::new(r.x + cw - 124.0, top + 3.0, 112.0, 28.0);
-                g.text(t!("control.more_sound"), more, 11.0, false, Al::R, g.accent);
-                hits.push((more, l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" })));
+                let mixer = l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" });
+                let right = link(hits, top, edge, t!("control.more_volume"), mixer);
+                header(hits, top, right, counted.as_deref().unwrap_or(title), p.mixer.is_some(), Act::Mixer);
                 if let Some(mix) = &p.mixer {
                     self.mixer_rows(g, p, hits, mix, R::new(r.x, top + 34.0, cw, h - 40.0));
                 }

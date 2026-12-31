@@ -171,7 +171,7 @@ pub struct SlotSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ctl { Switch, Slider { lo: f32, hi: f32, step: f32, unit: String }, Choice(Vec<(String, String)>), Color, Text }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String, pub when: Vec<(String, std::sync::Arc<[String]>)>, writable: bool }
+pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String, pub when: Vec<(String, std::sync::Arc<[String]>)>, pub isle_multi: bool, writable: bool }
 /// 用更宽的中间值，避免有限的上下界相减或乘 100 后溢出。细步长不能舍入到分位。
 pub fn snap(lo: f32, hi: f32, step: f32, value: f64) -> f32 {
     let (a, b, d) = (lo as f64, hi as f64, step as f64);
@@ -237,7 +237,7 @@ pub(crate) fn field(s: &str) -> Option<Field> {
         "text" => (Ctl::Text, a.to_string()),
         _ => return None,
     };
-    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def, when: vec![], writable: true })
+    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def, when: vec![], isle_multi: false, writable: true })
 }
 
 /// 只展开清单原文中的引用。设置内容不能再次引用别的字段，导致级联替换。
@@ -556,11 +556,14 @@ impl Plugin {
         // An idle switch is always opt-in, including localized defaults from
         // earlier providers. Explicit saved values are applied below.
         if p.is_provider() {
-            for (_, value) in lines().filter(|(k, _)| *k == "flash_idle") {
-                if let Some(key) = value.strip_prefix("{@").and_then(|v| v.strip_suffix('}')) {
-                    if let Some(f) = p.fields.iter_mut().find(|f| f.key == key && f.ctl == Ctl::Switch) {
-                        f.def = "0".into();
-                    }
+            for (opt, value) in lines().filter(|(k, _)| matches!(*k, "flash_idle" | "opt_parts" | "opt_span")) {
+                let Some(key) = value.strip_prefix("{@").and_then(|v| v.strip_suffix('}')) else { continue };
+                let Some(f) = p.fields.iter_mut().find(|f| f.key == key) else { continue };
+                match opt {
+                    "flash_idle" if f.ctl == Ctl::Switch => f.def = "0".into(),
+                    // 按选项绑定识别并排设置，插件可自行命名字段，沿用宿主的总开关。
+                    "opt_parts" | "opt_span" if matches!(f.ctl, Ctl::Choice(_)) => f.isle_multi = true,
+                    _ => {}
                 }
             }
         }
@@ -1484,6 +1487,7 @@ impl Host {
         let provider = self.isle().map(|p| p.id.as_str());
         let mut needs = (false, false, false);
         for p in self.list.iter().filter(|p| p.active_for(provider) && !p.too_new()) {
+            if p.ext.island.as_ref().is_some_and(|i| i.option("show_music") == Some("0")) { continue; }
             if p.music() {
                 needs.0 = true;
                 needs.1 |= p.text.contains("{lyric}") || p.place == Place::Island;
@@ -2423,6 +2427,27 @@ mod tests {
             let p = parse(format!("{src}\npermissions=run"));
             assert_eq!(p.check_set("v", "1").is_some(), matches!(key, "menu" | "ui"), "{key}");
         }
+    }
+
+    #[test]
+    fn only_bound_island_limits_belong_under_the_multi_switch() {
+        let src = "api=11\nopt_span={@limit}\nopt_parts={@count}\nset=count | 数量 | choice 两项:2; 四项:4\nset=limit | 宽度 | choice 自动:0; 窄:360\nset=span | 其它 | choice A:0; B:1";
+        for provider in [false, true] {
+            let head = if provider { "provides=island-host\n" } else { "" };
+            let p = Plugin::parse("a", PathBuf::new(), format!("{head}{src}"), &[]);
+            assert_eq!(p.fields.iter().map(|f| f.isle_multi).collect::<Vec<_>>(), [provider, provider, false]);
+        }
+    }
+
+    #[test]
+    fn hidden_music_does_not_request_media_for_the_island() {
+        let src = "api=11\nprovides=island-host\nopt_show_music=0\nlyrics=online";
+        let mut h = Host::default();
+        h.list.push(Plugin { on: true, ..Plugin::parse("island", PathBuf::new(), src.into(), &[]) });
+        assert!(h.isle().is_some());
+        assert_eq!(h.media_needs(), (false, false, false));
+        h.list.push(Plugin { on: true, ..Plugin::parse("bar", PathBuf::new(), "text={lyric}".into(), &[]) });
+        assert_eq!(h.media_needs(), (true, true, false));
     }
 
     #[test]

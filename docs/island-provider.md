@@ -14,10 +14,16 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 | `opt_music` | 传入音乐显示选项。`{lyric}` 按歌名和歌手分行测量，为歌词预留稳定宽度。`{title}` 只按歌名测量。 |
 | `opt_cover_player` | 设为 1 时，收起的音乐活动中点击 `media.art` 区域可切回播放器。需要 `media` 权限。 |
 | `opt_avoid_apps` | 逗号分隔的可执行文件名，匹配时也收为细线。需要 `window` 权限。 |
-| `opt_slots` | 空闲信息数量，1 至 4，默认 2。按顺序读取 `opt_left`、`opt_right`、`opt_third`、`opt_fourth`。0 留空，1 时钟，2 日期，3 天气，4 CPU，5 内存，6 电量。 |
+| `opt_slots` | 空闲信息数量，1 至 4，默认 2。按顺序读取 `opt_left`、`opt_right`、`opt_third`、`opt_fourth`，取值见上表。 |
+| `opt_home_slots=1` | 展开首页时通过 `surface.homeSlots` 提供按上述配置解析的字符串数组。空项略过，即使关闭常驻胶囊也会提供。 |
+| `opt_offset` | 水平位置，−100 至 100，默认 0 居中。负数偏左，正数偏右。宿主按屏幕可用空间限制移动范围。 |
+| `opt_lyric_width` | 当 `opt_music={lyric}` 时设置整个歌词胶囊宽度。0 自动，非零限制在 160 至 960 个逻辑像素及屏幕可用宽度内。 |
+| `opt_material=3` | 请求毛玻璃底层。不可用时仍按 `frame.bg` 和 `frame.opacity` 绘制。细线不使用毛玻璃。 |
+| `opt_show_music`、`opt_show_files`、`opt_show_audio`、`opt_show_weather`、`opt_show_notes` | 设为 0 关闭对应模块。天气页仍需 `opt_forecast=1`。文件中转站关闭时不再接收拖入的文件，已存放的文件保留。 |
+| `opt_show_timer`、`opt_show_watch` | 设为 0 仅隐藏收起时的倒计时和秒表。展开时仍可查看和控制。 |
 | `opt_min_width` | 空闲胶囊最小宽度，0 自适应，上限 600。 |
 | `opt_width` | 展开宽度，0 使用预设，非零限制在 440 到 720 之间。 |
-| `opt_parts`、`opt_span` | 用户开启活动并排后，分别限制展示数量（1 至 4）和总宽度（240 至 860）。主活动始终保留。 |
+| `opt_parts`、`opt_span` | 用户开启活动并排后，分别限制展示数量（1 至 4）和总宽度（240 至 860）。主活动始终保留。直接绑定的 choice 字段随「同时显示几个活动」开关展开和折叠。 |
 | `opt_overview` | 设为 1 时，仅在展开的首页提供 `surface.overview`。 |
 
 首页可以用 `surface.pages` 配合 `activities` 和 `surface.overview` 组织摘要。后者提供 CPU、内存百分比、计时秒数，以及权限允许的任务数、媒体标题、音量比例、文件和剪贴板条数。没有相应权限的字段会省略。首页的 `controls` 支持绑定 `page.N`，其中 N 取当前快照的 `page.index`。切换页面后由宿主重新按权限提供详情。
@@ -51,11 +57,12 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 | 清单项 | 含义 |
 | --- | --- |
 | `flash_headset=1` | 需要 `island`、`audio`、`devices` 权限。允许显示蓝牙耳机电量，连接提示另外受 `flash_device` 控制。 |
+| `opt_note_actions=1` | 提供者有 `notifications` 权限时，通知页的 `surface.data.canDismiss` 为真。用 `remove.N` 删除第 N 条（从 0 开始），用 `clear` 清空当前页。仅处理页面快照中的通知，并同步移除 Windows 中对应的消息。旧版宿主不提供此字段，应隐藏删除按钮。 |
 | `opt_note_mode` | 需要 `flash_note=1`、`island` 和 `notifications` 权限。`sequence` 按到达顺序展示，`merge` 保持会话顺序并更新内容，`stack` 把最近的会话提到最前，最多露出三层。省略时沿用原有通知逻辑。 |
 | `opt_note_time` | `banner` 跟随横幅，1 至 180 为独立秒数，`manual` 为手动关闭。 |
 | `flash_note_hover`、`flash_note_count`、`flash_note_glow` | 设为 1 分别启用悬停暂停、待看消息计数和边缘辉光。 |
 
-通知正文、关闭和点击动作由主程序处理。绘制 `frame.alert` 时，从宽度减去 `surface.alert.reserve`，从收起高度减去 `surface.alert.stack`，缺省均为 0。关闭只收起当前预览，数量按钮打开最近通知。队列最多保留 32 项，定时模式下排队超过 30 秒的消息不再补播。全屏、勿扰或切换提供者时清空预览。
+通知正文、关闭和点击动作由主程序处理。收起横幅仅停止预览。通知页的删除按钮才会移除相应的消息。绘制 `frame.alert` 时，从宽度减去 `surface.alert.reserve`，从收起高度减去 `surface.alert.stack`，缺省均为 0。关闭只收起当前预览，数量按钮打开最近通知。队列最多保留 32 项，定时模式下排队超过 30 秒的消息不再补播。全屏、勿扰或切换提供者时清空预览。
 
 音量页的 `surface.data.headset` 含 `name` 和 `battery`。后者的 `left`、`right`、`case`、`single` 分别为左右耳、充电盒及设备整体电量。每项为 `{level,charging}` 或 `null`，电量单位为百分比。连接提示的 `surface.alert.headset` 仅提供左右耳中的较低值或整体电量。未上报时不要画成 0%。
 
