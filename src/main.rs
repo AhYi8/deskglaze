@@ -444,6 +444,8 @@ fn shutdown_clean(keep_shots: bool) {
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     fade::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
+    // 灵动岛等插件的线程局部缓存持有 Direct2D 位图，先于 App 的图形设备释放。
+    raster::reset();
     drop(a);
     beat::stop_all();
     winkey::stop();
