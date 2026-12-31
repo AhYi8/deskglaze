@@ -523,6 +523,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         layer_schedule: Default::default(),
         cover_px: None,
         cover_bmp: None,
+        paths: Default::default(),
     };
     scene.layout(initial, ctl);
     let mut windows = vec![];

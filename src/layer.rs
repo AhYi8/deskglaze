@@ -361,6 +361,8 @@ struct Scene {
     layer_schedule: Schedule,
     cover_px: Option<(u64, u32, Vec<u8>)>,
     cover_bmp: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
+    /// 图片文件的位置：(什么时候确认的, 完整路径)
+    paths: std::cell::RefCell<std::collections::HashMap<String, (Instant, String)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1036,7 +1038,7 @@ impl Scene {
             // 同一张精灵图可能出现多次，查缓存、等解码和实际绘制共享一次路径解析。
             let mut files = std::collections::HashMap::new();
             for (f, _) in canvas::pics(&l.draw, 1.0, s) {
-                files.entry(f).or_insert_with(|| crate::panel::pic_file(&self.id, &self.dir, f).map(|p| p.to_string_lossy().into_owned()));
+                files.entry(f).or_insert_with(|| self.pic_path(f));
             }
             let file = |f: &str| files.get(f).and_then(Option::as_deref);
             let pic = |f: &str, n: i32| file(f).map_or(AppIcon::Missing, |path| self.icons.picture(path, n, true));
@@ -1129,6 +1131,15 @@ impl Scene {
         self.layers = v;
         crate::wall::pick(self.spot_home().mon);
         self.layer_schedule.finish(t0, Instant::now());
+    }
+    /// 图片在哪。桌宠一秒要画几十次，找到的一秒内不再去磁盘上确认，和修改时间的缓存一样；没找到的每次都重新找
+    fn pic_path(&self, f: &str) -> Option<String> {
+        let mut known = self.paths.borrow_mut();
+        if let Some((_, p)) = known.get(f).filter(|v| v.0.elapsed().as_millis() < 1000) { return Some(p.clone()); }
+        let p = crate::panel::pic_file(&self.id, &self.dir, f).map(|p| p.to_string_lossy().into_owned());
+        if known.len() > 256 { known.clear(); }
+        match &p { Some(p) => { known.insert(f.into(), (Instant::now(), p.clone())); } None => { known.remove(f); } }
+        p
     }
     /// 鼠标到了要留意的图层附近：动了才说，走远了说一次
     fn layer_near(&mut self) {
