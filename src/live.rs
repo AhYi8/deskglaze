@@ -323,7 +323,43 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
     } else { vec![] };
     Line { text: clean("text", 80), compact: clean("compactText", 40), priority: word(o,"priority").parse::<u8>().ok().map(|n|n.min(100)), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
+/// 图层的画布指令一帧有几百条，逐条向系统取太慢：先单独取出来，剩下的字段照旧解析。
+/// 写法不常见的返回 None，整条走原来的路
+fn split_draw(s: &str) -> Option<(String, Vec<crate::canvas::Op>)> {
+    use serde_json::value::RawValue;
+    use std::{borrow::Cow, collections::BTreeMap};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Whole<'a> {
+        t: &'a str,
+        #[serde(borrow)] id: Option<&'a RawValue>,
+        #[serde(borrow)] name: &'a RawValue,
+        #[serde(borrow)] mx: Option<&'a RawValue>,
+        #[serde(borrow)] my: Option<&'a RawValue>,
+        #[serde(borrow)] v: BTreeMap<Cow<'a, str>, &'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+    let mut m: Whole = serde_json::from_str(s).ok()?;
+    if m.t != "layer" { return None; }
+    let draw: Vec<Text> = serde_json::from_str(m.v.remove("draw")?.get()).ok()?;
+    let ops = draw.iter().take(crate::canvas::MAX).filter_map(|d| if d.0.contains(';') { crate::canvas::op(&d.0.replace(';', "；")) } else { crate::canvas::op(&d.0) }).collect();
+    let mut rest = format!("{{\"t\":\"layer\",\"name\":{}", m.name.get());
+    for (k, v) in [("id", m.id), ("mx", m.mx), ("my", m.my)] { if let Some(v) = v { rest += &format!(",\"{k}\":{}", v.get()); } }
+    let v: Vec<_> = m.v.iter().map(|(k, v)| format!("{}:{}", quote(k), v.get())).collect();
+    Some((rest + ",\"v\":{" + &v.join(",") + "}}", ops))
+}
 pub fn parse(s: &str) -> Option<Msg> {
+    if s.starts_with(r#"{"t":"layer","#) {
+        if let Some((rest, ops)) = split_draw(s) {
+            let mut m = parse_all(&rest)?;
+            if let What::Layer(p) = &mut m.what { p.draw = Some(ops); }
+            return Some(m);
+        }
+    }
+    parse_all(s)
+}
+fn parse_all(s: &str) -> Option<Msg> {
     if s.starts_with(r#"{"t":"desktop","#) {
         #[derive(serde::Deserialize)]
         struct Report { id: String, data: crate::layer::Notice }
@@ -798,6 +834,22 @@ mod tests {
     use crate::panel::Tag;
     fn mock() -> Worker {
         Worker { tx: Some(Wire { feed: Arc::new(Feed::new(64, 65536)), child: Default::default(), render: None }), ..Default::default() }
+    }
+    /// 单独取画布指令的快路，和整条解析的结果必须一样
+    #[test]
+    fn layer_drawings_parse_the_same_both_ways() {
+        let many = format!("[{}]", vec![r##""rect 1 2 3 4 0 #ff0000""##; crate::canvas::MAX + 5].join(","));
+        let mixed = format!("[\"nope\",{}]", vec![r##""circle 1 2 3 #ff000080""##; crate::canvas::MAX].join(","));
+        let draws = ["[]", r#"["rect 1 2 3 4 0 fg"]"#, r#"["text 0 0 90 20 12 l fg a;b; c","rect 1 2 3 4 0 #12345678"]"#, r#"["text 0 0 90 20 12 l fg \u4f60\"\\\ud83d\ude00 x","","  ","bad","rect 1 2"]"#,
+            r#""rect 1 2 3 4 0 fg;circle 1 1 1 fg""#, "null", "5", r#"["rect 1 2 3 4 0 fg",5,null,"circle 1 1 1 fg"]"#, r#"[["rect 1 2 3 4 0 fg"]]"#, r#"["text 0 0 90 20 12 l fg \ud83d"]"#, &many, &mixed];
+        let rests = ["", r#""x":-5,"y":1e9,"w":"30","h":null,"opacity":.5,"#, r#""x":-5,"y":1e9,"w":"30","h":null,"opacity":0.5,"scale":2,"rotate":9,"#, r#""material":null,"alpha":2,"blur":null,"glass":null,"hit":true,"level":"desktop","near":8,"screen":"a\"b","acceptDrop":["files"],"#, r#""x":1,"x":2,"draw":["circle 9 9 9 fg"],"#];
+        let mut quick = 0;
+        for d in draws { for r in rests { for head in [r#""id":"a","name":"p""#, r#""name":"p\"\n","mx":3,"my":-4.5"#, r#""id":null,"name":7,"mx":null,"my":"1""#, r#""name":"p","other":1"#] { for end in ["}}", "}}x", "}"] {
+            let s = format!(r#"{{"t":"layer",{head},"v":{{{r}"draw":{d}{end}"#);
+            quick += split_draw(&s).is_some() as u32;
+            assert_eq!(parse(&s), parse_all(&s), "{}", &s[..s.len().min(400)]);
+        } } } }
+        assert!(quick > 60, "{quick}");
     }
     #[test]
     fn independent_queues_and_restart_budgets() {

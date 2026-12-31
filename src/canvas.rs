@@ -135,7 +135,7 @@ fn paint(s: &str) -> Option<Paint> {
     Some(Paint::Solid(c, a))
 }
 
-fn op(s: &str) -> Option<Op> {
+pub(crate) fn op(s: &str) -> Option<Op> {
     let mut r = s;
     let ascii = s.is_ascii();
     // 取下一个词；剩下的原样留着，text 的文字里可以有空格
