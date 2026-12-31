@@ -8,7 +8,7 @@
 
 </div>
 
-- **Lightweight.** Built with Rust and Win32, DeskGlaze uses about **15–50 MB** of memory in everyday use. Repeated window previews and animations can raise usage.
+- **Lightweight.** Built with Rust and Win32, DeskGlaze uses about **15–50 MB** of memory in everyday use. Usage goes up as you install more plugins.
 - **Runs alongside Explorer.** DeskGlaze runs independently without replacing, stopping or injecting code into `explorer.exe`. If you hide the Windows taskbar, DeskGlaze restores its previous state when you quit.
 - **Customize your desktop.** Show or hide the Dock and top bar on each display. Preview [14 layouts](docs/guide.en.md#layout) and [23 themes](docs/guide.en.md#themes).
 - **Launch apps.** Pin apps and folders by dragging them onto the Dock. Search by name, Pinyin or initials.
