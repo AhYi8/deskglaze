@@ -94,12 +94,31 @@ fn check_mixer_scroll(a: &mut app::App) {
     a.close_pop();
     let old = (a.cfg.clone(), a.screen, a.scale, a.audio.take());
     a.cfg.mixer_open = false;
-    a.cfg.sound_folded = false;
     a.cfg.control = config::Config::parse("control2=sound,wifi,bt,dark,net,shot,cast,night,power,sys").control;
+    // 只检查点击目标，不打开系统窗口或切换静音。
+    let check_links = |p: &popup::Popup, folded: bool| {
+        let fold = p.find(&|a| matches!(a, Act::SoundFold)).unwrap();
+        let mute = p.find(&|a| matches!(a, Act::Mute)).unwrap();
+        let settings = p.find(&|a| matches!(a, Act::Launch(exe, arg)
+            if exe == r"%SystemRoot%\System32\control.exe" && arg == "mmsys.cpl")).unwrap();
+        assert!(fold.x + fold.w <= mute.x && mute.x + mute.w <= settings.x);
+        let mixer = p.find(&|a| matches!(a, Act::Mixer)).unwrap();
+        let target = if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" };
+        let volume = p.find(&|a| matches!(a, Act::Launch(exe, arg) if exe == target && arg.is_empty())).unwrap();
+        assert!(mixer.x + mixer.w <= volume.x && settings.y + settings.h <= volume.y);
+        let slider = p.find(&|a| matches!(a, Act::Vol));
+        assert_eq!(slider.is_none(), folded);
+        if let Some(r) = slider { assert!(settings.y + settings.h <= r.y); }
+    };
     for (w, h, scale, rows) in [(3840, 2160, 2.5, 4), (1280, 720, 2.0, 1)] {
         a.screen = RECT { left: 0, top: 0, right: w, bottom: h };
         a.scale = scale;
+        a.cfg.sound_folded = true;
         a.toggle(Kind::Control, At::BelowRight(w as f32 / scale - 8.0));
+        a.pop.as_mut().unwrap().go = Default::default();
+        a.draw_pop();
+        check_links(a.pop.as_ref().unwrap(), true);
+        a.cfg.sound_folded = false;
         let mut mix = Mixer::sample();
         let sample = mix.rows[0].clone();
         for n in 4..=100 {
@@ -111,6 +130,7 @@ fn check_mixer_scroll(a: &mut app::App) {
         p.go = Default::default();
         a.draw_pop();
         let p = a.pop.as_mut().unwrap();
+        check_links(p, false);
         let rail = p.mixer.as_ref().unwrap().list.rail.get().unwrap();
         assert_eq!(rail.bot - rail.top, rows as f32 * ROW_H);
         assert!(p.surf.y >= 0 && p.surf.y + p.visible_h <= h);
