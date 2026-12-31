@@ -1026,12 +1026,10 @@ impl Gfx {
     /// 闲下来了：驱动攒着的内存退回去
     pub fn relax(&self) {
         if let Some(u) = &self.gpu {
-            // 单个空闲场景不能对其他插件仍在使用的设备做全局 Trim。
-            if std::sync::Arc::strong_count(&u.dev) == 1 {
-                let _guard = graphics_lock();
-                unsafe { u.ctx.Flush(); }
-                relax(&u.dev);
-            }
+            // 设备由几个插件共用时，要等整个进程都不画了才能调用，见 worker.rs 的 quiet
+            let _guard = graphics_lock();
+            unsafe { u.ctx.Flush(); }
+            relax(&u.dev);
         }
     }
     /// 自检用：假装显卡坏了

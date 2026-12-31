@@ -401,6 +401,7 @@ impl Scene {
             *surface = Surface::bare(crate::SURF_CLASS, false, scale).ok();
         }
         let Some(buf) = surface else { return true };
+        drew();
         let mut files = std::collections::HashMap::new();
         for (f, n) in canvas::pics(&req.ops, req.zoom, req.scale) {
             let image = files.entry((f, n)).or_insert_with(|| {
@@ -465,6 +466,29 @@ impl Scene {
 }
 
 const TRIM_AFTER: Duration = Duration::from_secs(5);
+/// 整个绘制进程这么久没画过东西，才把驱动和堆攒着的内存还给系统
+const QUIET: Duration = Duration::from_secs(15);
+/// 进程里所有插件共用：最后一次画是什么时候，画完以后还过没有
+static DRAWN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+/// 要画东西了
+pub(super) fn drew() { *DRAWN.lock().unwrap() = Some((Instant::now(), false)); }
+/// 安静够久、而且还没还过
+fn quiet(v: Option<(Instant, bool)>, now: Instant) -> bool { v.is_some_and(|(at, done)| !done && now.saturating_duration_since(at) >= QUIET) }
+/// 都不画了就还一次内存；返回是不是不用再惦记
+fn give_back(g: &Gfx) -> bool {
+    {
+        let mut v = DRAWN.lock().unwrap();
+        if !quiet(*v, Instant::now()) { return v.is_none_or(|v| v.1); }
+        if let Some(v) = v.as_mut() { v.1 = true; }
+    }
+    g.relax();
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+    unsafe {
+        if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); }
+        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
+    true
+}
 
 // 只使用嵌入画布的插件不需要检查鼠标和桌面窗口。资源清理完毕后可一直等消息。
 fn wait_ms(now: Instant, deadlines: [Option<Instant>; 3], more: bool, painting: bool) -> u32 {
@@ -615,8 +639,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 scene.icons.pics_trim(&[], false);
             }
             let again = scene.g.slim();
-            if idle && !again {
-                scene.g.relax();
+            // 桌宠睡着、小组件不变时图层还在，也算安静
+            if give_back(&scene.g) && idle && !again {
                 trim = None;
             } else {
                 trim = Some(now + TRIM_AFTER);
@@ -687,6 +711,12 @@ mod tests {
         assert_eq!(frame_rate(old.game_first, 360), 240);
     }
 
+    #[test]
+    fn memory_goes_back_once_after_the_whole_process_is_quiet() {
+        let at = Instant::now();
+        assert!(!quiet(None, at) && !quiet(Some((at, false)), at + QUIET - Duration::from_millis(1)));
+        assert!(quiet(Some((at, false)), at + QUIET) && !quiet(Some((at, true)), at + QUIET * 9));
+    }
     #[test]
     fn idle_canvas_waits_for_messages_without_polling() {
         let now = Instant::now();

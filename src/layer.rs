@@ -1014,6 +1014,7 @@ impl Scene {
         if !self.layer_schedule.ready(t0) { return; }
         self.layer_due = false;
         if !self.layers.iter().any(|l| l.dirty) { return; }
+        worker::drew();
         let mut v = std::mem::take(&mut self.layers);
         // 用完时间后从被推迟的图层继续，持续重画的全屏特效不能堵住后面的桌宠。
         let start = std::mem::take(&mut self.layer_schedule.cursor) % v.len();
