@@ -59,8 +59,12 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | --- | --- |
 | Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
 | Dock → Appearance & layout → Dock indicator color | Select a preset or use **Choose color…** to set any RGB color. Select **A** and set opacity to 100% to restore the original look. Color controls are hidden when the indicator is set to None |
+| Dock → Appearance & layout | Set the screen edge distance to 0–100 px. Resetting the Dock or top bar tint restores the selected material’s default |
+| Chrome profiles in the Dock | Drag each profile’s .lnk shortcut to the Dock. Separate `--profile-directory` arguments identify separate profiles |
+| Appearance → Colors & font | Choose an installed custom font. DeskGlaze uses the system font if the selected family is missing. Icons keep their own font |
 | Appearance → Icons | Customize icon shapes, colors, built-in icons and Dock app icons, or open the icons folder |
-| Alerts & calendar → Calendar | Manage calendar preferences, events and subscriptions even with the top bar off |
+| Alerts & calendar → Calendar | Manage events and subscriptions even with the top bar off. Enable holiday badges and choose a Chinese holiday calendar. Explicit all-day entries such as “春节 假期” or “春节 补班” mark days off or make-up workdays. Badges are off by default |
+| App panel → Content | Use **Add apps or shortcuts…** or right-click an empty area in the app panel to add local `.exe` and `.lnk` files. Removing a manual entry keeps the original file |
 | Dock → Interaction | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
 | Pinned Dock app → Launch settings | Right-click a pinned desktop app to set arguments and a working directory. Extra arguments follow the shortcut’s own arguments. Changes apply on the next launch. Clicking an existing window still switches to it. Arguments are stored as plain text, so leave out passwords and tokens |
 | App context menu → New window placement | Right-click an app in the Dock or App panel to remember its size and position, center it on open, or follow the app (default). Restoring a minimized window keeps its position |
