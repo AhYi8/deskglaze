@@ -524,7 +524,7 @@ impl Popup {
         *y += 32.0;
     }
 
-    fn clear_query(&mut self) {
+    pub(crate) fn clear_query(&mut self) {
         self.query.clear();
         self.sel_all = false;
         self.cursor = Cursor::default();
@@ -3472,6 +3472,10 @@ impl App {
             // 没有面板的插件只收起提醒；面板已经开着就不动
             Act::PlugOpen(id) => {
                 let id = id.clone();
+                if matches!(&self.pop, Some(Popup { kind: Kind::Settings, .. })) {
+                    // 设置窗口的事件在 in_prefs 中分发。先换回普通弹窗槽，保留设置窗口。
+                    return self.in_prefs(|a| a.run(Act::PlugOpen(id)));
+                }
                 if self.plugins.list.iter().any(|p| p.id == id && !p.panel.is_empty()) && self.on_pop(|a| a.panel_id()).as_ref() != Some(&id) { self.open_plugin(&id); }
                 return;
             }

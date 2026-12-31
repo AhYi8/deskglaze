@@ -4,10 +4,10 @@ use super::{Host, Level, ISLE_MUSIC};
 use serde_json::{json, Value};
 
 impl Host {
-    pub fn activities(&self) -> Vec<Value> {
+    pub fn activities(&self, expanded: bool) -> Vec<Value> {
         self.isle_line().into_iter().filter(|id| *id != ISLE_MUSIC).filter_map(|id| {
             let p = self.list.iter().find(|p|p.id==id && !p.too_new())?;
-            let level = match p.on_isle()? {
+            let level = match p.island_level(expanded)? {
                 Level::Passive=>"passive",Level::Active=>"active",Level::Urgent=>"urgent"
             };
             let line = p.isle_bar();
@@ -49,7 +49,7 @@ impl Host {
             return;
         };
         let id = p.id.clone();
-        let mut state = json!({"version":1,"provider":id,"activities":self.activities(),"focus":focus,
+        let mut state = json!({"version":1,"provider":id,"activities":self.activities(open),"focus":focus,
             "expanded":open,"width":size.0.round(),"height":size.1.round()});
         if let Some(surface) = surface {
             state["surface"] = surface;
@@ -242,7 +242,7 @@ mod tests {
             "tool,:music,old".into(),
         ));
         assert_eq!(h.isle().unwrap().id, ISLE);
-        let before = h.activities();
+        let before = h.activities(false);
         assert_eq!(before.len(), 2);
         assert_eq!(before[0]["level"], "urgent");
         assert_eq!(before[0]["value"], 70);
@@ -250,15 +250,36 @@ mod tests {
         h.sets
             .push((ISLE_PREFS.into(), PROVIDER.into(), "other".into()));
         assert_eq!(h.isle().unwrap().id, "other");
-        assert_eq!(h.activities(), before);
+        assert_eq!(h.activities(false), before);
         h.list[1].api = 999;
         assert_eq!(h.isle().unwrap().id, ISLE);
         h.list[0].on = false;
         assert!(h.isle().is_none());
         h.list[1].api = 10;
-        assert_eq!(h.activities(), before);
+        assert_eq!(h.activities(true), before);
         h.list[3].put_isle(None, true, 0);
-        assert_eq!(h.activities().len(), 1);
+        assert_eq!(h.activities(true).len(), 1);
+    }
+
+    #[test]
+    fn expanded_only_never_promotes_a_page_to_a_capsule_dot_or_alert() {
+        let mut h = Host::default();
+        h.list.push(plug("lesson", "api=10\nisland_expanded=1\npanel=custom"));
+        h.list.push(plug("normal", "island=1"));
+        h.list[1].put_isle(crate::panel::isle("normal | level=passive"), true, 0);
+        for level in ["passive", "active", "urgent"] {
+            let entry = crate::panel::isle(&format!("lesson | level={level} bare=1"));
+            assert!(!h.list[0].put_isle(entry, true, 0));
+            assert_eq!(h.list[0].island_level(false), None);
+            assert_eq!(h.activities(false).len(), 1);
+            assert_eq!(h.activities(false)[0]["id"], "normal");
+            assert_eq!(h.activities(true).len(), 2);
+            assert_eq!(h.activities(true)[0]["id"], "lesson");
+            assert_eq!(h.activities(true)[0]["level"], level);
+        }
+        h.list[0].isle_ok = false;
+        assert_eq!(h.activities(true).len(), 1);
+        assert!(!plug("disabled", "island_expanded=0").joins());
     }
 
     #[test]

@@ -475,6 +475,8 @@ pub struct Plugin {
     /// 清单里写了 island=：除了原来的位置，还能上灵动岛；主人有没有允许
     pub isle_on: bool,
     pub isle_ok: bool,
+    /// 只作为展开页签，不参加胶囊、圆点和紧急提醒。
+    pub(crate) isle_expanded: bool,
     /// 上次告诉它的布局
     space: String,
     /// 清单里写的、含 {left:…} 的、算好的活动，以及倒计时到什么时候
@@ -667,6 +669,7 @@ impl Plugin {
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 // 1 是由脚本决定，其他是活动的内容
                 "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
+                "island_expanded" => p.isle_expanded = v == "1",
                 "slot" => match v {
                     "tray_child" => { p.slot = SlotKind::TrayChild; p.slot_bad = false; }
                     _ => { p.slot = SlotKind::None; p.slot_bad = true; }
@@ -725,7 +728,7 @@ impl Plugin {
                 p.every = 0;
             }
         }
-        p.isle_on |= p.ext.surface("island");
+        p.isle_on |= p.isle_expanded || p.ext.surface("island");
         if p.ext.surface("control") { p.shape.get_or_insert(0); }
         p.ext.muted=sets.iter().any(|s|s.0==id && s.1==":sound" && s.2=="0");
         if p.ext.dock.is_some() {
@@ -866,6 +869,10 @@ impl Plugin {
         if !self.on || !self.joins() || self.too_new() || !self.isle_ok { return None; }
         self.isle.as_ref().map(|i| i.level).or((self.place == Place::Island && self.visible()).then_some(Level::Passive))
     }
+    pub fn island_level(&self, expanded: bool) -> Option<Level> {
+        if self.isle_expanded && !expanded { return None; }
+        self.on_isle()
+    }
     /// 岛上显示的内容；提供者就是正在播放的那一行
     pub fn isle_bar(&self) -> &Line { self.isle.as_ref().map_or(&self.bar, |i| &i.line) }
     pub fn isle_draw(&self) -> &[crate::canvas::Op] { self.isle.as_ref().map_or(&[], |i| &i.draw) }
@@ -948,7 +955,7 @@ impl Plugin {
         self.raw_isle = live.clone().filter(|e| [&e.text, &e.sub, &e.value].iter().any(|t| t.contains("{left:")));
         self.count_isle(now);
         // 要紧的弹一下：内容没变不重复，和 notify 合在一起限次数
-        match live.filter(|e| e.level == Level::Urgent) {
+        match live.filter(|e| e.level == Level::Urgent && !self.isle_expanded) {
             Some(e) => if isle && self.isle_ok && self.isle.is_some() && self.popped.as_ref() != Some(&e.text) && may_say(&mut self.said, Instant::now()) { self.popped = Some(e.text); return true; },
             None => self.popped = None,
         }
@@ -1374,7 +1381,7 @@ impl Host {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
             layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
-                || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
+                || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on || n.isle_expanded != p.isle_expanded;
             if self.live.has(&p.id) && p.js==n.js && n.ext.isolated==p.ext.isolated && n.is_provider()==p.is_provider() && !n.too_new() {
                 if n.fields != p.fields {
                     self.live.set_fields(&n.id, &n.fields);

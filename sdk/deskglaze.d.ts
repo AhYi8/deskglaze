@@ -44,7 +44,7 @@ type DGSurface = DGChrome & {page:DGSurfacePage;top:number;idle:string[];accent?
 type DGRegion = DGRect & ({act:string;bind?:never}|{bind:string;act?:never});
 type DGSnapshot = {version:1;surface?:DGSurface;provider:string;rev:number;focus:string;width:number;height:number;expanded:boolean;activities:(DGActivity & {id:string;canvas:boolean})[]};
 type DGFrame = DGChromeFrame & {rev:number;status?:string;bodyHeight?:number;body?:string[];controls?:DGRegion[];bg?:string;radius?:number;draw?:string[];compact?:string[];header?:string[];buttons?:(DGRect & {act:string})[]};
-type DGControl = DGItem & {tag?:string;type?:string;id?:string;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[]};
+type DGControl = DGItem & {tag?:string;type?:string;id?:string;panel_only?:boolean;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[]};
 type DGNotice={id?:string;title:string;sub?:string;icon?:string;sound?:string;actions?:{text:string;act:string}[]};
 type DGService={id:string;name:string;version:number};
 type DGSound={id:number;pause():Promise<void>;resume():Promise<void>;setVolume(value:number):Promise<void>;stop():Promise<void>};

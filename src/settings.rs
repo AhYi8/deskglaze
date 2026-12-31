@@ -3183,6 +3183,11 @@ impl App {
         if !x.version.is_empty() { r.info(t!("set.plugins.ver"), &x.version, None); }
         r.end();
         if let Some(oops) = oops { r.note(&oops); }
+        // 展开页只展示摘要。即使隐藏了顶栏，也能从插件详情打开完整编辑面板。
+        if x.on && x.isle_expanded && x.panel == "custom" && !x.too_new() {
+            r.btns(vec![(t!("menu.plugin.panel"), r.g.fg(), Act::PlugOpen(x.id.clone()))]);
+            r.end();
+        }
         let mut group_parent: Option<&str> = None;
         let mut group_top = 0.0f32;
         let mut group_bot = 0.0f32;

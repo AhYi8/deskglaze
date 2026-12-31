@@ -235,7 +235,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 36] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act", "indent"];
+const KEYS: [&str; 37] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act", "indent", "panel_only"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -266,7 +266,7 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     for k in KEYS {
         let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
-        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop" | "indent") && v != "1" { continue; }
+        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop" | "indent" | "panel_only") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
     e
@@ -1085,6 +1085,11 @@ mod tests {
         assert_eq!((i.w, i.draw.len(), i.bare), (180.0, 2, false));
         let bare = |v: &str| out(&format!(r#"{{"t":"out","id":"a","island":{{"text":"a","bare":{v}}}}}"#)).isle.unwrap().unwrap().bare;
         assert!(bare("true") && !bare("false"));
+        let v = ui(r#"[{"tag":"canvas","draw":["circle 1 1 1 fg"]},{"tag":"button","panel_only":true,"act":"new"},{"tag":"canvas","panel_only":1,"act":"pick"},{"tag":"row","panel_only":false},{"tag":"input"}]"#);
+        assert_eq!(v.len(), 5);
+        assert_eq!(v.iter().filter(|e| e.on_island(true)).map(|e| e.tag).collect::<Vec<_>>(), [Canvas, Row]);
+        assert_eq!(v.iter().filter(|e| e.on_island(false)).map(|e| e.tag).collect::<Vec<_>>(), [Row]);
+        assert!(crate::panel::el("button edit | panel_only=1").unwrap().panel_only);
     }
     #[test]
     fn pokes() {

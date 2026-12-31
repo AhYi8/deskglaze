@@ -783,7 +783,7 @@ impl App {
                 if !p.visible() || media::get(|_|()).is_none() || !self.isle_hears() { continue; }
                 if media::playing() { v.push(A::Music(i)); } else { paused = Some(A::Music(i)); }
             } else {
-                match p.on_isle() { Some(plugin::Level::Passive) => low.push(A::Plug(i)), Some(_) => v.push(A::Plug(i)), None => {} }
+                match p.island_level(open) { Some(plugin::Level::Passive) => low.push(A::Plug(i)), Some(_) => v.push(A::Plug(i)), None => {} }
             }
         }
         v.extend(paused);
@@ -1013,7 +1013,7 @@ impl App {
     fn isle_els(&self, k: usize) -> (Vec<(El, R)>, f32) {
         let Some(p) = self.plugins.list.get(k) else { return (vec![], 0.0) };
         let bare = p.isle_bare();
-        let v: Vec<El> = p.els().iter().filter(|e| matches!(e.tag, Tag::Row | Tag::Bar | Tag::Button | Tag::Cell) || bare && e.tag == Tag::Canvas).take(24).cloned().collect();
+        let v: Vec<El> = p.els().iter().filter(|e| e.on_island(bare)).take(24).cloned().collect();
         let cap = if bare { TALL_BARE.min((self.screen.bottom - self.screen.top) as f32 / self.scale - HEAD - 14.0 - 24.0) } else { TALL };
         let l = panel::lay(&v, -panel::PAD, self.isle_w() - 36.0 + 2.0 * panel::PAD, |_, _| 1);
         let v: Vec<(El, R)> = l.at.into_iter().filter(|(_, r)| r.y + r.h <= cap).map(|(i, r)| (v[i].clone(), r)).collect();
@@ -1024,8 +1024,8 @@ impl App {
     pub fn isle_pics(&self) -> Vec<String> {
         let Some(i) = &self.island else { return vec![] };
         let open = i.open || i.moving();
-        self.plugins.list.iter().filter(|p| p.on_isle().is_some()).flat_map(|p| {
-            let page = p.els().iter().filter(move |e| open && p.isle_bare() && e.tag == Tag::Canvas).flat_map(|e| &e.draw);
+        self.plugins.list.iter().filter(|p| p.island_level(open).is_some()).flat_map(|p| {
+            let page = p.els().iter().filter(move |e| open && !e.panel_only && p.isle_bare() && e.tag == Tag::Canvas).flat_map(|e| &e.draw);
             p.isle_draw().iter().chain(page).filter_map(|o| match o { crate::canvas::Op::Img(_, f) => panel::pic_file(&p.id, &p.dir, f), _ => None })
         }).map(|f| f.to_string_lossy().into_owned()).collect()
     }
@@ -1060,7 +1060,7 @@ impl App {
     pub fn isle_pops(&mut self) {
         for id in std::mem::take(&mut self.plugins.pops) {
             if self.cfg.dnd || self.full || self.island.as_ref().is_none_or(|i| i.open) { continue; }
-            let Some(p) = self.plugins.list.iter().find(|p| p.id == id && p.on_isle().is_some()) else { continue };
+            let Some(p) = self.plugins.list.iter().find(|p| p.id == id && p.island_level(false).is_some()) else { continue };
             let b = p.isle_bar();
             let f = Flash::Msg(if b.icon != 0 { b.icon } else { 0xEA86 }, b.color.unwrap_or(0x0A84FF), p.isle_text().into(), Some(p.isle_sub()).filter(|s| *s != p.isle_text()).unwrap_or("").into(), Some(Act::PlugOpen(id)));
             self.island_flash(f);
