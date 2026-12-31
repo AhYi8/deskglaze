@@ -205,6 +205,47 @@ pub fn run() {
                 }
                 with(|a| a.cfg.clock = clock);
             }
+            // 图标晃动时只画一块的 Dock，和整个重画的一样。抗锯齿取整，每个颜色最多差 1
+            "dockpart" => {
+                pump(600);
+                with(|a| {
+                    let file = |a: &app::App, k: &str| { let f = out.join(format!("dockpart-{k}.bmp")); a.dock.surf.save(&f); std::fs::read(f).unwrap_or_default() };
+                    let ids: Vec<u32> = a.dock.spots().iter().map(|s| dock::tag_of(&s.0.key)).collect();
+                    a.draw_dock();
+                    let rest = file(a, "rest");
+                    let (mut worst, mut tried, mut cut, mut moved) = (0, 0, 0, 0);
+                    for (n, on) in [vec![0], vec![ids.len() - 1], (0..ids.len()).collect::<Vec<_>>(), (0..ids.len()).step_by(3).collect()].into_iter().enumerate() {
+                        for i in on { a.dock.poke(ids[i], if n % 2 == 0 { None } else { Some((9.0, -14.0)) }); }
+                        for t in [0.02, 0.08, 0.15, 0.24, 0.33, 0.5, 0.9, 9.0] {
+                            a.dock.sway_at = Some(t);
+                            a.dock.only_sway = true;
+                            let t0 = Instant::now();
+                            a.draw_dock();
+                            let short = t0.elapsed();
+                            let bit = a.dock.patched;
+                            let one = file(a, "part");
+                            let t0 = Instant::now();
+                            a.draw_dock();
+                            let long = t0.elapsed();
+                            let all = file(a, "full");
+                            let off = if one.len() == all.len() { one.iter().zip(&all).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255) } else { 255 };
+                            if off > 1 {
+                                let w = a.dock.surf.w as usize;
+                                let at: Vec<_> = one[54..].iter().zip(&all[54..]).enumerate().filter(|(_, (a, b))| a.abs_diff(**b) > 1).map(|(i, (a, b))| (i / 4 % w, i / 4 / w, i % 4, *a, *b)).collect();
+                                say(format!("dockpart 差得多的 {} 处，窗口 {}×{} 缩放 {}：{:?}", at.len(), w, a.dock.surf.h, a.scale, &at[..at.len().min(12)]));
+                            }
+                            tried += 1;
+                            cut += bit.is_some() as i32;
+                            moved += (all != rest) as i32;
+                            worst = worst.max(off);
+                            say(format!("dockpart {n} t={t} 范围={:?} 最多差={off} 只画一块={:.2}ms 整个={:.2}ms", bit.map(|r| (r.x.round(), r.y.round(), r.w.round(), r.h.round())), short.as_secs_f64() * 1e3, long.as_secs_f64() * 1e3));
+                        }
+                        a.dock.clear_pokes();
+                    }
+                    a.dock.sway_at = None;
+                    say(format!("dockpart 共 {tried} 次 只画一块 {cut} 次 图标真的动了 {moved} 次 最多差={worst} 通过={}", tried == cut && moved > tried / 2 && worst <= 1));
+                });
+            }
             "statusicons" => {
                 with(|a| {
                     let old = (a.st.net, a.st.battery, a.cfg.st_percent);

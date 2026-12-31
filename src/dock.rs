@@ -322,6 +322,13 @@ fn sway(t: f32) -> f32 {
     let top = (W / A).atan() / W;
     (-A * (t - top)).exp() * (W * t).sin() / (W * top).sin() * ((SWAY - t) / 0.15).min(1.0)
 }
+/// 晃开的图标连同角标、进度条最多占多大：角标会伸出图标右边和上边一点
+fn swing_box(r: R) -> R { R::new(r.x - 6.0, r.y - 6.0, r.w + 20.0, r.h + 12.0) }
+/// 两块合起来
+fn both(a: R, b: R) -> R {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    R::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+}
 /// 几下叠在一起偏了多少（内部坐标）。不能晃出 Dock 的窗口，也不能盖住下面的指示点
 fn swayed(v: impl Iterator<Item = ((f32, f32), f32)>, icon: f32) -> (f32, f32) {
     let (x, y) = v.fold((0.0, 0.0), |a, (by, t)| { let k = sway(t); (a.0 + by.0 * k, a.1 + by.1 * k) });
@@ -394,6 +401,15 @@ pub struct Dock {
     bounce: HashMap<String, Bounce>,
     /// 插件拨过的图标：(哪个, 往哪边拨多远, 何时)
     pokes: Vec<(String, (f32, f32), Instant)>,
+    /// 这一次只有图标在晃，别的都没变：只重画晃到的那一块
+    pub only_sway: bool,
+    /// 上次画的时候晃开的图标占了哪一块，和当时的窗口大小
+    swung: Option<(R, (i32, i32))>,
+    /// 自检：上次只画了哪一块；把晃动停在拨出去后的第几秒
+    #[cfg(feature = "shot")]
+    pub patched: Option<R>,
+    #[cfg(feature = "shot")]
+    pub sway_at: Option<f32>,
     pub drag: Option<Drag>,
     /// 正在拖动，或松手后还没停稳
     pub carry: Option<Carry>,
@@ -484,7 +500,12 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, slide: 0.0, dirty: true, edge_hit: false,
-            bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
+            bounce: HashMap::new(), pokes: vec![], only_sway: false, swung: None,
+            #[cfg(feature = "shot")]
+            patched: None,
+            #[cfg(feature = "shot")]
+            sway_at: None,
+            drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
     // 内部坐标从桌面向屏幕边缘递增。顶部 Dock 按屏幕下沿对齐图标，
@@ -569,6 +590,8 @@ impl Dock {
             Some((it, what, Self::out(self.pos, h, *r)))
         }).collect()
     }
+    #[cfg(feature = "shot")]
+    pub fn clear_pokes(&mut self) { self.pokes.clear(); }
     #[cfg(feature = "shot")]
     pub fn poked(&self) -> usize { self.pokes.len() }
     /// 拨一下图标：(x, y) 是屏幕方向上拨出去多远，不写就往屏幕里弹。没有这个图标、它正晃得厉害就不理
@@ -1028,9 +1051,11 @@ impl App {
     pub fn draw_dock(&mut self) {
         if crate::display_power::off() { return; }
         self.dock.dirty = false;
+        let only_sway = std::mem::take(&mut self.dock.only_sway);
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
         if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
+        let spotted = !self.dock.spots.is_empty();
         self.dock.spots.clear();
         if self.full { return self.sync_dock_sensor(); }
         if !self.cfg.dock_on() {
@@ -1191,17 +1216,39 @@ impl App {
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
         let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
-        let Dock { surf, items, bounce, pokes, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, .. } = &mut self.dock;
+        #[cfg(feature = "shot")]
+        let sway_at = self.dock.sway_at;
+        let age = |t: &Instant| {
+            #[cfg(feature = "shot")]
+            if let Some(t) = sway_at { return t; }
+            t.elapsed().as_secs_f32()
+        };
+        let sways: Vec<_> = self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)).collect();
+        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
+            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
+        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
+            #[cfg(feature = "shot")]
+            patched,
+            .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
         let apart = self.busy && still;
+        // 应用给的角标图是另外叠上去的，要按整张画面取底色，有的话还是整个画
+        let part = if only_sway && still && !spotted && !hidden && !waking && surf.shown.get()
+            && !items.iter().any(|it| it.wins.iter().any(|h| pics.contains_key(h))) {
+            swung.filter(|v| v.1 == (surf.w, surf.h)).map(|v| swing.map_or(v.0, |s| both(v.0, s)))
+        } else { None };
+        // 没有晃开的，下次就从图标们原来的位置算起：一块空的
+        *swung = Some((swing.or(part).unwrap_or(out(R::new(plate.x, plate.y, 1.0, 1.0))), (surf.w, surf.h)));
+        #[cfg(feature = "shot")]
+        { *patched = part; }
         let (mut runs, mut spots) = (vec![], vec![]);
         faces.clear();
         for (i, it) in items.iter().enumerate() {
             if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((it.key.clone(), b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
         }
-        surf.draw_then(&self.g, 255, None, |g| {
+        surf.draw_then(&self.g, 255, part, |g| {
             let mut tags = vec![];
             // 仅在底板还没滑到感应条时接住鼠标。展开后留出透明空隙，让下方应用继续接收点击。
             if waking {
@@ -1264,7 +1311,7 @@ impl App {
                 let down = drag.as_ref().is_some_and(|d| !d.on && d.key == it.key);
                 let press = go.lit(&format!("press{}", it.key), down);
                 if press > 0.0 { r = r.inset(r.w * c.motion().press * press); }
-                let by = if top == Some(i) { (0.0, 0.0) } else { swayed(pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, p.2.elapsed().as_secs_f32())), c.icon) };
+                let by = if top == Some(i) { (0.0, 0.0) } else { sways[i] };
                 (r.x, r.y) = (r.x + by.0, r.y + by.1);
                 let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
                 // 新图标长出来

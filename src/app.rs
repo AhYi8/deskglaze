@@ -2616,8 +2616,11 @@ impl App {
             }
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
             if !d.due(&self.cfg) { continue; }
-            self.layer_changed(false);
+            // 图标原地晃动不算换位置，不用重新告诉插件
+            let only_sway = !d.dirty && !d.gliding(&self.cfg);
+            if !only_sway { self.layer_changed(false); }
             self.at_view(i, |a| {
+                a.dock.only_sway = only_sway;
                 let was = a.dock.hidden();
                 a.dock.step(&a.cfg.o);
                 let flipped = was != a.dock.hidden();
