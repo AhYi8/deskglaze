@@ -124,6 +124,8 @@ pub struct Bar {
     on_tray: Option<tray_tip::Hover>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
     pub plate: bool,
+    /// 已绘制的灵动岛留白宽度和相对屏幕中心的偏移。
+    pub isle_slot: (f32, f32),
     /// 自动隐藏时鼠标是否正在顶栏/边缘感应区上
     pub mouse: bool,
     /// 自动隐藏进度：0.0 完全显示，1.0 完全收起
@@ -148,7 +150,7 @@ impl Bar {
         Ok(Bar {
             edge: None,
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
+            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -289,32 +291,41 @@ fn slot(rs: &[R], from: usize, x: f32) -> usize {
     rs.iter().enumerate().filter(|(i, r)| *i != from && x > r.x + r.w / 2.0 - if *i > from { rs[from].w } else { 0.0 }).count()
 }
 
-/// 岛的两侧各有 half 宽：一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
+/// 顶栏可能比屏幕短，只保留与岛相交的部分。平衡、压缩、悬浮放大和绘制共用同一组宽度。
+fn island_space(width: f32, (gap, shift): (f32, f32)) -> Option<[f32; 3]> {
+    if gap <= 0. || width <= 0. { return None; }
+    let center = width * 0.5 + shift;
+    let left = (center - gap * 0.5).clamp(0., width);
+    let end = (center + gap * 0.5).clamp(0., width);
+    (end > left).then_some([left, end - left, width - end])
+}
+
+/// 一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
 /// 托盘、时钟等留在原位，不拆散
-fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32, legacy: impl Fn(usize) -> bool) {
+fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, [left, _, right]: [f32; 3], legacy: impl Fn(usize) -> bool) {
     let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
     let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
     let movable = |p: &Piece| plug(p) || matches!(p.d, D::Slot);
     let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::Edit | Hit::Window);
-    if sum(r) > half {
+    if sum(r) > right {
         // 菜单可以让位，算空间时不计
-        let mut room = half - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
+        let mut room = left - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
         let mut i = 0;
-        while i < r.len() && sum(r) > half {
+        while i < r.len() && sum(r) > right {
             if movable(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
         }
     } else {
         for i in (0..l.len()).rev() {
-            if sum(l) <= half { break; }
-            if movable(&l[i]) && sum(r) + l[i].w <= half { r.insert(0, l.remove(i)); }
+            if sum(l) <= left { break; }
+            if movable(&l[i]) && sum(r) + l[i].w <= right { r.insert(0, l.remove(i)); }
         }
     }
-    while sum(l) > half { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
+    while sum(l) > left { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
     // 只有未声明紧凑文字、也没有图标的旧插件才截短文字。其余由 adaptive 按优先级处理。
     let clip = |p: &Piece| matches!(p.hit, Hit::Plug(i) if legacy(i));
-    for v in [l, r] {
+    for (v, limit) in [(l, left), (r, right)] {
         const MIN: f32 = 72.0;
-        let (over, slack) = (sum(v) - half, v.iter().filter(|p| clip(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
+        let (over, slack) = (sum(v) - limit, v.iter().filter(|p| clip(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
         if over <= 0.0 || slack <= 0.0 { continue; }
         // 多压半个像素，免得舍入后仍差一点
         let k = ((over + 0.5) / slack).min(1.0);
@@ -323,18 +334,18 @@ fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32, legacy: impl Fn(us
 }
 
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
-/// isle：中间是给灵动岛留的空位，岛不会动，所以空位必须在正中，右侧不能越过它
-fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize); 3] {
+fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
     let total = x1 - x0;
     // 右侧放不下时从最左边的块开始舍弃
-    let most = if isle { (total - w[1].iter().sum::<f32>()).max(0.0) / 2.0 } else { total * 0.75 };
+    let most = isle.map_or(total * 0.75, |space| space[2]);
     let (mut rs, mut rw) = (w[2].len(), 0.0);
     while rs > 0 && rw + w[2][rs - 1] <= most { rs -= 1; rw += w[2][rs]; }
     let r0 = x1 - rw;
     let (mut ce, mut cw) = (0, 0.0);
     while ce < w[1].len() && cw + w[1][ce] <= r0 - x0 { cw += w[1][ce]; ce += 1; }
     // 中间区域尽量居中，被右侧挤到时左移
-    let c0 = (x0 + (total - cw) / 2.0).min(r0 - cw).max(x0);
+    let c0 = isle.map_or_else(|| (x0 + (total - cw) / 2.0).min(r0 - cw).max(x0), |space| x0 + space[0]);
+    if isle.is_some() { ce = w[1].len(); }
     let limit = if ce > 0 { c0 } else { r0 };
     let (mut le, mut lw) = (0, 0.0);
     while le < w[0].len() && x0 + lw + w[0][le] <= limit { lw += w[0][le]; le += 1; }
@@ -626,19 +637,19 @@ impl App {
         }
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| { let m = crate::config::mod_id(*m); self.stand_in(m).map(|p| vec![p]).unwrap_or_else(|| self.pieces(m, &tray)) }).collect());
         let pad = 8.0 + rad * 0.3;
-        // 灵动岛占据正中，原本居中的模块移到右侧最前面
-        let gap = self.island_gap();
-        if gap > 0.0 {
+        self.bar.isle_slot = self.island_slot();
+        let space = island_space(plate.w - 2.0 * pad, self.bar.isle_slot);
+        if let Some(limits @ [_, gap, _]) = space {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
             let [l, _, r] = &mut zones;
-            balance(l, r, (plate.w - 2.0 * pad - gap) / 2.0, |i| {
+            balance(l, r, limits, |i| {
                 let l = &self.plugins.list[i].bar;
                 l.compact.is_empty() && l.icon == 0 && l.priority.is_none() && l.box_w == 0.0
             });
         }
-        if c.float_islands { self.expand_module(&mut zones, plate.w - 2.0 * pad, gap); }
-        let (compact, overflow) = adaptive::fit(&mut zones, plate.w - 2.0 * pad, gap, |i| {
+        if c.float_islands { self.expand_module(&mut zones, plate.w - 2.0 * pad, space); }
+        let (compact, overflow) = adaptive::fit(&mut zones, plate.w - 2.0 * pad, space, |i| {
             let p = &self.plugins.list[i];
             let line = &p.bar;
             let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
@@ -655,7 +666,7 @@ impl App {
         let mut slot_right: Option<i32> = None;
         let away = self.away();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
-        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, gap > 0.0);
+        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, space);
         let cards = if c.float_islands {
             let cards = floating::plates(&zones, &pos, plate);
             self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur);
@@ -1768,7 +1779,7 @@ mod tests {
         assert_eq!((spread(4, 3, true), spread(1, 9, true)), (vec![-7.0, 0.0, 7.0], vec![-7.0, 0.0, 7.0]));
         assert_eq!((spread(2, 5, true), spread(3, 5, true), spread(1, 5, false)), (vec![0.0], vec![0.0], vec![0.0]));
     }
-    use super::{arrange, balance, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use super::{arrange, balance, island_space, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
     #[test]
     fn sensor_reserves_only_the_top_right_corner() {
@@ -1808,20 +1819,30 @@ mod tests {
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右
-        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0, false);
+        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0, None);
         assert_eq!(p, [(0.0, 0, 2), (450.0, 0, 1), (900.0, 0, 2)]);
         // 左侧太长：截断，不与中间重叠
-        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0, false)[0].2, 2);
+        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0, None)[0].2, 2);
         // 右侧太长：舍弃最左边的块
-        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, false)[2], (300.0, 1, 3));
+        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, None)[2], (300.0, 1, 3));
         // 有灵动岛：空位始终在正中，右侧放不下的舍弃，左侧也不越过
-        assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, true), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+        assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, Some([400., 200., 400.])), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+    }
+    #[test]
+    fn shifted_island_reserves_only_the_intersection() {
+        let space = island_space(1000., (200., 150.));
+        assert_eq!(space, Some([550., 200., 250.]));
+        assert_eq!(arrange([&[100.; 7], &[200.], &[100.; 6]], 12., 1012., space),
+            [(12., 0, 5), (562., 0, 1), (812., 4, 6)]);
+        assert_eq!(island_space(300., (200., -200.)), Some([0., 50., 250.]));
+        assert_eq!(island_space(300., (200., 300.)), None);
+        assert_eq!(island_space(300., (400., 0.)), Some([0., 300., 0.]));
     }
     #[test]
     fn beside_island() {
         let p = |w: f32, hit: Hit| Piece { w, hit, d: D::Gap };
         let run = |mut l: Vec<Piece>, mut r: Vec<Piece>| {
-            balance(&mut l, &mut r, 400.0, |_| true);
+            balance(&mut l, &mut r, [400., 200., 400.], |_| true);
             [l, r].map(|v| v.into_iter().map(|p| (p.w.round() as i32, p.hit)).collect::<Vec<_>>())
         };
         // 放得下：原样
@@ -1841,12 +1862,12 @@ mod tests {
         // 声明式插槽：右侧放不下时可挪到左侧，但不被文字压缩逻辑压窄
         let mut l = vec![p(80.0, Hit::Logo)];
         let mut r = vec![Piece { w: 260.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
-        balance(&mut l, &mut r, 400.0, |_| true);
+        balance(&mut l, &mut r, [400., 200., 400.], |_| true);
         assert_eq!(l.iter().map(|p| (p.w.round() as i32, matches!(p.d, D::Slot))).collect::<Vec<_>>(), vec![(80, false), (260, true)]);
         assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![220]);
         let mut l = vec![p(250.0, Hit::App)];
         let mut r = vec![Piece { w: 240.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
-        balance(&mut l, &mut r, 400.0, |_| true);
+        balance(&mut l, &mut r, [400., 200., 400.], |_| true);
         assert_eq!(r[0].w.round() as i32, 240);
     }
     #[test]

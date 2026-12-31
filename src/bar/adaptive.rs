@@ -16,19 +16,15 @@ pub(super) enum Mode {
 pub(super) fn fit(
     zones: &mut [Vec<Piece>; 3],
     width: f32,
-    gap: f32,
+    space: Option<[f32; 3]>,
     options: impl Fn(usize) -> Options,
 ) -> (HashMap<usize, Mode>, Vec<usize>) {
     let mut widths: [f32; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).sum());
-    let limit = if gap > 0. {
-        (width - gap) * 0.5
-    } else {
-        width * 0.75
-    };
+    let limit = space.map_or(width * 0.75, |limits| limits[2]);
     let fits = |w: &[f32; 3]| {
         w[2] <= limit
-            && if gap > 0. {
-                w[0] <= limit
+            && if let Some(limits) = space {
+                w[0] <= limits[0]
             } else {
                 w.iter().sum::<f32>() <= width && (w[1] == 0. || w[0] <= (width - w[1]) / 2.)
             }
@@ -53,10 +49,10 @@ pub(super) fn fit(
             if fits(&widths) {
                 break 'outer;
             }
-            if gap > 0. && widths[z] <= limit {
+            if space.is_some_and(|limits| widths[z] <= limits[z]) {
                 continue;
             }
-            if gap == 0. {
+            if space.is_none() {
                 // The centre is allowed to slide left, but never right (see arrange).
                 if widths[2] > limit && z != 2 {
                     continue;
@@ -113,7 +109,7 @@ mod tests {
             vec![p(60., Hit::Clock)],
             vec![p(60., Hit::Plug(1))],
         ];
-        let (m, hidden) = fit(&mut rows, 400., 0., |_| Options {
+        let (m, hidden) = fit(&mut rows, 400., None, |_| Options {
             priority: 50,
             short: 75.,
             icon: 28.,
@@ -141,7 +137,7 @@ mod tests {
                     })
                     .collect(),
             ];
-            let (m, hidden) = fit(&mut rows, width, 0., |i| Options {
+            let (m, hidden) = fit(&mut rows, width, None, |i| Options {
                 priority: [99, 10, 50][i],
                 short: 50.,
                 icon: 32.,
@@ -160,7 +156,7 @@ mod tests {
                 })
                 .collect(),
         ];
-        let (_, hidden) = fit(&mut rows, 180., 0., |i| Options {
+        let (_, hidden) = fit(&mut rows, 180., None, |i| Options {
             priority: [101, 10, 50][i],
             short: 0.,
             icon: 0.,

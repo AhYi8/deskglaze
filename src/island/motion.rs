@@ -175,6 +175,16 @@ impl<'a> Pair<'a> {
             mix(self.small.radius, self.large.radius),
         )
     }
+    // 让展开图层上的角标跟随共享图层的坐标和大小。
+    pub fn overlay(&self, bounds: R, p: f32, [x, y, w, h]: [f32; 4]) -> Option<R> {
+        let [left, top, width, height] = self.large.rect;
+        if width <= 0. || height <= 0. || x < left || y < top || x+w > left+width || y+h > top+height {
+            return None;
+        }
+        let (q, _) = self.at(bounds, p);
+        let (sx, sy) = (q.w / width, q.h / height);
+        Some(R::new(q.x + (x-left)*sx, q.y + (y-top)*sy, w*sx, h*sy))
+    }
     pub fn anchor(&self, r: R, p: f32) -> Option<R> {
         if !self.small.follow {
             return None;
@@ -314,6 +324,9 @@ mod tests {
         let pair = pairs.into_iter().next().unwrap();
         let (mid, r) = pair.at(bounds, 0.5);
         assert_eq!((mid.x, mid.y, mid.w, r), (59., 28., 40., 8.));
+        let badge = pair.overlay(bounds, 0.5, [59., 91., 15., 15.]).unwrap();
+        assert_eq!((badge.x, badge.y, badge.w, badge.h), (89., 58., 10., 10.));
+        assert!(pair.overlay(bounds, 0.5, [75., 91., 15., 15.]).is_none());
         assert_eq!(pair.anchor(bounds, 0.).unwrap().x, bounds.x);
         for i in 0..=40 {
             let p = i as f32 / 40.;

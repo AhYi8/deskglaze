@@ -241,7 +241,7 @@ fn island_above_top_dock_and_fullscreen_input() {
     a.cfg.dock_pos = 3;
     a.cfg.autohide = false;
     a.plugins.list.push(crate::plugin::test_plugin("island", "place=island\nopt_avoid=1"));
-    a.island = Some(crate::island::Island::new(a.scale).unwrap());
+    a.island = Some(crate::island::Island::new(a.scale, None).unwrap());
     a.island_update();
     a.layout_dock();
     a.draw_dock();

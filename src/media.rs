@@ -27,6 +27,8 @@ pub struct Now {
     pub dur: f64,
     timeline: Timeline,
     seek_rejected: bool,
+    /// 部分播放器确认了跳转却仍在原处播放。记录原位置、目标和确认时刻，仅核对后续的新时间轴。
+    seek_check: Option<(f64, f64, Instant)>,
     at: Option<Instant>,
     /// 播放器上次上报的 (位置, 上报时刻)，没变就说明它没有新消息
     raw: (i64, i64),
@@ -54,6 +56,13 @@ pub struct Now {
 /// 在播放却没有标题，等这么久才拿应用名顶上：有的播放器换歌时会先清空标题，马上顶上会闪一下
 const BLANK: Duration = Duration::from_millis(1500);
 const TRACK_GRACE: Duration = Duration::from_millis(800);
+// Edge 的网页播放器切换曲目时可能先暂停、停止，甚至短暂撤销系统会话。
+const EDGE_RECHECK: Duration = Duration::from_millis(420);
+
+fn edge_session(app: &str) -> bool {
+    let id = player_id(app);
+    id == "msedge" || id.starts_with("msedge.") || id.starts_with("microsoft.microsoftedge_")
+}
 // 从播放器或系统媒体键切歌时拿不到操作指令，只对 QQ 音乐短暂的 Stopped 做一次复查。
 const QQ_STOP_RECHECK: Duration = Duration::from_millis(120);
 
@@ -64,6 +73,8 @@ struct TrackWait {
     blank: Option<(String, Instant)>,
     /// 上一首 / 下一首指令的目标应用和有效期。
     skip: Option<(String, Instant)>,
+    /// 岛上明确按下了播放/暂停，不等切歌保护。
+    toggle: Option<(String, Instant)>,
     /// 首次发现加载中时确定的截止时间。
     until: Option<Instant>,
 }
@@ -84,14 +95,27 @@ impl TrackWait {
 
     fn transport(&mut self, app: String, command: u8, now: Instant) {
         if matches!(command, 0 | 2) {
+            self.toggle = None;
             self.skip = Some((app, now + TRACK_GRACE));
-        } else if self.skip.as_ref().is_some_and(|(target, _)| *target == app) {
-            // 切歌后马上点暂停，不能把这次暂停也当成加载过程。
+        } else {
+            self.toggle = Some((app, now + TRACK_GRACE));
             self.skip = None;
+            self.until = None;
         }
     }
 
-    // 会话消失通常是播放器已退出。只有刚向这个播放器发过切歌指令才等它重建会话。
+    // 同一轮先暂停又丢失会话时沿用原截止时间，不能每次都再等一轮。
+    fn edge_hold(&mut self, old: &Now, now: Instant) -> Option<Instant> {
+        if !old.playing || old.video || old.plain || old.local.is_some() || !edge_session(&old.app)
+            || self.toggle.as_ref().is_some_and(|(app, end)| app == &old.app && now < *end) {
+            return None;
+        }
+        let deadline = self.skip.as_ref().filter(|(app, end)| app == &old.app && now < *end)
+            .map_or(now + EDGE_RECHECK, |(_, end)| *end);
+        self.hold_until(now, deadline)
+    }
+
+    // 其它播放器只有刚发过切歌指令才等它重建会话。
     fn hold_skip(&mut self, old: &Now, now: Instant) -> Option<Instant> {
         let (app, until) = self.skip.as_ref()?;
         if old.app != *app || old.video || old.plain || old.local.is_some() || now >= *until { return None; }
@@ -99,6 +123,9 @@ impl TrackWait {
     }
 
     fn smtc(&mut self, old: &Now, status: Option<Status>, title: Option<&str>, now: Instant) -> Option<Instant> {
+        if !matches!(status, Some(Status::Playing | Status::Changing)) {
+            if let Some(end) = self.edge_hold(old, now) { return Some(end); }
+        }
         // QQ 音乐在托盘中一旦不再播放就会被岛隐藏。换歌时它先上报 Stopped，
         // 接着才换标题，随后还可能在 Changing 和 Playing 之间来回切换。
         if old.playing && !old.video && !old.plain && !matches!(status, Some(Status::Playing | Status::Closed))
@@ -283,9 +310,8 @@ pub fn playing() -> bool { get(|n| n.playing).unwrap_or(false) }
 
 impl Now {
     fn can_seek(&self, advertised: bool) -> bool {
-        // QQ 音乐和酷狗的部分版本没有同步 Controls 标记。只在有实际时长时尝试系统跳转。
-        self.local.is_none() && !self.seek_rejected && self.dur > 0. &&
-            (advertised || !self.video && matches!(player_id(&self.app).as_str(), "qqmusic" | "kugou"))
+        // 有时间轴不代表允许跳转。未声明能力时仅显示进度，不给出可拖动的命中区。
+        advertised && self.local.is_none() && !self.seek_rejected && self.dur > 0.
     }
 
     fn seek_request(&self, fraction: f64) -> Option<Seek> {
@@ -299,13 +325,32 @@ impl Now {
 
     fn finish_seek(&mut self, request: &Seek, accepted: bool) {
         if !request.matches(self) { return; }
+        self.seek_check = None;
         if accepted {
+            let now = Instant::now();
+            let before = self.position();
+            if (request.position - before).abs() >= 6. && matches!(player_id(&self.app).as_str(), "qqmusic" | "kugou") {
+                self.seek_check = Some((before, request.position, now));
+            }
             self.pos = request.position;
-            self.at = Some(Instant::now());
+            self.at = Some(now);
             self.old = None;
         } else {
             self.seek_rejected = true;
             self.seek = false;
+        }
+    }
+
+    fn check_seek(&mut self, now: Instant) {
+        let Some((before, target, at)) = self.seek_check else { return };
+        let age = now.saturating_duration_since(at).as_secs_f64();
+        let advance = if self.playing { age } else { 0. };
+        // 跳转后可能先收到一条滞后的旧进度。只在短时间内仍沿原时间轴播放时判为受限。
+        if age > 4. || (self.pos - target - advance).abs() <= 2. {
+            self.seek_check = None;
+        } else if age >= 0.6 {
+            self.seek_rejected = (self.pos - before - advance).abs() <= 1.5;
+            self.seek_check = None;
         }
     }
 
@@ -575,8 +620,8 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 let result = w.s.TryChangePlaybackPositionAsync(request.ticks).and_then(|o| o.join());
                 let _guard = GEN_LOCK.lock().unwrap();
                 if GEN.load(Relaxed) != gen { break; }
-                if let (Ok(accepted), Some(n)) = (result, NOW.lock().unwrap().as_mut()) {
-                    n.finish_seek(&request, accepted);
+                if let Some(n) = NOW.lock().unwrap().as_mut() {
+                    n.finish_seek(&request, result.unwrap_or(false));
                 }
             }
         }
@@ -669,7 +714,10 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     #[cfg(feature = "shot")]
     if FAKE.load(Relaxed) { return None; }
     let Some(s) = s else {
-        if let Some(end) = get(|old| wait.hold_skip(old, Instant::now())).flatten() { return Some(end); }
+        if let Some(end) = get(|old| {
+            let now = Instant::now();
+            wait.hold_skip(old, now).or_else(|| wait.edge_hold(old, now))
+        }).flatten() { return Some(end); }
         *wait = TrackWait::default();
         let _g = GEN_LOCK.lock().unwrap();
         if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; }
@@ -739,6 +787,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                 n.lyrics.clear();
                 n.words = Default::default();
                 n.seek_rejected = false;
+                n.seek_check = None;
                 if !got_timeline { n.timeline = Timeline::default(); n.dur = 0.; }
             }
             // 换歌了而播放器还没报新歌的位置（网易云从来不报）：从头算
@@ -782,6 +831,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     if crate::ncm::is(&n.app) {
         if let Some(s) = crate::ncm::now(&n.title) { (n.dur, n.pos, n.at) = (s.dur, s.pos, Some(Instant::now())); }
     }
+    if moved { n.check_seek(Instant::now()); }
     n.seek = n.can_seek(advertised);
     // 直播一类的应用只报「正在播放」，不报标题：拿应用名和图标顶上。放在查歌词之后，应用名不会拿去搜
     let mut due = None;
@@ -1001,14 +1051,15 @@ mod tests {
             let mut n = Now { app: app.into(), pos: 17., ..Default::default() };
             assert!(!n.can_seek(false));
             n.dur = 120.;
-            n.seek = n.can_seek(false);
+            assert!(!n.can_seek(false));
+            n.seek = n.can_seek(true);
             let request = n.seek_request(0.25).unwrap();
             assert_eq!(n.position(), 17.);
             n.finish_seek(&request, true);
             assert_eq!(n.position(), 30.);
             let request = n.seek_request(0.8).unwrap();
             n.finish_seek(&request, false);
-            assert!(!n.can_seek(false) && !n.seek);
+            assert!(!n.can_seek(true) && !n.seek);
             assert_eq!(n.position(), 30.);
             n.title = "next".into();
             n.finish_seek(&request, true);
@@ -1016,6 +1067,27 @@ mod tests {
         }
         let player = Now { dur: 60., ..Default::default() };
         assert!(!player.can_seek(false) && player.can_seek(true));
+    }
+
+    #[test]
+    fn seek_rollback_only_locks_confirmed_failures() {
+        for (app, next, delay, locked) in [
+            ("QQMusic.exe", 18., 1000, true), ("KuGou.exe", 18., 1000, true),
+            ("QQMusic.exe", 61., 1000, false), ("QQMusic.exe", 22., 5000, false),
+            ("melune-desktop.exe", 18., 1000, false),
+        ] {
+            let mut n = Now { app: app.into(), playing: true, pos: 17., dur: 120., seek: true, ..Default::default() };
+            let request = n.seek_request(0.5).unwrap();
+            n.finish_seek(&request, true);
+            let at = n.at.unwrap();
+            n.pos = 17.;
+            n.check_seek(at + Duration::from_millis(100));
+            assert!(n.can_seek(true));
+            n.pos = next;
+            n.check_seek(at + Duration::from_millis(delay));
+            assert_eq!(!n.can_seek(true), locked, "{app} {next}");
+            assert!(n.seek_check.is_none());
+        }
     }
 
     #[test]
@@ -1052,6 +1124,29 @@ mod tests {
         assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), end), None);
         assert!(wait.until.is_none());
         assert_eq!(stand(true, false, wait.blank_for(&old.app, end)), Stand::Wait(BLANK - TRACK_GRACE));
+    }
+
+    #[test]
+    fn edge_transition_preserves_the_track_but_has_one_deadline() {
+        let t = Instant::now();
+        for app in ["msedge.exe", "MSEdge", "MSEdge.Default", "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge"] {
+            let old = Now { app: app.into(), ..current_track() };
+            let mut wait = TrackWait::default();
+            let end = t + EDGE_RECHECK;
+            assert_eq!(wait.smtc(&old, Some(Status::Paused), Some("第一首"), t), Some(end));
+            assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t + Duration::from_millis(50)), Some(end));
+            assert_eq!(wait.edge_hold(&old, t + Duration::from_millis(110)), Some(end));
+            assert_eq!(wait.smtc(&old, Some(Status::Playing), Some("第二首"), t + Duration::from_millis(200)), None);
+            assert!(wait.until.is_none());
+            assert_eq!(wait.edge_hold(&old, t), Some(end));
+            assert_eq!(wait.smtc(&old, Some(Status::Paused), None, end), None);
+            wait.transport(old.app.clone(), 2, t);
+            assert_eq!(wait.smtc(&old, Some(Status::Closed), None, t), Some(t + TRACK_GRACE));
+            wait.transport(old.app.clone(), 1, t);
+            assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), None);
+        }
+        assert!(!edge_session("msedgewebview2.exe"));
+        assert_eq!(TrackWait::default().edge_hold(&Now { app:"msedge.exe".into(), video:true, ..current_track() }, t), None);
     }
 
     #[test]

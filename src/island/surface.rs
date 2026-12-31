@@ -99,6 +99,9 @@ impl App {
         if let Some((level, charging)) = self.st.battery {
             v["battery"] = json!({"level":level,"charging":charging});
         }
+        if a == A::Tools && self.isle_opt("home_slots") == 1 {
+            v["homeSlots"] = json!(self.home_slots());
+        }
         let data=match a {
             A::Tools=>{
                 let n=unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -162,10 +165,10 @@ impl App {
         if a == A::Tools && self.isle_opt("overview") == 1 {
             let (cpu, memory) = plugin::load();
             let mut overview = json!({"cpu":cpu,"memory":memory});
-            if p.may("files") { overview["files"] = json!(s.shelf.len()); }
+            if p.may("files") && self.module_on("show_files") { overview["files"] = json!(s.shelf.len()); }
             if p.may("clipboard") && self.feat("hist") { overview["clipboard"] = json!(s.clips.len()); }
-            if p.may("audio") { overview["volume"] = json!(self.st.vol.map(|(v,m)| if m {0.0} else {v})); }
-            if p.may("window") { overview["jobs"] = json!(s.jobs.len()); }
+            if p.may("audio") && self.module_on("show_audio") { overview["volume"] = json!(self.st.vol.map(|(v,m)| if m {0.0} else {v})); }
+            if p.may("window") && self.feat("jobs") { overview["jobs"] = json!(s.jobs.len()); }
             if p.may("media") && self.isle_hears() {
                 overview["media"] = json!(media::get(|m| short(&m.title)));
             }
@@ -217,7 +220,7 @@ impl Isle {
             (A::Timer, "add") if (1..=86400).contains(&k) => Do::Add(k as u32),
             (A::Music(_), "player") if p.may("media") => Do::Player,
             (A::Music(_), "media") if k < 3 && p.may("media") => Do::Media(k as u8),
-            (A::Music(_), "seek") if p.may("media") => Do::Seek,
+            (A::Music(_), "seek") if p.may("media") && media::get(|n| n.seek) == Some(true) => Do::Seek,
             (A::Music(_) | A::Sound, "mute") if p.may("audio") => Do::Mute,
             (A::Sound, "volume") if p.may("audio") => Do::Vol,
             (A::Sound, "output") if p.may("audio") && k < s.outs.len() => Do::Out(k),

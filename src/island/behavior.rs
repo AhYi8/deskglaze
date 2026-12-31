@@ -80,7 +80,9 @@ impl App {
         ctx.maximized = unsafe { IsZoomed(h).as_bool() };
         ctx.covered = crate::app::visible_rect(h).is_some_and(|r| {
             let (y, height) = self.isle_placement();
-            covers_capsule(r, self.screen, self.scale, y, height, || self.capsule_width())
+            let dx = (self.island_offset() * self.scale).round() as i32;
+            let screen = RECT { left: self.screen.left + dx, right: self.screen.right + dx, ..self.screen };
+            covers_capsule(r, screen, self.scale, y, height, || self.capsule_width())
         });
         if self.plugins.isle().is_some_and(|p| p.may("window")) {
             ctx.app = std::path::Path::new(&w.exe)

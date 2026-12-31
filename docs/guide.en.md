@@ -121,7 +121,10 @@ Search by name, description or author in **Settings → Plugin center**. Choose 
 
 Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.
 
-- **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
+- **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to set the maximum number and width of activities below the switch. Turning it off preserves both limits.
+- Update DeskGlaze and the official island plugin to move the island with **Position**. Select **Lyrics** to set the pill width, or enter 0 for automatic sizing. The home page and idle pill share a layout with one, two or four fields.
+- Choose **Frosted** under **Look** or enter a background color such as `#173148` and an opacity from 0 to 100. Leave either field blank to use the style default. The thin indicator has its own settings.
+- You can hide music, file drops, audio, weather and notifications separately. A hidden timer or stopwatch keeps running and remains accessible when expanded.
 - Update DeskGlaze and your island plugin to adjust the indicator’s length, thickness, style and opacity. Choose **Gray** for a neutral line during playback. The active lyric, progress bar and meters use the cover color. Select **Lyrics and artist (two lines)** to keep the artist below the current lyric or track title. Click the cover to return to the player.
 - **Island animations** controls opening, closing and switching independently of Windows animation settings. The island skips these effects in games, full screen and battery saver. When opened in full screen, its audio meter runs at a reduced frame rate.
 - If the player provides no duration, the music page shows elapsed time only. A lock beside the timeline indicates that seeking is unavailable.

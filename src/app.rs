@@ -1730,7 +1730,6 @@ impl App {
             self.toast = None;
             self.sub = None;
             self.release_switcher_cache();
-            if let Ok(i) = crate::island::Island::new(self.scale) { if self.island.is_some() { self.island = Some(i); self.island_update(); } }
             (self.eq, self.eq2) = (None, None);
             // 毛玻璃开关需要重建窗口，设置面板也一起重开
             self.rebuild_surfaces();

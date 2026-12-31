@@ -14,10 +14,16 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 | `opt_music` | 传入音乐显示选项。`{lyric}` 按歌名和歌手分行测量，为歌词预留稳定宽度。`{title}` 只按歌名测量。 |
 | `opt_cover_player` | 设为 1 时，收起的音乐活动中点击 `media.art` 区域可切回播放器。需要 `media` 权限。 |
 | `opt_avoid_apps` | 逗号分隔的可执行文件名，匹配时也收为细线。需要 `window` 权限。 |
-| `opt_slots` | 空闲信息数量，1 至 4，默认 2。按顺序读取 `opt_left`、`opt_right`、`opt_third`、`opt_fourth`。0 留空，1 时钟，2 日期，3 天气，4 CPU，5 内存，6 电量。 |
+| `opt_slots` | 空闲信息数量，1 至 4，默认 2。按顺序读取 `opt_left`、`opt_right`、`opt_third`、`opt_fourth`，取值见上表。 |
+| `opt_home_slots=1` | 展开首页时通过 `surface.homeSlots` 提供按上述配置解析的字符串数组。空项略过，即使关闭常驻胶囊也会提供。 |
+| `opt_offset` | 水平位置，−100 至 100，默认 0 居中。负数偏左，正数偏右。宿主按屏幕可用空间限制移动范围。 |
+| `opt_lyric_width` | 当 `opt_music={lyric}` 时设置整个歌词胶囊宽度。0 自动，非零限制在 160 至 960 个逻辑像素及屏幕可用宽度内。 |
+| `opt_material=3` | 请求毛玻璃底层。不可用时仍按 `frame.bg` 和 `frame.opacity` 绘制。细线不使用毛玻璃。 |
+| `opt_show_music`、`opt_show_files`、`opt_show_audio`、`opt_show_weather`、`opt_show_notes` | 设为 0 关闭对应模块。天气页仍需 `opt_forecast=1`。文件中转站关闭时不再接收拖入的文件，已存放的文件保留。 |
+| `opt_show_timer`、`opt_show_watch` | 设为 0 仅隐藏收起时的倒计时和秒表。展开时仍可查看和控制。 |
 | `opt_min_width` | 空闲胶囊最小宽度，0 自适应，上限 600。 |
 | `opt_width` | 展开宽度，0 使用预设，非零限制在 440 到 720 之间。 |
-| `opt_parts`、`opt_span` | 用户开启活动并排后，分别限制展示数量（1 至 4）和总宽度（240 至 860）。主活动始终保留。 |
+| `opt_parts`、`opt_span` | 用户开启活动并排后，分别限制展示数量（1 至 4）和总宽度（240 至 860）。主活动始终保留。直接绑定的 choice 字段随「同时显示几个活动」开关展开和折叠。 |
 | `opt_overview` | 设为 1 时，仅在展开的首页提供 `surface.overview`。 |
 
 首页可以用 `surface.pages` 配合 `activities` 和 `surface.overview` 组织摘要。后者提供 CPU、内存百分比、计时秒数，以及权限允许的任务数、媒体标题、音量比例、文件和剪贴板条数。没有相应权限的字段会省略。首页的 `controls` 支持绑定 `page.N`，其中 N 取当前快照的 `page.index`。切换页面后由宿主重新按权限提供详情。
