@@ -4,7 +4,7 @@ use crate::config::{log, Config, Pin};
 use crate::dock::Dock;
 use crate::fx;
 use crate::gfx::*;
-use crate::launcher::{Cache, Item, Usage};
+use crate::launcher::{Cache, FreshIcons, Item, Usage};
 use crate::popup::*;
 use crate::taskbar::AppBar;
 use crate::tasks::{self, Tasks, Win};
@@ -12,9 +12,9 @@ use crate::tray::Who;
 use crate::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -124,8 +124,22 @@ const HOT_WIN_LEGACY: usize = 0x4003;
 pub(crate) const HOT_DOCK_FIRST: usize = 0x4010;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
-/// 图标加载线程的产出：(缓存键, 像素)
-static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
+/// 普通图只交给绘制线程。应用图还要在滚回时使用，并在关闭面板后写盘。
+enum LoadedIcon {
+    Owned(Option<tasks::Pixels>),
+    Shared(Option<Arc<tasks::Pixels>>),
+}
+impl LoadedIcon {
+    fn pixels(&self) -> Option<&tasks::Pixels> {
+        match self { Self::Owned(p) => p.as_ref(), Self::Shared(p) => p.as_deref() }
+    }
+}
+static LOADED: Mutex<VecDeque<(String, LoadedIcon)>> = Mutex::new(VecDeque::new());
+
+fn upload_deadline(start: Instant, frame: Option<Instant>) -> Instant {
+    let end = start + std::time::Duration::from_millis(3);
+    frame.map_or(end, |limit| limit.min(end))
+}
 /// 控制中心异步信息
 #[derive(Clone, Default)]
 pub struct Info { pub wifi: Option<bool>, pub ssid: Option<String>, pub bt: Option<bool>, pub media: Option<sys::Media>, pub bright: Option<f32>, /** 蓝牙外设的电量 */ pub gear: Vec<crate::gear::Gear> }
@@ -217,7 +231,7 @@ fn pics_over(v: &[Pic], max: usize, live: impl Fn(&str) -> bool, open: bool) -> 
     o.into_iter().map(|x| x.2).take_while(|i| { let go = sum > max; sum -= v[*i].bytes; go }).collect()
 }
 /// 这次新取到的图标，关闭时并入缓存
-static FRESH: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
+static FRESH: LazyLock<Mutex<FreshIcons>> = LazyLock::new(Default::default);
 /// 应用面板的图标在 Icons::map 里的键前缀，与 Dock 的图标互不影响
 const APP: &str = "app:";
 /// 插件商店的图片，离开那一页后释放
@@ -312,7 +326,7 @@ impl Icons {
                     else if win != 0 && !key.contains('#') { match looks.load(&key, win, check, plain) { Some(p) => p, None => continue } }
                     else { plain().or_else(|| if win != 0 { tasks::window_icon(win) } else { None }) };
                 let px = if target.starts_with("bin:") || key.starts_with(PIC) || key.starts_with(TIP) { px } else if let Some((_, on)) = card_look(&key) { px.map(|p| crate::tile::apply_as(p, on)) } else { px.map(crate::tile::apply) };
-                LOADED.lock().unwrap().push((key, px));
+                LOADED.lock().unwrap().push_back((key, LoadedIcon::Owned(px)));
                 icon_ready(ui);
             }
         });
@@ -378,8 +392,9 @@ impl Icons {
             move |k, p| {
                 let mut queue = LOADED.lock().unwrap();
                 if APPS_GEN.load(SeqCst) != gen { return; }
-                queue.push((format!("{APP}{k}"), p.clone()));
-                FRESH.lock().unwrap().push((k, p));
+                let pixels = p.map(Arc::new);
+                queue.push_back((format!("{APP}{k}"), LoadedIcon::Shared(pixels.clone())));
+                FRESH.lock().unwrap().insert(k, pixels);
                 drop(queue);
                 icon_ready(ui);
             },
@@ -443,11 +458,15 @@ impl Icons {
         let (new, keep) = self.inbox.take().map_or((false, false), |a| (a.listed && a.changed, !a.changed));
         LOADED.lock().unwrap().retain(|(key, _)| !key.starts_with(APP));
         let (fresh, old) = (std::mem::take(&mut *FRESH.lock().unwrap()), self.cache.borrow_mut().take());
-        let items = APPS.lock().unwrap().clone();
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
         // 分组里文件的图标不进缓存，每次现取
-        let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
-        if !items.is_empty() && (new || gain) { Cache::save(self.apps_style.get(), items, old, fresh); }
+        let (gain, save) = {
+            let items = APPS.lock().unwrap();
+            let gain = !fresh.is_empty() && (old.as_ref().is_some_and(|c| c.old)
+                || items.iter().any(|i| fresh.get(&i.target).is_some_and(Option::is_some)));
+            (gain, (!items.is_empty() && (new || gain)).then(|| items.clone()))
+        };
+        if let Some(items) = save { Cache::save(self.apps_style.get(), items, old, fresh); }
         // 内容没变：留一会儿，马上又打开时接着用。要写盘的上面拿走了，下次读新的
         else if let Some(c) = old.filter(|c| keep && !gain && !c.old && !self.warming.get()) {
             *self.spare.borrow_mut() = Some((self.apps_style.get(), c));
@@ -474,8 +493,10 @@ impl Icons {
         let pixels = cache.as_ref().and_then(|c| c.get(target));
         // 过旧的缓存已由子进程更新。滚回时优先用新像素，避免图标变回旧版。
         if pixels.is_none() || cache.as_ref().is_some_and(|c| c.old) {
-            if let Some((_, p)) = FRESH.lock().unwrap().iter().find(|f| f.0 == target) {
-                let Some(b) = p.as_ref().and_then(|(n, px)| g.bitmap(*n, &crate::tile::tone(px))) else { self.none.borrow_mut().insert(target.into()); return AppIcon::Missing };
+            // 在锁内只取引用。调色与上传期间允许后台继续接收图标。
+            let fresh = FRESH.lock().unwrap().get(target).cloned();
+            if let Some(p) = fresh {
+                let Some(b) = p.as_deref().and_then(|(n, px)| g.bitmap(*n, &crate::tile::tone(px))) else { self.none.borrow_mut().insert(target.into()); return AppIcon::Missing };
                 self.map.borrow_mut().insert(k, Some(b.clone()));
                 return AppIcon::Ready(b);
             }
@@ -598,11 +619,19 @@ impl Icons {
         ICON_NOTED.store(false, SeqCst);
         let mut r = IconUpdates::default();
         // 图标一来几十个：一次最多传几毫秒，剩下的下一条消息接着传，中间让动画走一帧
-        let (t0, mut all) = (Instant::now(), std::mem::take(&mut *LOADED.lock().unwrap()).into_iter());
-        while let Some((k, p)) = all.next() {
+        let end = upload_deadline(Instant::now(), FRAME_DEADLINE.get());
+        let mut all = std::mem::take(&mut *LOADED.lock().unwrap());
+        while let Some((k, p)) = all.pop_front() {
             // 预热只需要 FRESH，已关面板的请求也不必再上传到显卡。
-            if !self.map.borrow().contains_key(&k) { continue; }
-            let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
+            match self.map.borrow().get(&k) {
+                None => continue,
+                // 滚动时 app() 可能从 FRESH 直接取图。没有旧缓存的已就绪图无需重复上传。
+                // 有旧图时仍需让新图覆盖，普通图片的主动刷新也不能跳过。
+                Some(Some(_)) if matches!(p, LoadedIcon::Shared(Some(_)))
+                    && k.strip_prefix(APP).is_some_and(|t| self.cache.borrow().as_ref().is_none_or(|c| c.get(t).is_none())) => continue,
+                _ => {}
+            }
+            let b = p.pixels().and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(*n, px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(*n, &crate::tile::tone_as(px, l)) } else { g.bitmap(*n, &crate::tile::tone(px)) });
             if let Some(t) = k.strip_prefix(APP) {
                 r.apps = true;
                 if b.is_none() { self.none.borrow_mut().insert(t.into()); }
@@ -614,11 +643,12 @@ impl Icons {
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
             self.finish_load(&k, b);
-            if t0.elapsed().as_micros() > 3000 { break; }
+            if Instant::now() >= end { break; }
         }
-        let rest: Vec<_> = all.collect();
-        if !rest.is_empty() {
-            LOADED.lock().unwrap().splice(0..0, rest);
+        if !all.is_empty() {
+            let mut queue = LOADED.lock().unwrap();
+            all.append(&mut queue);
+            *queue = all;
             r.more = true;
             return r;
         }
@@ -765,7 +795,7 @@ pub struct App {
     pub hot_bad: Vec<String>,
     /// 这次打开的应用面板用哪种样式，None 是设置里选的；快捷键「:apps:样式」用。next 是即将打开的那次
     pub apps_as: Option<u8>, pub apps_next: Option<u8>, pub category_next: Option<u8>,
-    icons_due: bool, status_due: bool,
+    icons_due: bool, status_due: bool, tips_armed: std::cell::Cell<bool>,
     /// 设置窗口，与弹出面板互不影响
     pub prefs: Option<Popup>,
     pub prefs_motion: Option<settings::PrefsMotion>,
@@ -1203,7 +1233,7 @@ impl App {
         notify::own(a.cfg.own_toasts);
         a.arm_clock();
         a.timer(T_IME, 1000);
-        a.timer(T_TIPS, 250);
+        a.sync_tips_timer();
         a.timer(T_TRIM, 8000);
         a.timer(T_RESERVE, 1200);
         a.used.refresh(ctl);
@@ -1240,7 +1270,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
-            prefs_motion: None,
+            prefs_motion: None, tips_armed: Default::default(),
             plugins, hot: 0, clips_hotkey_enabled: false, win_v_conflict: false, win_v_hook_on: false, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
@@ -1700,6 +1730,7 @@ impl App {
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
+        self.sync_tips_timer();
         self.sync_capture(true);
         if n.tray_blink != old.tray_blink || n.tray_host != old.tray_host { self.update_tray_blink(false); }
         fx::desktop_clicks(n.desk_dbl);
@@ -2409,6 +2440,7 @@ impl App {
             self.sync_win_v_hook();
             return;
         }
+        self.sync_tips_timer();
         self.layer_changed(false);
         self.over();
         // 每块屏都全屏时插件全部暂停。退出后等顶栏、Dock 滑到位再一起恢复，不和动画抢时间
@@ -2425,6 +2457,7 @@ impl App {
     /// 关屏后仍处理系统消息和倒计时。亮屏时合并补画，按当前全屏、录屏等状态恢复捕获。
     fn display_changed(&mut self, off: bool) {
         if !display_power::set_off(off) { return; }
+        self.sync_tips_timer();
         self.sync_capture(true);
         self.publish_displays();
         self.layer_tick();
@@ -2799,7 +2832,7 @@ impl App {
             // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问；
             // 顺带复用该 250ms 节拍在有近期输入时补检边缘感应条（覆盖拖拽松手与远程绝对定位跳变）
             Ev::Timer(T_TIPS) => {
-                if !self.all_full() {
+                if !display_power::off() && !self.all_full() {
                     let (at, ago) = sys::last_input();
                     if self.shows("ime") && self.fg != 0
                         && self.st.tip_at.is_none_or(|t| t.1 != at && (ago >= 200 || t.2.elapsed().as_millis() >= 1000))
@@ -3195,6 +3228,7 @@ impl App {
         // 旧屏的占位和窗口一起释放，再按现在接着的屏重建
         if stale { self.rebuild_rest(&all); }
         self.mask();
+        self.sync_tips_timer();
         self.wall();
         taskbar::keep_hidden();
         self.wins = self.scan();
@@ -3395,6 +3429,23 @@ impl App {
         self.timer(T_LEAVE, 450);
     }
 
+    /// 只有输入法模块和自动隐藏感应条需要补查。按配置判断，避免感应条刚出现时等待下一次巡检。
+    fn sync_tips_timer(&self) {
+        let c = &self.cfg;
+        let needs_edge = || std::iter::once(&self.id).chain(self.rest.iter().map(|v| &v.id)).any(|id| {
+            let (bar, dock) = c.on_screen(id);
+            bar && c.bar && c.bar_autohide || dock && c.dock && c.autohide
+        });
+        let needed = !display_power::off() && !self.all_full() && (self.shows("ime") || needs_edge());
+        if self.tips_armed.get() == needed { return; }
+        if needed {
+            self.tips_armed.set(unsafe { SetTimer(Some(self.ctl), T_TIPS, 250, None) != 0 });
+        } else {
+            self.untimer(T_TIPS);
+            self.tips_armed.set(false);
+        }
+    }
+
     /// 拖拽松手或远程绝对定位后可能没有移动消息。先命中可见感应条，再检查实际接收输入的窗口。
     fn edge_poll(&mut self, ago: u32) {
         if ago > 600 || !crate::dock::live_cursor() { return; }
@@ -3491,7 +3542,7 @@ impl App {
             NOTE_ICON => {
                 // 商店的图片一次来几十张，只有设置窗口用得上，不要连累 Dock、顶栏和小组件重画
                 let IconUpdates { apps, other, shop, layers, more } = self.icons.drain(&self.g);
-                // 用定时器接着来：消息排在绘制前面，直接再发一条会一口气传完
+                // 续传走低优先级定时器，避免在高刷屏上连续投递消息抢在输入和绘制之前。
                 if more { self.timer(T_MORE, 1); }
                 if (other || shop || layers) && self.icons.pics_full() {
                     let (live, open) = (self.live_pics(), self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()));
@@ -3819,6 +3870,22 @@ mod tests {
             for j in (i + 1)..ids.len() {
                 assert_ne!(ids[i], ids[j], "timer ID collision between slots {i} and {j}");
             }
+        }
+    }
+
+    #[test]
+    fn uploads_respect_remaining_message_budget_without_delaying_idle_work() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let idle = now + Duration::from_millis(3);
+        assert_eq!(super::upload_deadline(now, None), idle);
+        for hz in [60, 120, 144, 160, 165, 240, 360] {
+            let limit = now + crate::message_budget(hz);
+            assert_eq!(limit, now + Duration::from_secs_f64(0.4 / hz as f64));
+            let late = now + Duration::from_millis(1);
+            assert_eq!(super::upload_deadline(now, Some(limit)), idle.min(limit));
+            assert!(super::upload_deadline(late, Some(limit)) <= limit);
+            assert_eq!(super::upload_deadline(limit, Some(limit)), limit);
         }
     }
 

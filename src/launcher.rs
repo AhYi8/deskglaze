@@ -9,7 +9,7 @@ use crate::*;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 
@@ -787,13 +787,53 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 
 /// 名称与图标的磁盘缓存；面板打开期间整块留在内存，关闭即释放
 pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool, /** 读的时候文件的 (修改时间, 大小) */ stamp: Stamp }
+pub type FreshIcons = HashMap<String, Option<Arc<Pixels>>>;
+
+/// 按实际落盘顺序借用像素，避免为比较或写盘再分配整份缓存。
+struct CachePlan<'a> {
+    header: Vec<u8>,
+    icons: Vec<(&'a str, u32, &'a [u8])>,
+}
+impl CachePlan<'_> {
+    fn unchanged(&self, old: &Cache) -> bool {
+        if old.old || !old.blob.starts_with(&self.header) { return false; }
+        let mut at = self.header.len();
+        for &(key, size, pixels) in &self.icons {
+            // 位置也要一致。旧图就是原切片，只有新取的图才需要逐字节比较。
+            let Some(&(n, a, b)) = old.map.get(key) else { return false };
+            if a != at + 8 + key.len() || size != n { return false; }
+            let prev = &old.blob[a..b];
+            if !std::ptr::eq(pixels, prev) && pixels != prev { return false; }
+            at = b;
+        }
+        at == old.blob.len()
+    }
+    fn write_to(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(&self.header)?;
+        for &(k, n, p) in &self.icons {
+            out.write_all(&(k.len() as u32).to_le_bytes())?;
+            out.write_all(k.as_bytes())?;
+            out.write_all(&n.to_le_bytes())?;
+            out.write_all(p)?;
+        }
+        out.flush()
+    }
+    fn save_at(&self, path: &std::path::Path, old: Option<&Cache>) -> std::io::Result<bool> {
+        // 是否已刷新由加载时的 old 决定。打开面板期间刚好过期的原图不能因重写而续期。
+        if old.is_some_and(|c| self.unchanged(c) && c.matches_file(path)) { return Ok(false); }
+        let tmp = path.with_extension("tmp");
+        self.write_to(std::io::BufWriter::new(std::fs::File::create(&tmp)?))?;
+        std::fs::rename(tmp, path)?;
+        Ok(true)
+    }
+}
 type Stamp = Option<(std::time::SystemTime, u64)>;
 const MAGIC: &[u8; 4] = b"DGA6";
 /// 不同缩放共用同一磁盘预算，超过上限重新建一份。
 pub const CACHE_MAX: usize = 64 << 20;
 /// 未留存列表时只同步读前面的名称和分类。超出预算的列表由后台完整读取。
 const LIST_MAX: usize = 512 << 10;
-static SAVING: Mutex<()> = Mutex::new(());
+static SAVING: Mutex<u64> = Mutex::new(0);
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 
 fn put(o: &mut Vec<u8>, b: &[u8]) { o.extend((b.len() as u32).to_le_bytes()); o.extend(b); }
@@ -869,48 +909,44 @@ impl Cache {
     }
     /// 磁盘上的还是读进来的这一份
     pub fn same(&self) -> bool { self.same_at(&cache_file()) }
-    fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && !Self::aged(self.stamp) && self.stamp == Self::stamp_at(f) }
+    fn matches_file(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && self.stamp == Self::stamp_at(f) }
+    fn same_at(&self, f: &std::path::Path) -> bool { !Self::aged(self.stamp) && self.matches_file(f) }
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
     #[cfg(test)]
-    fn pack(style: u8, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(style, items, old, fresh, CACHE_MAX) }
+    fn pack(style: u8, items: &[Item], old: Option<&Cache>, fresh: &FreshIcons) -> Vec<u8> { Self::pack_in(style, items, old, fresh, CACHE_MAX) }
     #[cfg(test)]
-    fn pack_in(style: u8, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
+    fn pack_in(style: u8, items: &[Item], old: Option<&Cache>, fresh: &FreshIcons, max: usize) -> Vec<u8> {
         let mut b = Vec::new();
-        Self::write_to(&mut b, style, items, old, fresh, max).unwrap();
+        Self::plan(style, items, old, fresh, max).write_to(&mut b).unwrap();
         b
     }
     /// 图标直接从新旧缓存写出，不在内存里再拼整份文件。超出上限的整项跳过。
-    fn write_to(mut out: impl std::io::Write, style: u8, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> std::io::Result<()> {
+    fn plan<'a>(style: u8, items: &'a [Item], old: Option<&'a Cache>, fresh: &'a FreshIcons, max: usize) -> CachePlan<'a> {
         let mut o = MAGIC.to_vec();
         o.push(style);
         o.extend((items.len() as u32).to_le_bytes());
         for i in items { for s in i.pack() { put(&mut o, s.as_bytes()); } }
         let v: Vec<(&str, u32, &[u8])> = items.iter().filter_map(|i| match fresh.get(&i.target) {
-            Some(Some((n, p))) => Some((&i.target[..], *n, &p[..])),
+            Some(Some(p)) => Some((&i.target[..], p.0, &p.1[..])),
             // 没取到的不写入，下次打开再试
             Some(None) => None,
             None => old.and_then(|c| c.get(&i.target)).map(|(n, p)| (&i.target[..], n, p)),
         }).scan(o.len() + 4, |at, x| { *at += 8 + x.0.len() + x.2.len(); (*at <= max).then_some(x) }).collect();
         o.extend((v.len() as u32).to_le_bytes());
-        out.write_all(&o)?;
-        for (k, n, p) in v {
-            out.write_all(&(k.len() as u32).to_le_bytes())?;
-            out.write_all(k.as_bytes())?;
-            out.write_all(&n.to_le_bytes())?;
-            out.write_all(p)?;
-        }
-        out.flush()
+        CachePlan { header: o, icons: v }
     }
     /// 在后台线程写盘
-    pub fn save(style: u8, items: Vec<Item>, old: Option<Cache>, fresh: Vec<(String, Option<Pixels>)>) {
+    pub fn save(style: u8, items: Vec<Item>, old: Option<Cache>, fresh: FreshIcons) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-            let _g = SAVING.lock();
-            let tmp = dir().join("apps.tmp");
-            let result = std::fs::File::create(&tmp).and_then(|f| {
-                Self::write_to(std::io::BufWriter::new(f), style, &items, old.as_ref(), &fresh.into_iter().collect(), CACHE_MAX)
-            });
-            if result.is_ok() { let _ = std::fs::rename(tmp, cache_file()); }
+            // 快速重开时，先发起的后台任务可能更晚拿到锁。不能用旧图覆盖新缓存。
+            let mut last = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= *last { return; }
+            let plan = Self::plan(style, &items, old.as_ref(), &fresh, CACHE_MAX);
+            if plan.save_at(&cache_file(), old.as_ref()).is_ok() { *last = seq; }
         });
     }
 }
@@ -2614,11 +2650,11 @@ mod tests {
     #[test]
     fn cache() {
         let v = vec![it("微信", "wx", "", ""), it("无图标", "none", "", ""), it("新装", "new", "", "")];
-        let fresh = HashMap::from([(v[0].target.clone(), Some((2u32, vec![7u8; 16]))), (v[1].target.clone(), None)]);
+        let fresh = HashMap::from([(v[0].target.clone(), Some(Arc::new((2u32, vec![7u8; 16])))), (v[1].target.clone(), None)]);
         let b = Cache::pack(13, &v, None, &fresh);
         // 像素没有写完时，临时文件不能替换原缓存。
         let mut short = vec![0; b.len() - 1];
-        assert_eq!(Cache::write_to(&mut short[..], 13, &v, None, &fresh, CACHE_MAX).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(Cache::plan(13, &v, None, &fresh, CACHE_MAX).write_to(&mut short[..]).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
         assert_eq!(short, &b[..b.len() - 1]);
         let (w, c) = Cache::parse(b.clone(), 13).unwrap();
         assert_eq!(w, v);
@@ -2654,9 +2690,48 @@ mod tests {
     }
 
     #[test]
+    fn cache_writes_only_material_changes_within_budget() {
+        let items = vec![it("A", "a", "", ""), it("B", "b", "", "")];
+        let (a, b) = (&items[0].target, &items[1].target);
+        let icon = |color| Some(Arc::new((2, vec![color; 16])));
+        let path = std::env::temp_dir().join(format!("apps-budget-{}.cache", std::process::id()));
+        let mut fresh = HashMap::from([(a.clone(), icon(1))]);
+        let limit = Cache::pack(13, &items, None, &fresh).len();
+        assert!(Cache::plan(13, &items, None, &fresh, limit).save_at(&path, None).unwrap());
+        let (_, mut old) = Cache::load_at(&path, 13, limit).unwrap();
+        assert_eq!(old.get(a).unwrap().1, &[1; 16]);
+        assert!(old.get(b).is_none());
+        // 滚动到 B 后，它排在缓存预算之外。用已存在的临时文件验证没有进行写操作。
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, b"sentinel").unwrap();
+        fresh.clear();
+        fresh.insert(b.clone(), icon(2));
+        let save = |fresh: &FreshIcons, old: &Cache| Cache::plan(13, &items, Some(old), fresh, limit).save_at(&path, Some(old)).unwrap();
+        assert!(!save(&fresh, &old));
+        fresh.insert(a.clone(), icon(1));
+        assert!(!save(&fresh, &old));
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"sentinel");
+        assert!(!Cache::plan(13, &items[1..], Some(&old), &fresh, limit).unchanged(&old));
+        assert!(!Cache::plan(14, &items, Some(&old), &fresh, limit).unchanged(&old));
+        old.old = true;
+        assert!(save(&fresh, &old));
+        let (_, old) = Cache::load_at(&path, 13, limit).unwrap();
+        fresh.insert(a.clone(), icon(3));
+        assert!(save(&fresh, &old));
+        let (_, old) = Cache::load_at(&path, 13, limit).unwrap();
+        assert_eq!(old.get(a).unwrap().1, &[3; 16]);
+        fresh.insert(a.clone(), None);
+        assert!(save(&fresh, &old));
+        let (_, old) = Cache::load_at(&path, 13, limit).unwrap();
+        assert!(old.get(a).is_none());
+        assert_eq!(old.get(b).unwrap().1, &[2; 16]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn apps_cache_list_reads_only_bounded_metadata() {
         let items = vec![it("浏览器", "browser", "", ""), it("终端", "terminal", "", "")];
-        let pixels = HashMap::from([(items[0].target.clone(), Some((128, vec![3; 128 * 128 * 4])))]);
+        let pixels = HashMap::from([(items[0].target.clone(), Some(Arc::new((128, vec![3; 128 * 128 * 4]))))]);
         let blob = Cache::pack(17, &items, None, &pixels);
         let mut input = &blob[..];
         assert_eq!(Cache::read_items(&mut input, 17, LIST_MAX).unwrap(), items);
@@ -2683,8 +2758,8 @@ mod tests {
         for (count, size) in [(178, 96usize), (500, 128), (500, 176)] {
             let style = (size / 16 * 2 + 1) as u8;
             let items: Vec<_> = (0..count).map(|i| it(&format!("应用 {i}"), &format!("Example.App{i}"), "", "")).collect();
-            let fresh = items.iter().map(|item| (item.target.clone(), Some((size as u32, vec![7; 4 * size * size])))).collect();
-            Cache::write_to(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), style, &items, None, &fresh, CACHE_MAX).unwrap();
+            let fresh = items.iter().map(|item| (item.target.clone(), Some(Arc::new((size as u32, vec![7; 4 * size * size]))))).collect();
+            Cache::plan(style, &items, None, &fresh, CACHE_MAX).write_to(std::io::BufWriter::new(std::fs::File::create(&path).unwrap())).unwrap();
             drop(fresh);
             let len = std::fs::metadata(&path).unwrap().len();
             let (mut full, mut preview) = (Vec::new(), Vec::new());
