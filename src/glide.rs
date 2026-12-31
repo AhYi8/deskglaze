@@ -132,7 +132,12 @@ impl Glide {
         self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < g.len / speed + 0.15)
     }
     /// 直接放到 x，之后从这里出发
-    pub fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { seen: true, from: x, to: x, at: Instant::now(), live: false, len: SLIDE }); }
+    pub fn put(&self, key: &str, x: f32) {
+        let next = Go { seen: true, from: x, to: x, at: Instant::now(), live: false, len: SLIDE };
+        let mut values = self.v.borrow_mut();
+        if let Some(g) = values.get_mut(key) { *g = next; }
+        else { values.insert(key.into(), next); }
+    }
     /// 同 at，并记下它占的地方
     pub fn at_in(&self, key: &str, to: f32, r: R) -> f32 { self.slow_in(key, to, SLIDE, r) }
     /// 同上，走 len 秒

@@ -382,6 +382,23 @@ fn message_target(item: &Item, note: &notify::Note, exe: &str, fg: isize) -> boo
     note.matches_icon(path, &item.aumid) || !exe.is_empty() && (path.eq_ignore_ascii_case(exe) || tray::matches_key(&item.key, exe, ""))
 }
 
+/// 只保留数值和一个临时键，跨帧复用容量，不延长图标位图的寿命。
+#[derive(Default)]
+struct DockBuffers {
+    sizes: Vec<f32>,
+    scales: Vec<f32>,
+    offsets: Vec<f32>,
+    born: Vec<f32>,
+    sways: Vec<(f32, f32)>,
+    key: String,
+}
+fn motion_key<'a>(buf: &'a mut String, prefix: &str, key: &str) -> &'a str {
+    buf.clear();
+    buf.push_str(prefix);
+    buf.push_str(key);
+    buf.as_str()
+}
+
 pub struct Dock {
     pub surf: Surface,
     pub sensor: Surface,
@@ -417,8 +434,9 @@ pub struct Dock {
     go: crate::glide::Glide,
     /// 上次画的有哪些；增减后正在让位
     keys: Vec<String>, flow: bool,
-    /// 上次每个图标画的图和位置（相对这条边的起点）：它没了以后拿来淡出。正在淡出的：(图, 位置, 从何时起)
-    faces: Vec<(String, ID2D1Bitmap, R)>, gone: Vec<(String, ID2D1Bitmap, R)>,
+    /// faces 通过上一帧的 keys 索引找条目。只有实际淡出的图标才独立持有名称。
+    faces: Vec<(usize, ID2D1Bitmap, R)>, gone: Vec<(String, ID2D1Bitmap, R)>,
+    buffers: DockBuffers,
     /// 名称气泡里最后写的什么、在哪：鼠标走了以后淡出
     tip: Option<(String, R)>,
     rects: Vec<R>,
@@ -507,6 +525,7 @@ impl Dock {
             patched: None,
             #[cfg(feature = "shot")]
             sway_at: None,
+            buffers: Default::default(),
             drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
@@ -683,13 +702,14 @@ fn bell_int(t: f32, range: f32) -> f32 {
 
 /// 鼠标附近按余弦积分放大；返回每项宽度倍率与使鼠标点不动的位移。
 /// 使用连续积分可消除横扫图标/分隔线时的宽度波纹与左右未放大图标抖动
-pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f32>, f32) {
+fn magnify_into(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32, out: &mut Vec<f32>) -> f32 {
+    out.clear();
     let gain = amp * (mag - 1.0);
-    if gain == 0.0 || range <= 0.0 || sizes.is_empty() { return (vec![1.0; sizes.len()], 0.0); }
+    if gain == 0.0 || range <= 0.0 || sizes.is_empty() { out.resize(sizes.len(), 1.0); return 0.0; }
     let mut x = 0.0;
     let first = bell_int(-mx, range);
     let mut prev = first;
-    let mut out = Vec::with_capacity(sizes.len());
+    out.reserve(sizes.len());
     for &s in sizes {
         x += s;
         let end = bell_int(x - mx, range);
@@ -697,7 +717,12 @@ pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f
         prev = end;
     }
     // 鼠标下基准点映射后的位置；位于 [range, base - range] 内时 off 恒为 -gain * range / 2
-    let off = gain * first;
+    gain * first
+}
+#[cfg(test)]
+fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f32>, f32) {
+    let mut out = Vec::new();
+    let off = magnify_into(sizes, mx, amp, mag, range, &mut out);
     (out, off)
 }
 
@@ -1077,24 +1102,29 @@ impl App {
         let ph = Dock::plate_h(&c);
         let foot = FOOT + c.dock_h / 2.0;
         if let Some(m) = self.dock.mouse { self.dock.last_x = m.0; }
-        let sizes: Vec<f32> = self.dock.items.iter().map(|i| Dock::size(i.k, &c)).collect();
+        let mut buffers = std::mem::take(&mut self.dock.buffers);
+        let DockBuffers { sizes, scales: ks, offsets, born, sways, key } = &mut buffers;
+        sizes.clear();
+        sizes.extend(self.dock.items.iter().map(|i| Dock::size(i.k, &c)));
         let base: f32 = sizes.iter().sum();
         let half = Dock::rest(base, &c, span) / 2.0;
         // 底板拉长后图标也跟着靠边，而不是总在中间
         let left = match c.align { 0 => w / 2.0 - half + PAD, 2 => w / 2.0 + half - PAD - base, _ => (w - base) / 2.0 };
         let range = c.icon * 2.8;
         let mx = (self.dock.last_x - left).clamp(0.0, base);
-        let (ks, off) = magnify(&sizes, mx, self.dock.amp, c.mag_scale, range);
-        let total: f32 = sizes.iter().zip(&ks).map(|(s, k)| s * k).sum();
+        let off = magnify_into(sizes, mx, self.dock.amp, c.mag_scale, range, ks);
+        let total: f32 = sizes.iter().zip(ks.iter()).map(|(s, k)| s * k).sum();
         // 底板只随 amp 平滑展开/收回，并对齐到物理像素，避免扫过图标/分隔线时左右抖动
-        let extra = if c.magnify { magnify_extra(&sizes, c.mag_scale, range) * self.dock.amp } else { 0.0 };
+        let extra = if c.magnify { magnify_extra(sizes, c.mag_scale, range) * self.dock.amp } else { 0.0 };
         let (pl_raw, pr_raw) = plate_span(w, left, base, half, extra, c.align, from, span);
         let snap = |v: f32| (v * s).round() / s;
         let (pl, pr) = ((pl_raw * s).floor() / s, (pr_raw * s).ceil() / s);
         let plate_h = snap(py + ph) - py;
         // 图标落在稳定底板内边距内，且不超出屏幕左右边缘
         let mut x = (left + off).min(pr - PAD - total).max(pl + PAD);
-        let mut rects = vec![];
+        let mut rects = std::mem::take(&mut self.dock.rects);
+        rects.clear();
+        rects.reserve(sizes.len());
         for (i, k) in ks.iter().enumerate() {
             let cw = sizes[i] * k;
             if self.dock.items[i].k == K::Sep { rects.push(R::new(x, py, cw, plate_h)); } else {
@@ -1106,41 +1136,49 @@ impl App {
         }
         // 拖动时旁边的滑过去让位，底板变宽变窄也跟着滑。按没放大时的位置算还差多少，鼠标经过时的放大不掺进来
         let carry = self.dock.carry.take();
-        let (mut off, mut dl, mut dr) = (vec![0.0; sizes.len()], 0.0, 0.0);
+        let (off, mut dl, mut dr) = (offsets, 0.0, 0.0);
+        off.clear();
+        off.resize(sizes.len(), 0.0);
         // 开了、关了应用：新图标长出来，关掉的淡出，旁边的滑过去让位
         let calm = !self.fx_ok();
-        let mut born = vec![1.0f32; sizes.len()];
+        born.clear();
+        born.resize(sizes.len(), 1.0);
         {
             let d = &mut self.dock;
             d.go.still.set(calm);
-            let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
-            if keys != d.keys {
+            if d.items.iter().map(|i| &i.key).ne(&d.keys) {
+                let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
                 // 只换了先后（拖动排序）时由 carry 管；头一次画直接就位
                 let same = keys.len() == d.keys.len() && keys.iter().all(|k| d.keys.contains(k));
                 d.flow = !d.keys.is_empty() && !same && carry.is_none() && !calm && d.surf.shown.get();
                 if d.flow {
-                    for (k, b, r) in std::mem::take(&mut d.faces) {
-                        if keys.contains(&k) { continue; }
+                    for (i, b, r) in d.faces.drain(..) {
+                        let k = &d.keys[i];
+                        if keys.contains(k) { continue; }
                         d.go.put(&format!("gone{k}"), 1.0);
-                        d.gone.retain(|g| g.0 != k);
-                        d.gone.push((k, b, r));
+                        d.gone.retain(|g| g.0 != *k);
+                        d.gone.push((k.clone(), b, r));
                     }
                 }
                 // 没了的忘掉：再打开时算新来的，重新长出来
-                for k in d.keys.iter().filter(|k| !keys.contains(k)) { d.go.lose(&format!("x{k}")); d.go.lose(&format!("in{k}")); d.go.lose(&format!("press{k}")); }
+                for k in d.keys.iter().filter(|k| !keys.contains(k)) {
+                    for prefix in ["x", "in", "press", "h"] { d.go.lose(motion_key(key, prefix, k)); }
+                }
                 d.gone.retain(|g| !keys.contains(&g.0));
                 d.keys = keys;
             }
             let ends = ((left - PAD).min(w / 2.0 - half) - from, (left + base + PAD).max(w / 2.0 + half) - from);
             let mut a = left - from;
             for (i, it) in d.items.iter().enumerate() {
-                let (key, grow) = (format!("x{}", it.key), format!("in{}", it.key));
-                if d.flow { off[i] = d.go.at(&key, a) - a; born[i] = d.go.come(&grow); } else { d.go.put(&key, a); d.go.put(&grow, 1.0); }
+                let x = motion_key(key, "x", &it.key);
+                if d.flow { off[i] = d.go.at(x, a) - a; } else { d.go.put(x, a); }
+                let grow = motion_key(key, "in", &it.key);
+                if d.flow { born[i] = d.go.come(grow); } else { d.go.put(grow, 1.0); }
                 a += sizes[i];
             }
             if d.flow { (dl, dr) = (d.go.at("#l", ends.0) - ends.0, d.go.at("#r", ends.1) - ends.1); } else { d.go.put("#l", ends.0); d.go.put("#r", ends.1); }
             let go = &d.go;
-            d.gone.retain(|g| go.at(&format!("gone{}", g.0), 0.0) > 0.01);
+            d.gone.retain(|g| go.at(motion_key(key, "gone", &g.0), 0.0) > 0.01);
             if d.flow && !d.go.sliding() { d.flow = false; d.go.forget("gone"); d.gone.clear(); }
         }
         if let Some(k) = &carry {
@@ -1159,7 +1197,7 @@ impl App {
         });
         self.dock.carry = carry.filter(|k| !k.drawn());
         let plate = R::new(pl + dl, py, pr + dr - pl - dl, plate_h);
-        self.dock.rects = rects.clone();
+        self.dock.rects = rects;
         self.dock.plate = plate;
         self.dock.edge_hit = Dock::partial(&c);
         self.dock.slide = slide;
@@ -1227,10 +1265,12 @@ impl App {
             if let Some(t) = sway_at { return t; }
             t.elapsed().as_secs_f32()
         };
-        let sways: Vec<_> = self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)).collect();
+        sways.clear();
+        sways.extend(self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)));
+        let rects = &self.dock.rects;
         let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
             .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
-        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
+        let Dock { surf, items, rects, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
             #[cfg(feature = "shot")]
             patched,
             .. } = &mut self.dock;
@@ -1250,7 +1290,7 @@ impl App {
         let (mut runs, mut spots) = (vec![], vec![]);
         faces.clear();
         for (i, it) in items.iter().enumerate() {
-            if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((it.key.clone(), b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
+            if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((i, b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
         }
         surf.draw_then(&self.g, 255, part, |g| {
             let mut tags = vec![];
@@ -1283,7 +1323,7 @@ impl App {
             g.origin.set(None);
             // 刚关掉的：原地缩小、淡出
             for (k, b, r) in gone.iter() {
-                let k = go.at(&format!("gone{k}"), 0.0);
+                let k = go.at(motion_key(key, "gone", k), 0.0);
                 let r = R { x: r.x + from, y: r.y + slide, ..*r };
                 g.image(b, out(r.inset(r.w * 0.25 * (1.0 - k))), k);
             }
@@ -1313,7 +1353,7 @@ impl App {
                     r.y -= b.height(Instant::now()) * c.icon * c.motion().bounce;
                 }
                 let down = drag.as_ref().is_some_and(|d| !d.on && d.key == it.key);
-                let press = go.lit(&format!("press{}", it.key), down);
+                let press = go.lit(motion_key(key, "press", &it.key), down);
                 if press > 0.0 { r = r.inset(r.w * c.motion().press * press); }
                 let by = if top == Some(i) { (0.0, 0.0) } else { sways[i] };
                 (r.x, r.y) = (r.x + by.0, r.y + by.1);
@@ -1321,7 +1361,7 @@ impl App {
                 // 新图标长出来
                 if born[i] < 1.0 { r = r.inset(r.w * 0.25 * (1.0 - born[i])); op *= born[i]; }
                 if c.hover_box && !c.magnify {
-                    let k = go.lit(&format!("h{}", it.key), hover == Some(i));
+                    let k = go.lit(motion_key(key, "h", &it.key), hover == Some(i));
                     if k > 0.0 { let h = g.hover(); g.fill(out(r.inset(-3.0)), c.icon * 0.26, C { a: h.a * k, ..h }); }
                 }
                 if let Some((_, q, up)) = held.filter(|h| h.0 == i) { r = q; op *= 1.0 - 0.25 * up; }
@@ -1420,6 +1460,7 @@ impl App {
             drawn(0);
             tags
         }, |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
+        self.dock.buffers = buffers;
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
@@ -2489,8 +2530,24 @@ mod tests {
         assert_eq!(rect(0, 4.0, 74.0, 0.0).y, 180.0 - 4.0 - FOOT - 74.0);
     }
     #[test]
+    fn motion_buffers_reuse_capacity_and_reset_after_reordering() {
+        let mut k = String::new();
+        assert_eq!(motion_key(&mut k, "press", "终端"), "press终端");
+        let original = k.as_ptr();
+        assert_eq!(motion_key(&mut k, "in", "a"), "ina");
+        assert_eq!(original, k.as_ptr());
+        let mut scales = vec![];
+        magnify_into(&[48.0; 40], 100., 1., 1.6, 120., &mut scales);
+        let old = scales.as_ptr();
+        for n in [0, 40, 1, 20, 40] {
+            assert_eq!(magnify_into(&[48.0; 40][..n], 50., 0., 1.6, 120., &mut scales), 0.);
+            assert_eq!(scales, [1.; 40][..n]);
+            assert_eq!(scales.as_ptr(), old);
+        }
+    }
+    #[test]
     fn magnification_tracks_across_refresh_rates() {
-        for hz in [60, 120, 144, 240] {
+        for hz in [60, 120, 144, 160, 165, 240, 360] {
             let dt = 1.0 / hz as f32;
             // 第一帧只按一个短步起动，不能把之前闲置的时间也算进去。
             let mut x = amplify(0.0, 1.0, 1.0, 1.0);

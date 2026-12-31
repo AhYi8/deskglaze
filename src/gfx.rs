@@ -322,6 +322,35 @@ pub struct Gfx {
     flat: std::cell::Cell<bool>,
 }
 
+const LAYOUT_LIMIT: usize = 900;
+const WIDTH_LIMIT: usize = 1500;
+
+/// 只记近期命中的散列，不持有文字和排版对象。冲突只影响淘汰顺序。
+/// 两张表可以独立清空或临时换出，命中时仍由各自的完整键查找。
+struct TextHits([std::cell::Cell<u64>; 256]);
+thread_local! {
+    // 每个绘制线程只需一份命中记录，不跨线程加锁，也不延长设备或窗口的生命周期。
+    static TEXT_HITS: TextHits = const { TextHits::new() };
+}
+impl TextHits {
+    const fn new() -> Self { Self([const { std::cell::Cell::new(0) }; 256]) }
+    fn touch(&self, key: u64) { self.0[key as u8 as usize].set(key); }
+    fn trim<V>(&self, map: &mut HashMap<u64, V>, n: usize) {
+        if n == 0 { return; }
+        let cold = |&key: &u64, _: &mut V| self.0[key as u8 as usize].get() != key;
+        map.extract_if(cold).take(n).for_each(drop);
+    }
+    fn insert<V>(&self, map: &mut HashMap<u64, V>, limit: usize, key: u64, value: V) {
+        // 每次仅淘汰一小批，时钟和网速连续变化时无需全表清空再重建。
+        debug_assert!(limit >= self.0.len() + 16);
+        if map.len() >= limit { self.trim(map, 16); }
+        map.insert(key, value);
+    }
+    fn idle<V>(&self, map: &mut HashMap<u64, V>, limit: usize) {
+        self.trim(map, map.len().saturating_sub(limit / 2).min(128));
+    }
+}
+
 impl Gfx {
     /// 按设置挑一种画法，不行就依次往下退：显卡 → 处理器模拟的显卡 → 旧的软件画布
     unsafe fn backend(d2d: &ID2D1Factory, mode: u8) -> Result<(ID2D1RenderTarget, Option<ID2D1DCRenderTarget>, Option<Gpu>, u8)> {
@@ -1025,6 +1054,10 @@ impl Gfx {
     pub fn slim(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.slim()) }
     /// 闲下来了：驱动攒着的内存退回去
     pub fn relax(&self) {
+        TEXT_HITS.with(|hits| {
+            hits.idle(&mut self.lines.borrow_mut(), LAYOUT_LIMIT);
+            hits.idle(&mut self.widths.borrow_mut(), WIDTH_LIMIT);
+        });
         if let Some(u) = &self.gpu {
             // 设备由几个插件共用时，要等整个进程都不画了才能调用，见 worker.rs 的 quiet
             let _guard = graphics_lock();
@@ -1089,14 +1122,12 @@ impl Gfx {
         (s, size.to_bits(), bold, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
         let k = k.finish();
         let old = self.lines.borrow().get(&k).cloned();
+        if old.is_some() { TEXT_HITS.with(|hits| hits.touch(k)); }
         let l = old.or_else(|| {
             let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
             let u: Vec<u16> = s.encode_utf16().collect();
             let l = unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()?;
-            let mut m = self.lines.borrow_mut();
-            // 够放下整个插件商店，来回滚不用重新排字；时钟、网速这些一直在变，满了就重来
-            if m.len() >= 900 { m.clear(); }
-            m.insert(k, l.clone());
+            TEXT_HITS.with(|hits| hits.insert(&mut self.lines.borrow_mut(), LAYOUT_LIMIT, k, l.clone()));
             Some(l)
         });
         let Some(l) = l else { return };
@@ -1120,12 +1151,9 @@ impl Gfx {
         let mut k = std::hash::DefaultHasher::new();
         (s, size.to_bits(), bold).hash(&mut k);
         let k = k.finish();
-        if let Some(w) = self.widths.borrow().get(&k) { return *w; }
+        if let Some(w) = self.widths.borrow().get(&k) { TEXT_HITS.with(|hits| hits.touch(k)); return *w; }
         let w = self.measure(s, size, bold);
-        let mut m = self.widths.borrow_mut();
-        // 时钟、网速这些一直在变
-        if m.len() > 1500 { m.clear(); }
-        m.insert(k, w);
+        TEXT_HITS.with(|hits| hits.insert(&mut self.widths.borrow_mut(), WIDTH_LIMIT, k, w));
         w
     }
     fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
@@ -2677,6 +2705,25 @@ pub(crate) mod switcher_handles;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_cache_retains_frequent_labels_and_invalidates_on_reset() {
+        let hits = TextHits::new();
+        for limit in [LAYOUT_LIMIT, WIDTH_LIMIT] {
+            let mut cache = HashMap::new();
+            hits.insert(&mut cache, limit, 42, 42);
+            for i in 100..10_000 {
+                assert_eq!(cache.get(&42), Some(&42));
+                hits.touch(42);
+                hits.insert(&mut cache, limit, i, i);
+                assert!(cache.len() <= limit);
+            }
+            for _ in 0..8 { hits.idle(&mut cache, limit); }
+            assert_eq!(cache.len(), limit / 2);
+            assert_eq!(cache.get(&42), Some(&42));
+            cache.clear();
+            assert!(cache.get(&42).is_none());
+        }
+    }
     /// 隐藏窗口验证双缓冲直接绘制，换尺寸后不能引用旧的后缓冲。
     #[test]
     #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
@@ -3155,7 +3202,7 @@ mod tests {
 
     /// 要有桌面、开着透明效果，只手动运行：cargo test live_glass -- --ignored
     #[test]
-    #[ignore]
+    #[ignore = "需要开启桌面透明效果和硬件显卡，验证真实玻璃窗口的合成顺序"]
     fn live_glass() {
         unsafe {
             unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
