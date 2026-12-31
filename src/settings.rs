@@ -2902,6 +2902,7 @@ impl App {
         // 分类和商店的是同一套
         let ups = tips.values().filter(|t| t.up.is_some()).count();
         if !oops.is_empty() { r.note(&oops); }
+        r.note(t!("set.plugins.resources"));
         // 选着的那一类可能随着最后一个插件卸载、更新完没有了
         let pick = if r.plug == HAVE || r.plug == UP && ups > 0 || kinds.iter().any(|k| k.0 == r.plug) { r.plug } else { "" };
         if !kind.is_empty() {
