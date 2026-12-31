@@ -57,11 +57,12 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 | 清单项 | 含义 |
 | --- | --- |
 | `flash_headset=1` | 需要 `island`、`audio`、`devices` 权限。允许显示蓝牙耳机电量，连接提示另外受 `flash_device` 控制。 |
+| `opt_note_actions=1` | 提供者有 `notifications` 权限时，通知页的 `surface.data.canDismiss` 为真。用 `remove.N` 删除第 N 条（从 0 开始），用 `clear` 清空当前页。仅处理页面快照中的通知，并同步移除 Windows 中对应的消息。旧版宿主不提供此字段，应隐藏删除按钮。 |
 | `opt_note_mode` | 需要 `flash_note=1`、`island` 和 `notifications` 权限。`sequence` 按到达顺序展示，`merge` 保持会话顺序并更新内容，`stack` 把最近的会话提到最前，最多露出三层。省略时沿用原有通知逻辑。 |
 | `opt_note_time` | `banner` 跟随横幅，1 至 180 为独立秒数，`manual` 为手动关闭。 |
 | `flash_note_hover`、`flash_note_count`、`flash_note_glow` | 设为 1 分别启用悬停暂停、待看消息计数和边缘辉光。 |
 
-通知正文、关闭和点击动作由主程序处理。绘制 `frame.alert` 时，从宽度减去 `surface.alert.reserve`，从收起高度减去 `surface.alert.stack`，缺省均为 0。关闭只收起当前预览，数量按钮打开最近通知。队列最多保留 32 项，定时模式下排队超过 30 秒的消息不再补播。全屏、勿扰或切换提供者时清空预览。
+通知正文、关闭和点击动作由主程序处理。收起横幅仅停止预览。通知页的删除按钮才会移除相应的消息。绘制 `frame.alert` 时，从宽度减去 `surface.alert.reserve`，从收起高度减去 `surface.alert.stack`，缺省均为 0。关闭只收起当前预览，数量按钮打开最近通知。队列最多保留 32 项，定时模式下排队超过 30 秒的消息不再补播。全屏、勿扰或切换提供者时清空预览。
 
 音量页的 `surface.data.headset` 含 `name` 和 `battery`。后者的 `left`、`right`、`case`、`single` 分别为左右耳、充电盒及设备整体电量。每项为 `{level,charging}` 或 `null`，电量单位为百分比。连接提示的 `surface.alert.headset` 仅提供左右耳中的较低值或整体电量。未上报时不要画成 0%。
 

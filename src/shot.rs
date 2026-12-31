@@ -1979,6 +1979,28 @@ pub fn run() {
                 with(|a| { a.isle_do(island::Do::Page(island::A::Notes)); if let Some(i) = &mut a.island { i.open = true; } a.island_update(); });
                 pump(700);
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
+                if v == "remove" {
+                    assert!(notify::faked());
+                    let click = |action| with(|a| {
+                        let i = a.island.as_ref().unwrap();
+                        assert!(i.open && i.hits.iter().any(|h| h.1 == action), "missing {action:?}");
+                        a.isle_do(action);
+                    });
+                    // 第二条只有横幅记录。清空后保留尚未呈现在页面上的新到通知。
+                    click(island::Do::RemoveNotes(Some(1)));
+                    pump(600);
+                    assert!(!notify::recent(|_| false).iter().any(|n| n.id == 3));
+                    assert_eq!(notify::LIST.lock().unwrap().len(), 5);
+                    notify::LIST.lock().unwrap().push(n(88, "新通知", "", "刚到", "", 0));
+                    click(island::Do::RemoveNotes(None));
+                    pump(600);
+                    assert_eq!(notify::recent(|_| false).iter().map(|n| n.id).collect::<Vec<_>>(), [88]);
+                    click(island::Do::RemoveNotes(Some(0)));
+                    pump(600);
+                    assert!(notify::recent(|_| false).is_empty());
+                    with(|a| assert!(a.island.as_ref().unwrap().open));
+                    say("islenotes remove ok".into());
+                }
             }
             "clips" => {
                 if matches!(v, "img" | "imgwinv") {

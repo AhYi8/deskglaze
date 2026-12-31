@@ -64,6 +64,7 @@ pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Pa
     /** 列表往前、往后翻一页 */ Leaf(bool), /** 只从中转站拿走，不动原文件 */ Unfile(usize), /** 勾选文件 */ Mark(usize), /** 撤销清空 */ Unclear,
     /** 换一种写法复制，或者打开 */ ClipDo(usize), ClipPin(usize), ClipDel(usize), /** 重试刚才没复制成功的 */ Again,
     /** 用新的倒计时换掉正在走的 */ Swap, /** 不动正在走的倒计时 */ Nah, /** 自定义时长加减 */ Mins(bool),
+    /** 删除通知页上指定的一条或本页全部 */ RemoveNotes(Option<usize>),
     /** 音量条 */ Vol, /** 换输出设备 */ Out(usize), Headset, Dismiss, Inbox, /** 切到正在用摄像头（真）或麦克风的应用 */ Who(bool), MicMute,
     /** 固定为主活动，再点一次取消 */ Lead(A), /** 拖着文件时的落点：假是暂存，真是复制路径 */ Put(bool), /** 切到结束了的任务的窗口 */ Past(usize) }
 
@@ -561,9 +562,12 @@ fn time_sample(seconds: f32) -> &'static str {
     if seconds >= 360000. { "888:88:88" } else if seconds >= 3600. { "88:88:88" } else { "88:88" }
 }
 
-fn horizontal_offset(percent: i32, screen: f32, span: f32) -> f32 {
-    let travel = ((screen - span) * 0.5 - 24.).max(0.);
-    travel * percent.clamp(-100, 100) as f32 / 100.
+fn horizontal_offset(percent: i32, screen: f32, expanded: f32, compact: f32) -> f32 {
+    // 按固定的展开宽度定位。活动数量或歌词宽度变化时，仅在即将越界时才移动。
+    let room = |width: f32| ((screen - width) * 0.5 - 24.).max(0.);
+    let center = room(expanded) * percent.clamp(-100, 100) as f32 / 100.;
+    let limit = room(compact);
+    center.clamp(-limit, limit)
 }
 
 fn lyric_width(custom: u32, screen: f32, auto: impl FnOnce() -> f32) -> f32 {
@@ -967,9 +971,8 @@ impl App {
         let percent = self.isle_option("offset").parse::<i32>().unwrap_or(0);
         if percent == 0 { return 0.; }
         let dots = self.isle_dots(&self.isle_side()).len() as f32;
-        let span = (self.capsule_width() + 2. * dots * (self.isle_h() + 6.))
-            .max(self.isle_w()).max(self.indicator().size().0);
-        let logical = horizontal_offset(percent, (self.screen.right - self.screen.left) as f32 / self.scale, span);
+        let span = (self.capsule_width() + 2. * dots * (self.isle_h() + 6.)).max(self.indicator().size().0);
+        let logical = horizontal_offset(percent, (self.screen.right - self.screen.left) as f32 / self.scale, self.isle_w(), span);
         (logical * self.scale).round() / self.scale
     }
 
@@ -2233,9 +2236,12 @@ impl App {
     fn isle_notes_load(&mut self) {
         if !self.isle_reads() { return; }
         let v = notify::recent(|n| self.cfg.mutes.iter().any(|m| m == crate::center::group_key(n)));
-        let w = self.isle_w() - 36.0 - NOTE_X;
+        let buttons = if self.isle_opt("note_actions") == 1 { 36. } else { 0. };
+        let w = self.isle_w() - 36.0 - NOTE_X - buttons;
         if self.isle.notes.0 == w && self.isle.notes.1.iter().map(|n| &n.0).eq(&v) { return; }
         let v = v.into_iter().map(|n| { let b = crate::center::wrap(&n.body, 2, w, |s| self.g.width(s, 12.0, false)); (n, b) }).collect();
+        // 等待插件重画期间，旧按钮不能删除新排到同一位置的通知。
+        if let Some(i) = &mut self.island { i.hits.retain(|h| !matches!(h.1, Do::RemoveNotes(_))); }
         self.isle.notes = (w, v);
     }
     /// 来了新通知，或者有的被清掉了
@@ -2382,6 +2388,18 @@ impl App {
                 let to = !s.hush.unwrap_or(false);
                 s.hush = sys::mic_mute(Some(to));
                 sys::MIC_OURS.store(s.hush == Some(true), std::sync::atomic::Ordering::Relaxed);
+            }
+            Do::RemoveNotes(index) => {
+                if !self.isle_reads() || !self.plugins.island_frame().is_some_and(|f| f.rev == self.plugins.island_rev) { return; }
+                let page = &self.isle.notes.1;
+                let notes: Vec<_> = page.iter().enumerate().filter(|(i, _)| index.is_none_or(|k| *i == k))
+                    .map(|(_, (note, _))| note.clone()).collect();
+                if notes.is_empty() { return; }
+                notify::dismiss_recent(&notes);
+                self.remove_notices(|n| notes.contains(n));
+                self.island_update();
+                self.anim();
+                return;
             }
             Do::El(n) => {
                 match self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) {
@@ -2898,13 +2916,10 @@ impl App {
                     let q = R::new(r.x + r.w + if notch { 12.0 } else { 6.0 } + k as f32 * (hh + 6.0), if notch { 3.0 } else { r.y }, hh, hh);
                     catch(q);
                     g.fill(q, hh / 2.0, base);
+                    if !soft { g.stroke(q.inset(0.5), hh / 2.0 - 0.5, rgba(0xFFFFFF, 0.12), 1.0); }
                     if !part(g,*a,q,hh/24.,shell.and_then(|f|f.dots.get(k)),true) {
                         g.glyph(0xEA86,q,hh*0.48,dim);
                     }
-                    // 封面会填满整个圆，在它之后描边。
-                    if matches!(a, A::Music(_)) {
-                        g.stroke(q.inset(0.45), hh / 2. - 0.45, rgba(0x707078, 0.65), 0.9);
-                    } else if !soft { g.stroke(q.inset(0.5), hh / 2.0 - 0.5, rgba(0xFFFFFF, 0.12), 1.0); }
                     hits.push((R::new(q.x, 0.0, q.w, q.y + q.h), Do::Page(*a)));
                 }
             }
@@ -3577,11 +3592,13 @@ mod tests {
     }
     #[test]
     fn horizontal_position_respects_screen_edges() {
-        assert_eq!(horizontal_offset(0, 1280., 520.), 0.);
-        assert_eq!(horizontal_offset(-100, 1280., 520.), -356.);
-        assert_eq!(horizontal_offset(75, 1280., 520.), 267.);
-        assert_eq!(horizontal_offset(900, 1280., 520.), 356.);
-        assert_eq!(horizontal_offset(-100, 480., 520.), 0.);
+        assert_eq!(horizontal_offset(0, 1280., 520., 200.), 0.);
+        assert_eq!(horizontal_offset(-100, 1280., 520., 200.), -356.);
+        assert_eq!(horizontal_offset(75, 1280., 520., 200.), 267.);
+        assert_eq!(horizontal_offset(900, 1280., 520., 200.), 356.);
+        assert_eq!(horizontal_offset(-100, 480., 520., 200.), 0.);
+        assert_eq!(horizontal_offset(75, 1280., 520., 560.), 267.);
+        assert_eq!(horizontal_offset(-100, 1280., 520., 960.), -136.);
     }
     #[test]
     fn provider_motion() {
