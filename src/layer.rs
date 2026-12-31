@@ -10,6 +10,7 @@
 //! near 写一个距离：鼠标离画布这么近时收到 type 为 near 的 layer 事件（带鼠标位置），走远了收到一次 far。
 //! 清单里写了 api=8 的，space 事件里还有每一块的位置：dock.items 是 Dock 上的图标，bar.parts 是顶栏上的各块，都是 { id, kind, x, y, w, h }，
 //! 坐标和图层一样是屏幕上的；id 这次运行里不变，同一个应用在两边一样。有 window 权限的再带上 name（应用或插件的名字）。
+//! dock.plate 是绘制底板的 { x, y, w, h, radius }（逻辑像素），不含预留边距。分块样式和旧版宿主没有此字段。
 //! desk.dock.poke(id, { x, y, screen }) 把 Dock 上的图标往那边拨一下，它自己晃着弹回来；不写往哪边就朝屏幕里弹，不写 screen 是主位那块屏的 Dock。
 use crate::app::*;
 use crate::canvas::{self, Op};
@@ -343,6 +344,12 @@ fn tall(slots: bool, bar: f32, scale: f32) -> i32 { if slots { (bar * scale).cei
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> String { format!("\"x\":{x:.0},\"y\":{y:.0},\"w\":{w:.0},\"h\":{h:.0}") }
 
+// 贴着底板运动的图层需要保留缩放后的亚像素坐标。
+fn dock_plate(x: f32, y: f32, plate: Option<(R, f32)>) -> String {
+    let Some((r, radius)) = plate else { return String::new() };
+    format!(",\"plate\":{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"radius\":{radius:.2}}}", x + r.x, y + r.y, r.w, r.h)
+}
+
 mod worker;
 pub(crate) use worker::{Renderer, Output};
 struct Scene {
@@ -636,6 +643,7 @@ impl App {
             if more > 0 {
                 o.pop();
                 let (x, y) = ((self.dock.surf.x - q.left) as f32 / s, (self.dock.surf.y - q.top) as f32 / s);
+                o += &dock_plate(x, y, self.dock.painted_plate);
                 let v: Vec<String> = self.dock.spots().into_iter().map(|(it, kind, r)| part(&it.key, kind, &it.name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
                 o += &format!(",\"items\":[{}]}}", v.join(","));
             }
@@ -1324,6 +1332,15 @@ fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dock_plate_uses_drawn_bounds_in_screen_units() {
+        assert!(dock_plate(0., 0., None).is_empty());
+        let plate = R::new(1.25, 8., 44., 520.5);
+        let field = dock_plate(5.5, 100., Some((plate, 44. * 0.42)));
+        let dock: serde_json::Value = serde_json::from_str(&format!("{{\"pos\":1{field}}}")).unwrap();
+        assert_eq!(dock["plate"], serde_json::json!({"x":6.75,"y":108.0,"w":44.0,"h":520.5,"radius":18.48}));
+    }
+
     #[test]
     fn layout_events_coalesce_and_window_bounds_expire() {
         let mut watch = LayoutWatch::default();

@@ -423,6 +423,8 @@ pub struct Dock {
     tip: Option<(String, R)>,
     rects: Vec<R>,
     pub plate: R,
+    /// 本帧供绘制和插件共用的窗口内底板矩形和圆角。分块样式没有整条底板。
+    pub(crate) painted_plate: Option<(R, f32)>,
     /// 下沉模式上浮后仍接住原来停在边缘的鼠标。
     edge_hit: bool,
     pub last: Instant,
@@ -500,7 +502,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, slide: 0.0, dirty: true, edge_hit: false,
-            bounce: HashMap::new(), pokes: vec![], only_sway: false, swung: None,
+            bounce: HashMap::new(), pokes: vec![], only_sway: false, swung: None, painted_plate: None,
             #[cfg(feature = "shot")]
             patched: None,
             #[cfg(feature = "shot")]
@@ -1167,7 +1169,9 @@ impl App {
             R::new(plate.x, if pos == 3 { plate.y } else { plate.y + cut }, plate.w, plate_h - cut)
         } else { plate };
         let rad = (plate_h * c.radius).min(face.h / 2.0);
-        self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(face)).filter(|_| c.finish != TILES), rad, c.blur);
+        let painted = (c.finish != TILES).then_some((out(face), rad));
+        self.dock.painted_plate = painted;
+        self.dock.surf.glass(painted.filter(|_| self.dock.hide < 0.98 && c.style < CLEAR).map(|p| p.0), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
         if self.cfg.previews && !self.full && !self.dock.armed
@@ -1274,7 +1278,7 @@ impl App {
             g.fill(out(R::new(hit_l, hit_y0, hit_r - hit_l, hit_y1 - hit_y0)), 0.0, rgba(0, 0.005));
             // 全透明底板保留最小命中 Alpha（约 1/255），防止鼠标停在图标间隙时穿透触发隐藏
             let plate_alpha = if c.style == CLEAR { c.alpha.max(0.005) } else { c.alpha };
-            if c.finish != TILES { g.plate(out(face), rad, (c.style, plate_alpha)); }
+            if let Some((r, radius)) = painted { g.plate(r, radius, (c.style, plate_alpha)); }
             if c.finish == FLAT && matches!(pos, 1 | 2) && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
             // 刚关掉的：原地缩小、淡出

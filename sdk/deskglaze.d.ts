@@ -56,7 +56,9 @@ type DGHandlers<T,C>={open?:(connection:C)=>void;message?:(data:T)=>void;close?:
 type DGAlarm=(event:{id:string;due:number})=>unknown;
 type DGAlarmOptions={missed?:'skip'|'fire'};
 type DGSlotRect=DGRect&{id:number;kind:string;name?:string};
-type DGSpace={w:number;h:number;scale:number;hz:number;full:boolean;idle:boolean;saver:boolean;dock?:DGRect&{pos:number;items?:DGSlotRect[]};bar?:DGRect&{low:boolean;parts?:DGSlotRect[]}};
+/** Drawn Dock plate in screen-local logical pixels, excluding the edge gap. Absent on older hosts and tiled Docks. */
+type DGDockPlate=DGRect&{radius:number};
+type DGSpace={w:number;h:number;scale:number;hz:number;full:boolean;idle:boolean;saver:boolean;dock?:DGRect&{pos:number;items?:DGSlotRect[];plate?:DGDockPlate};bar?:DGRect&{low:boolean;parts?:DGSlotRect[]}};
 type DGStats = Record<'cpu'|'mem'|'mem_used'|'mem_total'|'disk_free'|'battery',number|null>;
 type DGRect = {x:number;y:number;w:number;h:number};
 type DGMedia = {title:string;artist:string;playing:boolean;position:number;duration:number;lyric:string|null};
