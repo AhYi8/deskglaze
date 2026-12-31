@@ -165,7 +165,8 @@ mod tests {
     }
 
     /// 真的弹一个窗口（会在屏幕上闪一下），只动自己的窗口：cargo test live_flyout -- --ignored --nocapture
-    #[test] #[ignore]
+    #[test]
+    #[ignore = "需要交互式 Windows 桌面，会短暂显示测试窗口"]
     fn live_flyout() {
         unsafe {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

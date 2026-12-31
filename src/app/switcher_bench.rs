@@ -1,5 +1,6 @@
 //! Offline, no keyboard hook, desktop takeover or activation of real applications.
 //! cargo test --release switcher_profile -- --ignored --nocapture --test-threads=1
+//! SWITCHER_SCALE overrides the simulated display scale (default 1.25).
 use super::*;
 use std::time::Duration;
 use windows::Win32::System::{ProcessStatus::*, Threading::*};
@@ -58,11 +59,12 @@ fn measure(name: &str, n: usize, runs: usize, mut f: impl FnMut(usize)) {
     let after = io();
     t.sort_by(f64::total_cmp);
     println!(
-        "TIME {name} {n} {runs} p50_us={:.2} p95_us={:.2} cpu_us={cost:.2} read={} write={}",
+        "TIME {name} {n} {runs} p50_us={:.2} p95_us={:.2} cpu_us={cost:.2} read={} write={} p99_us={:.2}",
         t[runs / 2],
         t[runs * 95 / 100],
         after.ReadTransferCount - before.ReadTransferCount,
-        after.WriteTransferCount - before.WriteTransferCount
+        after.WriteTransferCount - before.WriteTransferCount,
+        t[runs * 99 / 100]
     );
 }
 
@@ -157,8 +159,10 @@ fn init_bench() -> (App, [HWND; 3]) {
         right: 2560,
         bottom: 1600,
     };
-    a.scale = 1.25;
-    println!("backend={} scale={} glass={}", a.g.kind, a.scale, a.g.has_glass());
+    a.scale = std::env::var("SWITCHER_SCALE").map_or(1.25, |s| s.parse().expect("invalid SWITCHER_SCALE"));
+    assert!((1.0..=4.0).contains(&a.scale), "SWITCHER_SCALE must be between 1 and 4");
+    println!("backend={} scale={} glass={} arch={} debug={}",
+        a.g.kind, a.scale, a.g.has_glass(), std::env::consts::ARCH, cfg!(debug_assertions));
     (a, [ctl, top, bot])
 }
 
@@ -280,6 +284,73 @@ fn island_above_top_dock_and_fullscreen_input() {
     a.island_settle();
     let i = a.island.as_ref().unwrap();
     assert!(!i.open && i.surf.h == line_height);
+    drop(a);
+    for h in controls { unsafe { let _ = DestroyWindow(h); } }
+}
+
+/// 独立测试进程，固定图标、鼠标轨迹及缩放，实际走 Dock 的排版和绘制路径。
+#[test]
+#[ignore = "使用硬件显卡与隐藏窗口，按指定 DPI 测量 Dock 连续放大"]
+fn dock_motion_profile() {
+    use std::hash::{Hash, Hasher};
+    let (mut a, controls) = init_bench();
+    a.cfg.style = crate::config::SOLID;
+    a.cfg.magnify = true;
+    a.cfg.labels = false;
+    a.cfg.autohide = false;
+    a.cfg.previews = false;
+    a.dock = Dock::new(&a.g, a.scale).unwrap();
+    for i in 0..20 {
+        let mut item = crate::dock::Item::pack(vec![]);
+        item.k = crate::dock::K::App;
+        item.key = format!("example-{i}");
+        item.target = item.key.clone();
+        let rgba = [i * 11, 220 - i * 8, 50, 255].repeat(128 * 128);
+        a.icons.map.borrow_mut().insert(item.key.clone(), Some(a.g.bitmap(128, &rgba).unwrap()));
+        a.dock.items.push(item);
+    }
+    a.layout_dock();
+    a.dock.surf.shown.set(true); // 不显示物理窗口
+    let w = a.dock.surf.w as f32 / a.scale;
+    a.dock.mouse = Some((0.5 * w, 0.));
+    a.draw_dock();
+    let start = Instant::now();
+    while a.dock.gliding(&a.cfg) {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(8));
+        a.dock.step(&a.cfg);
+    }
+    measure("dock_motion", a.dock.items.len(), 300, |i| {
+        a.dock.mouse = Some((w * (i % 100) as f32 / 100., 0.));
+        a.draw_dock();
+    });
+    let check_hits = |dock: &Dock| {
+        for (i, (item, _, r)) in dock.spots().iter().enumerate() {
+            assert_eq!(dock.at(r.x + r.w / 2., r.y + r.h / 2.), Some(i));
+            assert_eq!(dock.items[i].key, item.key);
+        }
+    };
+    for i in [0, 1, 2] {
+        a.dock.mouse = Some((w * (i + 1) as f32 * 0.25, 0.));
+        a.draw_dock();
+        let px = a.dock.surf.test_pixels();
+        assert!(px.iter().any(|v| *v != 0));
+        let mut hash = std::hash::DefaultHasher::new();
+        px.hash(&mut hash);
+        let hits = a.dock.spots();
+        assert_eq!(hits.len(), 20);
+        check_hits(&a.dock);
+        for (_, _, r) in &hits { [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut hash); }
+        println!("FRAME dock{i} {}x{} {:016x} hits={}", a.dock.surf.w, a.dock.surf.h, hash.finish(), hits.len());
+    }
+    assert!(!unsafe { IsWindowVisible(a.dock.surf.hwnd) }.as_bool());
+    a.dock.items.swap(0, 19);
+    a.draw_dock();
+    check_hits(&a.dock);
+    a.dock.items.remove(10);
+    a.draw_dock();
+    assert_eq!(a.dock.spots().len(), 19);
+    check_hits(&a.dock);
     drop(a);
     for h in controls { unsafe { let _ = DestroyWindow(h); } }
 }

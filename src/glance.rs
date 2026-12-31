@@ -39,7 +39,8 @@ mod tests {
     use super::*;
     use windows::core::w;
     /// 真的建一个窗口（会在屏幕上闪一下）：cargo test live_glance -- --ignored
-    #[test] #[ignore]
+    #[test]
+    #[ignore = "需要交互式 Windows 桌面，会短暂显示测试窗口"]
     fn live_glance() {
         unsafe {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

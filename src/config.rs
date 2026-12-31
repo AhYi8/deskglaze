@@ -1138,8 +1138,6 @@ mod tests {
         assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
         assert_eq!(c.trays, [("a|b.exe".to_string(), true), ("c.exe:2".to_string(), false)]);
         assert_eq!(c.tray_order, ["c.exe:2".to_string(), "a|b.exe".to_string()]);
-        assert_eq!(Config::parse(&c.text()).trays, c.trays);
-        assert_eq!(Config::parse(&c.text()).tray_order, c.tray_order);
         assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
         assert_eq!(Config::parse(&c.text()), c);
         let mut k = c.clone();

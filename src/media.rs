@@ -1315,14 +1315,14 @@ mod tests {
     }
     /// 商店应用的名字和图标取不取得到：LABEL_APP=应用标识 cargo test named -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "需要在 LABEL_APP 中指定本机已安装的商店应用标识"]
     fn named() {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         for a in std::env::var("LABEL_APP").unwrap_or_default().split(';') { println!("{a} => {} 图标 {:?}", label(a), crate::tasks::shell_icon(&target_of(a), 128).map(|p| p.0)); }
     }
     /// 实机验证：关闭网易云系统媒体控制并播放有封面的歌曲，其他播放器暂停。
     #[test]
-    #[ignore]
+    #[ignore = "需要网易云音乐关闭系统媒体控制并播放带封面的歌曲，其他播放器暂停"]
     fn live_ncm_local() {
         want(true, false, false, HWND::default());
         let snapshot = || get(|n| (n.local.is_some(), n.name(), n.playing, n.cover.is_some(), n.position(), n.dur, n.rev));
@@ -1340,7 +1340,7 @@ mod tests {
     }
     /// 实机看一遍真实播放器（先让它放歌）：cargo test live -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "需要本机播放器正在播放媒体，手动检查会话状态"]
     fn live() {
         want(true, true, true, HWND::default());
         for _ in 0..std::env::var("LIVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20) * 2 {
@@ -1351,7 +1351,7 @@ mod tests {
     }
     /// 联网的几个歌词来源各取一次：cargo test sources -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "需要联网访问外部歌词服务"]
     fn sources() {
         let n = |l: Option<String>| l.map(|l| { let v = tidy(parse_lrc(&l), "一生有你 (DJ小鱼儿版)"); (v.len(), v.first().cloned()) });
         println!("酷狗 {:?}", n(from_kugou("王小乱", "一生有你 (DJ小鱼儿版)", 243.85)));

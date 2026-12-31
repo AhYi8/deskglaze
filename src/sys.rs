@@ -1021,7 +1021,7 @@ mod tip_tests {
     }
     /// 真的按 Win+空格 切走再切回来，要装着两个以上输入法，只手动运行：cargo test live_tip -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "需要至少两个输入法，会发送 Win+空格切换当前输入法"]
     fn live_tip() {
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
         let next = || { crate::tasks::keys(&[VK_LWIN, VK_SPACE]); std::thread::sleep(std::time::Duration::from_millis(1200)); tip() };

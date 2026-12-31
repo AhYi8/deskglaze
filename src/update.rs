@@ -1090,7 +1090,7 @@ pub mod tests {
     fn room(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("deskglaze-update-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
     /// 不是测试：下面用它当「正在运行的程序」
     #[test]
-    #[ignore]
+    #[ignore = "仅供 replace 测试作为运行中的子进程启动"]
     fn sleeper() { std::thread::sleep(Duration::from_secs(20)); }
     #[test]
     fn replace() {

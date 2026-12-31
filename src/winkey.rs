@@ -1997,7 +1997,7 @@ mod tests {
 
     /// 真的按一下 Win 键，会影响当前桌面，只手动运行：cargo test live_tap -- --ignored
     #[test]
-    #[ignore]
+    #[ignore = "会向交互式桌面发送真实的 Win 键输入"]
     fn live_tap() {
         unsafe {
             RegisterHotKey(None, 1, MOD_NOREPEAT, TAP.0 as u32).unwrap();

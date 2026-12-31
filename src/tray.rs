@@ -2766,7 +2766,8 @@ pub mod tests {
         assert!(![0, 1, 2, 3, 4, 5, 6, 8, 9, 10].into_iter().any(ask));
     }
     /// 拿真的 Explorer 问一遍，只查询不改动；要在 DeskGlaze 藏着任务栏时运行：cargo test live_autohide -- --ignored --nocapture
-    #[test] #[ignore]
+    #[test]
+    #[ignore = "需要 Explorer 和正在隐藏系统任务栏的 DeskGlaze，只查询自动隐藏状态"]
     fn live_autohide() {
         let mut b = [0u8; 64];
         b[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -3027,16 +3028,6 @@ pub mod tests {
         assert!(p.state.overlap && p.state.items[0].overlap && p.state.items[1].overlap);
         assert_eq!(p.state.total_w, 280.0);
         assert_eq!(p.rgn_rects, vec![ra, rb]);
-        // 共同宿主并集裁剪下，即使 slot_max 把 A 裁剪到 [760,800]，B 的 [600,700] 区域仍会露出 A 的内容，必须告警
-        let leak = plan_slots(
-            &[spec("a", 40.0), spec("b", 600.0)],
-            host,
-            1200,
-            &[(0, RECT { left: 500, top: 0, right: 800, bottom: 30 }), (1, RECT { left: 600, top: 0, right: 700, bottom: 30 })],
-            false,
-        );
-        assert!(leak.state.overlap && leak.state.items[0].overlap && leak.state.items[1].overlap);
-        assert_eq!(leak.rgn_rects, vec![RECT { left: 760, top: 0, right: 800, bottom: 30 }, RECT { left: 600, top: 0, right: 700, bottom: 30 }]);
     }
     /// 左侧第一项从零宽开始：窗口贴着锚点左侧，顶栏按量到的宽度留位，几轮后要完整放开并停住
     #[test]
@@ -3062,8 +3053,14 @@ pub mod tests {
     fn slot_overlap_behind_cap() {
         let host = SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true };
         let at = |l, r| RECT { left: l, top: 0, right: r, bottom: 30 };
-        assert!(plan_slots(&[spec("a", 40.0), spec("b", 600.0)], host, 960, &[(0, at(500, 800)), (1, at(600, 700))], false).state.overlap);
-        assert!(!plan_slots(&[spec("a", 40.0), spec("b", 600.0)], host, 960, &[(0, at(500, 800)), (1, at(800, 900))], false).state.overlap);
+        let specs = [spec("a", 40.0), spec("b", 600.0)];
+        // 共同宿主按并集裁剪。A 限宽到 [760,800] 后，B 在 [600,700] 仍会露出 A 的内容。
+        for (anchor, b, overlap) in [(1200, at(600, 700), true), (960, at(600, 700), true), (960, at(800, 900), false)] {
+            let p = plan_slots(&specs, host, anchor, &[(0, at(500, 800)), (1, b)], false);
+            assert_eq!(p.state.overlap, overlap, "anchor={anchor} b={b:?}");
+            assert_eq!([p.state.items[0].overlap, p.state.items[1].overlap], [overlap; 2]);
+            assert_eq!(p.rgn_rects, [at(760, 800), b]);
+        }
     }
     #[test]
     fn slot_anchor_clamp_and_hidden() {

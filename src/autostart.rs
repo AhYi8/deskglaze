@@ -437,7 +437,7 @@ mod tests {
     }
     /// 使用独立任务名、仅按需运行，不触碰用户的登录触发器和注册表。
     #[test]
-    #[ignore]
+    #[ignore = "需要 Windows 任务计划程序权限，会注册、运行并删除独立测试任务"]
     fn live() {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         let sid = sid().unwrap();
