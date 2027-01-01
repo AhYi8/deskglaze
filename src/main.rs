@@ -47,6 +47,7 @@ mod jshost;
 mod jump;
 mod launcher;
 mod layout;
+mod lens;
 mod lunar;
 mod media;
 mod migrate;
@@ -188,6 +189,7 @@ pub const NOTE_CLIP_COPIED: usize = 86;
 pub const NOTE_CLIP_COPY_FAIL: usize = 87;
 pub const NOTE_CLIP_PREVIEW: usize = 88;
 pub const NOTE_BAR_EDGE: usize = 89;
+pub const NOTE_LENS: usize = 90;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -443,6 +445,7 @@ fn shutdown_clean(keep_shots: bool) {
     }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     fade::stop();
+    lens::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     // 灵动岛等插件的线程局部缓存持有 Direct2D 位图，先于 App 的图形设备释放。
     raster::reset();

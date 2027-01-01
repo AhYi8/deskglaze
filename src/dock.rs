@@ -1172,6 +1172,9 @@ impl App {
         let painted = (c.finish != TILES).then_some((out(face), rad));
         self.dock.painted_plate = painted;
         self.dock.surf.glass(painted.filter(|_| self.dock.hide < 0.98 && c.style < CLEAR).map(|p| p.0), rad, c.blur);
+        let lens_rect = painted.filter(|_| self.dock.hide < 0.98 && c.style == crate::config::LIQUID && c.dock_pos == 0).map(|p| p.0);
+        self.dock.surf.set_lens_shape(lens_rect, rad, c.blur, c.edge, self.g.dark);
+        self.dock.surf.set_lens_over_win(self.dock.over_win);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
         if self.cfg.previews && !self.full && !self.dock.armed
@@ -1252,6 +1255,7 @@ impl App {
         for (i, it) in items.iter().enumerate() {
             if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((it.key.clone(), b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
         }
+        let lens_live = surf.lens_live();
         surf.draw_then(&self.g, 255, part, |g| {
             let mut tags = vec![];
             // 仅在底板还没滑到感应条时接住鼠标。展开后留出透明空隙，让下方应用继续接收点击。
@@ -1266,7 +1270,9 @@ impl App {
                 return tags;
             }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
-            if pos == 0 && !*over_win { g.origin.set(Some((ox, oy, s))); }
+            if pos == 0 && !*over_win && !lens_live { g.origin.set(Some((ox, oy, s))); }
+            g.no_static_refract.set(lens_live || crate::lens::is_extreme());
+            g.lens_active.set(lens_live);
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
             let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
             let pad_x = c.icon * 0.5;
@@ -1281,6 +1287,8 @@ impl App {
             if let Some((r, radius)) = painted { g.plate(r, radius, (c.style, plate_alpha)); }
             if c.finish == FLAT && matches!(pos, 1 | 2) && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
+            g.no_static_refract.set(false);
+            g.lens_active.set(false);
             // 刚关掉的：原地缩小、淡出
             for (k, b, r) in gone.iter() {
                 let k = go.at(&format!("gone{k}"), 0.0);

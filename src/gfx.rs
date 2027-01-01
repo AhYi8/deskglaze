@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use windows::Graphics::Effects::*;
 use windows::Win32::System::WinRT::*;
@@ -125,6 +125,7 @@ struct PluginDevices {
     devices: std::sync::Mutex<[std::sync::Weak<GraphicsDevice>; 2]>,
 }
 static PLUGIN_DEVICES: std::sync::OnceLock<PluginDevices> = std::sync::OnceLock::new();
+static MAIN_LOCK: std::sync::OnceLock<ID2D1Multithread> = std::sync::OnceLock::new();
 pub(crate) fn share_plugin_devices() -> Result<()> {
     let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)? };
     let lock = factory.cast()?;
@@ -138,9 +139,9 @@ impl Drop for GraphicsLock {
     fn drop(&mut self) { unsafe { self.0.Leave(); } }
 }
 fn graphics_lock() -> Option<GraphicsLock> {
-    let shared = PLUGIN_DEVICES.get()?;
-    unsafe { shared.lock.Enter(); }
-    Some(GraphicsLock(&shared.lock))
+    let lock = PLUGIN_DEVICES.get().map(|s| &s.lock).or_else(|| MAIN_LOCK.get())?;
+    unsafe { lock.Enter(); }
+    Some(GraphicsLock(lock))
 }
 
 impl Gpu {
@@ -152,13 +153,14 @@ impl Gpu {
         }
         let mut dev = None;
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        if cache.is_none() { flags |= D3D11_CREATE_DEVICE_SINGLETHREADED; }
+        let shared = cache.is_some() || MAIN_LOCK.get().is_some();
+        if !shared { flags |= D3D11_CREATE_DEVICE_SINGLETHREADED; }
         D3D11CreateDevice(None, if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE }, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
         let dev = dev.ok_or_else(windows::core::Error::empty)?;
         // 没装显卡驱动时系统给的也是处理器模拟的那一个，不算真显卡
         let who = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
         if !warp && (who.VendorId, who.DeviceId) == (0x1414, 0x8C) { return Err(windows::core::Error::empty()); }
-        if cache.is_some() {
+        if shared {
             let guard = dev.GetImmediateContext()?.cast::<ID3D11Multithread>()?;
             let _ = guard.SetMultithreadProtected(true);
             if !guard.GetMultithreadProtected().as_bool() { return Err(windows::core::Error::empty()); }
@@ -310,6 +312,9 @@ pub struct Gfx {
     lin_grads: RefCell<Vec<(u64, ID2D1LinearGradientBrush)>>,
     /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
+    /// 实时折射生效或开启方案 B 时跳过静态壁纸折射；仅当实时层已可见时关闭重复白边描边
+    pub no_static_refract: std::cell::Cell<bool>,
+    pub lens_active: std::cell::Cell<bool>,
     /// 边缘折射位图，尺寸位置不变时复用
     lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
     /// 折射里与底板宽度无关的部分，见 wall::Bend
@@ -348,7 +353,11 @@ impl Gfx {
         unsafe {
             let d2d: ID2D1Factory = match PLUGIN_DEVICES.get() {
                 Some(shared) => shared.factory.clone(),
-                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                None => {
+                    let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
+                    let _ = MAIN_LOCK.set(f.cast()?);
+                    f
+                }
             };
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let (rt, soft, gpu, kind) = Self::backend(&d2d, mode)?;
@@ -363,7 +372,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), no_static_refract: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -412,6 +421,13 @@ impl Gfx {
         }
     }
     pub fn has_glass(&self) -> bool { self.comp.is_some() || self.acrylic }
+    /// 供实时折射线程共享主硬件 D3D11 设备（零第二设备开销，省 ~19 MiB）
+    pub(crate) fn shared_d3d(&self) -> Option<(ID3D11Device, ID2D1Multithread)> {
+        if self.kind != RENDER_GPU { return None; }
+        let dev = self.gpu.as_ref()?.dev.d3d.clone();
+        let lock = PLUGIN_DEVICES.get().map(|s| s.lock.clone()).or_else(|| MAIN_LOCK.get().cloned())?;
+        Some((dev, lock))
+    }
 
     // 主题色
     pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
@@ -1165,27 +1181,31 @@ impl Gfx {
             Some((body, rim))
         }).as_ref()
     }
-    /// 液态玻璃的表面光泽：顶部高光、极细的亮边、外侧加深的轮廓
+    /// 液态玻璃的表面光泽：顶部高光、斜向菲涅尔亮边、外侧极细收边。
+    /// 实时折射着色器激活时（no_static_refract），仅叠加轻盈顶部穹顶光泽，避免重复描边压住光学边缘。
     pub fn liquid(&self, r: R, rad: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 4.0) { return; }
         let Some((body, rim)) = self.grads() else { return };
         let k = if self.dark { 0.62 } else { 1.0 };
+        let live_lens = self.lens_active.get();
         unsafe {
             body.SetStartPoint(Vector2 { X: r.x, Y: r.y });
             body.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            body.SetOpacity(k);
+            body.SetOpacity(if live_lens { k * 0.42 } else { k });
             self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, body);
+            if live_lens { return; }
             for (d, a) in [(1.5, 0.13), (2.6, 0.06)] { self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, a * k * self.edge), 1.2); }
             let q = r.inset(0.5);
             rim.SetStartPoint(Vector2 { X: r.x, Y: r.y });
-            rim.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            rim.SetOpacity((if self.dark { 0.75 } else { 1.0 } * self.edge).min(1.0));
+            rim.SetEndPoint(Vector2 { X: r.x + r.w * 0.18, Y: r.y + r.h });
+            rim.SetOpacity((if self.dark { 0.78 } else { 1.0 } * self.edge).min(1.0));
             self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: (rad - 0.5).max(0.0), radiusY: (rad - 0.5).max(0.0) }, rim, 1.0, None);
         }
-        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.50 } else { 0.20 }), 0.8);
+        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.50 } else { 0.20 } * self.edge).min(1.0)), 0.8);
     }
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
+        if self.no_static_refract.get() || crate::lens::has_external_wallpaper() { return; }
         let (Some((ox, oy, s)), Some(w)) = (self.origin.get(), crate::wall::get()) else { return };
         if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
         let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
@@ -1426,7 +1446,7 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlassShape { Single([f32; 4], f32), Cards(i32, i32) }
 
-struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>> }
+struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>>, lens: RefCell<Option<(crate::lens::Pane, SpriteVisual, CompositionBrush)>> }
 
 /// 滚动中的大部分卡片只有上下边界改变。缓存上次提交的数值，不缓存像素。
 struct GlassCard {
@@ -1520,6 +1540,8 @@ pub struct Surface {
     motion: std::cell::Cell<Option<(Transform, f32)>>,
     /// 玻璃自己的不透明度，再乘上动画的
     base: std::cell::Cell<f32>,
+    /// 是否已设为 WDA_EXCLUDEFROMCAPTURE（方案 B 下排除自身避免自折射）
+    excluded: std::cell::Cell<bool>,
 }
 
 /// 本该落在整像素上、只差浮点误差的，对齐过去
@@ -2003,7 +2025,7 @@ impl Surface {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0), excluded: std::cell::Cell::new(false) })
         }
     }
 
@@ -2023,7 +2045,7 @@ impl Surface {
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
         target.SetRoot(&s)?;
-        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
+        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default(), lens: Default::default() })
     }
 
     /// 物理像素位置与大小；尺寸变化才重建位图
@@ -2046,6 +2068,9 @@ impl Surface {
             (self.x, self.y, self.w, self.h) = (x, y, w, h);
             let POINT { x, y } = self.pos();
             self.place_under(x, y, w, h);
+            if let Some(gl) = &self.glass {
+                if let Some((p, _, _)) = gl.lens.borrow().as_ref() { p.place(x, y, w, h); }
+            }
         }
     }
 
@@ -2069,6 +2094,9 @@ impl Surface {
                 gl.visual.Children()?.RemoveAll()?;
                 gl.cards.borrow_mut().clear();
                 gl.visual.SetBrush(&gl.brush)?;
+                if let Some((_, vis, _)) = gl.lens.borrow().as_ref() {
+                    gl.visual.Children()?.InsertAtTop(vis)?;
+                }
             }
             let c = &gl.clip;
             let [left, top, right, bottom] = bounds;
@@ -2092,6 +2120,93 @@ impl Surface {
             IsWindow(Some(self.hwnd)).as_bool()
                 && self.under().is_none_or(|u| IsWindow(Some(u)).as_bool())
         }
+    }
+
+    /// 挂载或卸载实时液态玻璃折射子层（挂在 Glass 窗口内的 SpriteVisual，零额外 HWND）
+    pub fn attach_lens(&self, g: &Gfx, on: bool) {
+        let Some(gl) = &self.glass else { return };
+        if !on {
+            if let Some((_, vis, _)) = gl.lens.borrow_mut().take() {
+                if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
+            }
+            return;
+        }
+        if gl.lens.borrow().is_some() { return; }
+        let Some((dev, _)) = g.shared_d3d() else { return };
+        let Some(pane) = crate::lens::Pane::new(&dev, self.scale) else { return };
+        let mk = || -> Result<(SpriteVisual, CompositionBrush)> {
+            let c = gl.visual.Compositor()?;
+            let surf = unsafe { c.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&pane.chain)? };
+            let brush = c.CreateSurfaceBrushWithSurface(&surf)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            brush.SetHorizontalAlignmentRatio(0.0)?;
+            brush.SetVerticalAlignmentRatio(0.0)?;
+            let brush: CompositionBrush = brush.cast()?;
+            let vis = c.CreateSpriteVisual()?;
+            vis.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            vis.SetBrush(&brush)?;
+            vis.SetIsVisible(false)?;
+            gl.visual.Children()?.InsertAtTop(&vis)?;
+            Ok((vis, brush))
+        };
+        if let Ok((vis, brush)) = mk() {
+            pane.place(self.x, self.y, self.w, self.h);
+            pane.show(self.shown.get());
+            *gl.lens.borrow_mut() = Some((pane, vis, brush));
+        } else {
+            drop(pane);
+        }
+    }
+
+    /// 方案 B：设置或恢复 WDA_EXCLUDEFROMCAPTURE（排除自身避免自折射，退出或关闭时立即还原）
+    pub fn set_lens_exclude(&self, on: bool) {
+        if self.excluded.get() == on { return; }
+        let flag = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        let mut ok = true;
+        unsafe {
+            for h in std::iter::once(self.hwnd).chain(self.under()) {
+                if IsWindow(Some(h)).as_bool() && SetWindowDisplayAffinity(h, flag).is_err() {
+                    ok = false;
+                }
+            }
+        }
+        if ok { self.excluded.set(on); }
+    }
+
+    pub fn set_lens_over_win(&self, over: bool) {
+        if let Some(gl) = &self.glass {
+            if let Some((p, _, _)) = gl.lens.borrow().as_ref() { p.set_over_win(over); }
+        }
+    }
+
+    pub fn set_lens_shape(&self, r: Option<R>, rad: f32, blur: f32, edge: f32, dark: bool) {
+        let Some(gl) = &self.glass else { return };
+        let lens = gl.lens.borrow();
+        let Some((p, vis, _)) = lens.as_ref() else { return };
+        match r {
+            Some(r) if r.w > 8.0 && r.h > 8.0 => {
+                let s = self.scale;
+                p.shape([r.x * s, r.y * s, r.w * s, r.h * s], rad * s, blur, edge, dark);
+                p.show(self.shown.get());
+                let _ = vis.SetIsVisible(self.shown.get() && p.is_live() && crate::lens::power() > 0.005);
+            }
+            _ => {
+                p.show(false);
+                let _ = vis.SetIsVisible(false);
+            }
+        }
+    }
+
+    pub fn sync_lens_visible(&self) {
+        if let Some(gl) = &self.glass {
+            if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
+                let _ = vis.SetIsVisible(self.shown.get() && p.is_live() && crate::lens::power() > 0.005);
+            }
+        }
+    }
+
+    pub fn lens_live(&self) -> bool {
+        self.glass.as_ref().is_some_and(|gl| gl.lens.borrow().as_ref().is_some_and(|(p, _, _)| p.is_live() && crate::lens::power() > 0.005))
     }
 
     /// 多块互相分离的玻璃：底层透明，每块是一个带圆角裁剪的子图层
@@ -2199,6 +2314,9 @@ impl Surface {
         unsafe {
             if (was.1, was.2) != (dx, dy) {
                 self.place_under(at.x, at.y, self.w, self.h);
+                if let Some(gl) = &self.glass {
+                    if let Some((p, _, _)) = gl.lens.borrow().as_ref() { p.place(at.x, at.y, self.w, self.h); }
+                }
             }
             if let Some(g) = &self.glass { self.dim(g); }
             if let Some(g) = &self.acrylic { g.fade(self.base.get() * a); }
@@ -2228,7 +2346,7 @@ impl Surface {
                 hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
-                shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(),
+                shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(), excluded: std::cell::Cell::new(false),
             };
             if !g.follow_swap(255) { let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA); }
             #[cfg(feature = "shot")]
@@ -2435,6 +2553,12 @@ impl Surface {
 
     pub fn show(&self, on: bool) {
         self.shown.set(on);
+        if let Some(gl) = &self.glass {
+            if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
+                p.show(on);
+                let _ = vis.SetIsVisible(on && p.is_live());
+            }
+        }
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         unsafe {
@@ -2535,6 +2659,11 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
+            if self.excluded.get() {
+                for h in std::iter::once(self.hwnd).chain(self.under()) {
+                    let _ = SetWindowDisplayAffinity(h, WDA_NONE);
+                }
+            }
             let _ = DestroyWindow(self.hwnd);
             if let Some(g) = &self.glass { let _ = DestroyWindow(g.hwnd); }
             let _ = DeleteDC(self.dc);

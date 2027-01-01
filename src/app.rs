@@ -922,6 +922,7 @@ pub(crate) fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) 
     g.accent = rgba(accent, 1.0);
     (g.edge, g.shadow, g.cast) = (c.edge, c.shadow, crate::gfx::cast(c.shadow_dist, c.shadow_angle));
     crate::wall::set_power(c.lens_power);
+    crate::lens::set_power(c.lens_power);
     g.finish.set(c.finish);
     g.set_font(c.font);
     fx::SPEED.store((c.rate() * 100.0) as u32, SeqCst);
@@ -1174,6 +1175,7 @@ impl App {
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut a = Self::build_views(ctl, top, bot, cfg, plugins)?;
         a.wall();
+        a.sync_lens();
         crate::desk::remember();
         // 守护进程先就位，才允许隐藏任务栏
         if a.cfg.hide_taskbar {
@@ -1736,6 +1738,7 @@ impl App {
             self.prefs_rebuild();
         } else { self.arrange(); }
         self.fit_arm();
+        self.sync_lens();
         self.over();
         self.each(|a| a.draw_pop());
         self.draw_prefs();
@@ -2174,13 +2177,17 @@ impl App {
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
         let bends = self.cfg.dock_bends();
-        if !bends && !self.cfg.dodge() { return; }
-        let d = self.dock_area();
         if bends {
+            let d = self.dock_area();
             let on = self.covered(d);
-            if on != self.dock.over_win { self.dock.over_win = on; self.dock.dirty = true; }
+            if on != self.dock.over_win {
+                self.dock.over_win = on;
+                self.dock.surf.set_lens_over_win(on);
+                self.dock.dirty = true;
+            }
         }
         if !self.cfg.dodge() { return; }
+        let d = self.dock_area();
         let on = if self.cfg.hide_when == 2 { self.covered(d) } else { self.maxed() };
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
     }
@@ -2462,6 +2469,7 @@ impl App {
         let paused = display_power::off() || remote || self.cfg.pause_capture(self.game.active, self.any_full());
         if self.capture_paused.replace(paused) == Some(paused) && !force { return; }
         tasks::pause_shots(paused);
+        crate::lens::set_paused(paused);
         crate::watch_windows(&self.cfg, !paused);
         fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
         if paused { fx::tend(&[]); }
@@ -2719,7 +2727,7 @@ impl App {
     fn route(&mut self, e: Ev) {
         match e {
             Ev::PrefsWindow(h, cmd) => self.prefs_command(h, cmd),
-            Ev::Wall => self.wall(),
+            Ev::Wall => { self.wall(); crate::lens::reprobe(); }
             Ev::Focus(h) => {
                 if self.is_pop(h) && self.tray_menu.as_ref().is_some_and(|m| m.seen) {
                     self.tray_menu = None;
@@ -3196,11 +3204,13 @@ impl App {
         if stale { self.rebuild_rest(&all); }
         self.mask();
         self.wall();
+        crate::lens::reprobe();
         taskbar::keep_hidden();
         self.wins = self.scan();
         self.sync_dock();
         self.arrange();
         self.fit_arm();
+        self.sync_lens();
         self.island_sync();
         self.isle_top();
         self.timer(T_RESERVE, 1500);
@@ -3211,7 +3221,29 @@ impl App {
     pub fn rebuild_surfaces(&mut self) {
         self.each(|a| a.rebuild_one());
         self.arrange();
+        self.sync_lens();
         self.isle_top();
+    }
+
+    /// 同步双模式实时液态玻璃引擎与各屏 Dock 的折射子层 / WDA_EXCLUDEFROMCAPTURE 标记
+    pub fn sync_lens(&mut self) {
+        let mut wants = false;
+        if !cfg!(feature = "shot") {
+            self.each(|a| wants |= a.cfg.dock_bends());
+        }
+        let extreme = self.cfg.lens_extreme;
+        let running = if wants {
+            crate::lens::sync(true, extreme, self.g.shared_d3d(), self.ctl)
+        } else {
+            crate::lens::stop();
+            false
+        };
+        self.each(|a| {
+            let on = running && a.cfg.dock_bends();
+            a.dock.surf.attach_lens(&a.g, on);
+            a.dock.surf.set_lens_exclude(on && extreme);
+        });
+        self.dirty_docks();
     }
     fn rebuild_one(&mut self) {
         if let (Ok(b), Ok(d)) = (Bar::new(&self.g, self.scale), Dock::new(&self.g, self.scale)) {
@@ -3420,6 +3452,7 @@ impl App {
     pub fn note(&mut self, n: usize) {
         match n {
             NOTE_WALL => {
+                crate::lens::reprobe();
                 if self.cfg.accent_auto {
                     let tone = crate::tile::LOOK.load(SeqCst);
                     look(&mut self.g, &self.cfg, &mut []);
@@ -3430,12 +3463,17 @@ impl App {
                 self.dirty_docks();
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
+            NOTE_LENS => {
+                self.each(|a| a.dock.surf.sync_lens_visible());
+                self.dirty_docks();
+            }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
                 self.sync_tray_dock(); self.draw_bar_in(Some(crate::bar::Part::Tray)); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
                 crate::desk::restore_visibility(None);
+                crate::lens::reprobe();
                 self.icon_retries = 0;
                 self.resume_desktop_icons();
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
@@ -3539,8 +3577,8 @@ impl App {
             NOTE_CLIP_COPY_FAIL => self.isle_clip_copy_failed(),
             NOTE_CLIP_PREVIEW => self.isle_preview_ready(),
             NOTE_LOCK=>self.plugins.signal("system.lock","{}"),
-            NOTE_UNLOCK=>self.plugins.signal("system.unlock","{}"),
-            NOTE_RESUME=>{self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
+            NOTE_UNLOCK=>{crate::lens::reprobe(); self.plugins.signal("system.unlock","{}")},
+            NOTE_RESUME=>{crate::lens::reprobe(); self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
             NOTE_SUSPEND=>self.plugins.signal("system.suspend","{}"),
             NOTE_ATTACH=>{self.refresh_headsets(); self.plugins.signal("device.connected","{}");}
             NOTE_DETACH=>{self.refresh_headsets(); self.plugins.signal("device.disconnected","{}");}
