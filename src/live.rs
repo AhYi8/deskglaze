@@ -528,10 +528,12 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                 fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                     let mut ok = false;
                     let mut i = 0usize;
-                    while let Some(elem) = seq.next_element::<Cow<'de, str>>()? {
-                        if i < 8 && elem == "files" { ok = true; }
+                    while i < 8 {
+                        let Some(elem) = seq.next_element::<Cow<'de, str>>()? else { break };
+                        if elem == "files" { ok = true; }
                         i += 1;
                     }
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
                     Ok(AcceptFiles(ok))
                 }
                 fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
@@ -563,7 +565,7 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                     Ok(DrawOps(Some(crate::canvas::parse(s))))
                 }
                 fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut ops = Vec::with_capacity(64);
+                    let mut ops = Vec::new();
                     let mut seen = 0usize;
                     while seen < crate::canvas::MAX {
                         let Some(s) = seq.next_element::<Cow<'de, str>>()? else { break };
@@ -573,7 +575,10 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                         } else {
                             crate::canvas::op(&s)
                         };
-                        if let Some(op) = parsed { ops.push(op); }
+                        if let Some(op) = parsed {
+                            if ops.capacity() == 0 { ops.reserve(32); }
+                            ops.push(op);
+                        }
                     }
                     while seq.next_element::<de::IgnoredAny>()?.is_some() {}
                     Ok(DrawOps(Some(ops)))
@@ -626,6 +631,9 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut t_ok: Option<bool> = None;
                     let mut id_ok: Option<bool> = self.0.is_none().then_some(true);
+                    let mut seen_t = false;
+                    let mut seen_id = false;
+                    let mut dup = false;
                     let mut id: Option<String> = None;
                     let mut name = String::new();
                     let mut mx = None;
@@ -634,10 +642,14 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                     while let Some(k) = map.next_key::<Cow<'de, str>>()? {
                         match k.as_ref() {
                             "t" => {
+                                if seen_t { dup = true; let _ = map.next_value::<de::IgnoredAny>()?; continue; }
+                                seen_t = true;
                                 let tv = map.next_value::<Cow<'de, str>>()?;
                                 t_ok = Some(tv == "layer");
                             }
                             "id" => {
+                                if seen_id { dup = true; let _ = map.next_value::<de::IgnoredAny>()?; continue; }
+                                seen_id = true;
                                 let iv = map.next_value::<Option<Cow<'de, str>>>()?;
                                 if let Some(want) = self.0 {
                                     id_ok = Some(iv.as_deref() == Some(want));
@@ -649,7 +661,7 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                             "mx" => { mx = map.next_value::<OptCoord>()?.0; }
                             "my" => { my = map.next_value::<OptCoord>()?.0; }
                             "v" => {
-                                if t_ok == Some(false) || id_ok == Some(false) {
+                                if dup || t_ok == Some(false) || id_ok == Some(false) {
                                     let _ = map.next_value::<de::IgnoredAny>()?;
                                     v = None;
                                 } else {
@@ -663,7 +675,7 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                             _ => { let _ = map.next_value::<de::IgnoredAny>()?; }
                         }
                     }
-                    if t_ok != Some(true) || id_ok != Some(true) { return Ok(None); }
+                    if dup || t_ok != Some(true) || id_ok != Some(true) { return Ok(None); }
                     Ok(Some(ParsedWhole { id: id.unwrap_or_default(), name, mx, my, v }))
                 }
             }
@@ -993,6 +1005,14 @@ impl Worker {
                             if s.starts_with(r#"{"t":"layer","#) {
                                 // Only layer updates cross from the script into its own drawing pipe.
                                 if matches!(draw.feed.send(s.trim_end()),Fed::Shut|Fed::Full) { break; }
+                            } else if s.starts_with(r#"{"t":"direct_ack","#) {
+                                #[derive(serde::Deserialize)]
+                                struct Ack { id: String }
+                                if serde_json::from_str::<Ack>(s).is_ok_and(|a| a.id == id) {
+                                    // 严格排在所有切换前的 stdout layer 行之后，确保直连线程启动时主管道前序帧已入队。
+                                    let go = format!(r#"{{"t":"direct_go","id":{}}}"#, quote(&id));
+                                    if matches!(draw.feed.send(&go), Fed::Shut | Fed::Full) { break; }
+                                }
                             } else if let Some(m) = parse(s).filter(|m|m.id==id && !matches!(m.what,What::Layer(_)|What::Desktop(_))) {
                                 tell(m);
                             }

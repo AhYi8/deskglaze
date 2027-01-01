@@ -47,17 +47,19 @@ struct DockSig {
 pub(crate) struct LayoutWatch {
     enabled: bool,
     pending: bool,
+    dock_only: bool,
     windows: bool,
     sampled: Option<Instant>,
     bounds: Vec<(usize, isize, RECT)>,
     dock_sig: Vec<DockSig>,
     dock_pushed: Option<Instant>,
-    cached_wins: Vec<String>,
+    cached_wins: Vec<(isize, String)>,
 }
 impl LayoutWatch {
     /// 已经安排的快照不延后，否则持续拖动时会一直等到松手。
     fn request(&mut self, window_only: bool) -> bool {
         if !self.enabled || window_only && !self.windows { return false; }
+        self.dock_only = false;
         if window_only { self.sampled = None; }
         !std::mem::replace(&mut self.pending, true)
     }
@@ -510,6 +512,10 @@ impl App {
     pub fn layer_tick(&mut self) {
         if self.away() { return self.home(|a| a.layer_tick()); }
         if !self.layer_watch.enabled { return; }
+        if std::mem::take(&mut self.layer_watch.dock_only) {
+            self.layer_dock_sync();
+            return;
+        }
         if std::mem::take(&mut self.layer_watch.pending) { self.timer(T_LAYER, VERIFY); }
         self.layer_clean();
         let ([basic, parts, names], layout) = self.plugins.layer_needs();
@@ -534,7 +540,7 @@ impl App {
             self.layer_watch.cached_wins.clear();
         } else {
             self.layer_watch.cached_wins.clear();
-            self.layer_watch.cached_wins.push(wins.clone());
+            self.layer_watch.cached_wins.push((self.mon, wins.clone()));
         }
         // 要看所有屏的插件：主位在前，其余从左到右
         let mut areas = vec![];
@@ -542,15 +548,15 @@ impl App {
             let head = |a: &App| format!("\"id\":\"{}\",\"home\":{},\"left\":{},\"top\":{}", crate::view::tag(&a.id), !a.away(), a.screen.left, a.screen.top);
             areas.push(Area { head: head(self), now: [now[1].clone(), now[2].clone()], wins: wins.clone() });
             for i in 0..self.rest.len() {
-                let (area, rest_wins) = self.at_view(Some(i), |a| {
+                let (mon, area, rest_wins) = self.at_view(Some(i), |a| {
                     let rw = if layout { a.space_wins() } else { String::new() };
                     let ar = Area {
                         head: head(a), now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
                         wins: rw.clone(),
                     };
-                    (ar, rw)
+                    (a.mon, ar, rw)
                 });
-                if layout { self.layer_watch.cached_wins.push(rest_wins); }
+                if layout { self.layer_watch.cached_wins.push((mon, rest_wins)); }
                 areas.push(area);
             }
         }
@@ -596,20 +602,29 @@ impl App {
         }
         if sigs == self.layer_watch.dock_sig { return; }
         let now_at = Instant::now();
-        let min_gap = Duration::from_millis((1000 / self.hz.clamp(60, 120) as u64).saturating_sub(2));
+        let mut max_hz = if self.layer_watch.dock_sig.first() != sigs.first() { self.hz } else { 0 };
+        for (i, r) in self.rest.iter().enumerate() {
+            if self.layer_watch.dock_sig.get(i + 1) != sigs.get(i + 1) { max_hz = max_hz.max(r.hz); }
+        }
+        if max_hz == 0 { max_hz = self.hz; }
+        let min_gap = Duration::from_millis((1000 / max_hz.clamp(60, 120) as u64).saturating_sub(2));
         if let Some(prev) = self.layer_watch.dock_pushed {
             let elapsed = now_at.saturating_duration_since(prev);
             if elapsed < min_gap {
-                // 保留最后停稳帧的补发，不因节流丢掉最终宽度
+                // 保留最后停稳帧的补发，且未挂载完整 layer_changed 时仅执行轻量 dock 同步
                 let rem = (min_gap - elapsed).as_millis().max(4) as u32;
-                self.layer_watch.pending = true;
+                if !self.layer_watch.pending {
+                    self.layer_watch.dock_only = true;
+                }
                 self.timer(T_LAYER, rem);
                 return;
             }
         }
+        let cached_wins = if layout { self.layer_watch.cached_wins.clone() } else { Vec::new() };
+        let cached_for = |mon: isize| cached_wins.iter().find(|x| x.0 == mon).map(|x| x.1.clone());
         let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
         let wins = if layout {
-            if let Some(w) = self.layer_watch.cached_wins.first() { w.clone() } else { self.space_wins() }
+            cached_for(self.mon).unwrap_or_else(|| self.space_wins())
         } else {
             String::new()
         };
@@ -618,11 +633,13 @@ impl App {
             let head = |a: &App| format!("\"id\":\"{}\",\"home\":{},\"left\":{},\"top\":{}", crate::view::tag(&a.id), !a.away(), a.screen.left, a.screen.top);
             areas.push(Area { head: head(self), now: [now[1].clone(), now[2].clone()], wins: wins.clone() });
             for i in 0..self.rest.len() {
-                let cached = if layout { self.layer_watch.cached_wins.get(i + 1).cloned() } else { None };
-                areas.push(self.at_view(Some(i), |a| Area {
-                    head: head(a),
-                    now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
-                    wins: if layout { cached.unwrap_or_else(|| a.space_wins()) } else { String::new() },
+                areas.push(self.at_view(Some(i), |a| {
+                    let cached = if layout { cached_for(a.mon) } else { None };
+                    Area {
+                        head: head(a),
+                        now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
+                        wins: if layout { cached.unwrap_or_else(|| a.space_wins()) } else { String::new() },
+                    }
                 }));
             }
         }

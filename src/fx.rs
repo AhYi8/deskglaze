@@ -94,6 +94,7 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
         && c.win() != 0 && !prepped(hw(c.win())) && crate::compat::native(hw(c.win())) { return Err(c); }
     let mut t = TX.lock().unwrap();
     if t.is_none() {
+        STOPPING.store(false, Ordering::Release);
         let (tx, rx) = channel();
         if std::thread::Builder::new().name("fx".into()).spawn(move || run(rx)).is_err() { return Err(c); }
         *t = Some(tx);
@@ -114,10 +115,16 @@ pub fn rest() {
     if let Some(t) = &*TX.lock().unwrap() { if t.send(Cmd::Rest).is_ok() { wake(); } }
 }
 pub fn stop() {
+    STOPPING.store(true, Ordering::Release);
     desktop_clicks(false);
     arm(false);
     shield_down(0, false);
     if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); wake(); }
+    {
+        let mut v = QUIET_PINS.lock().unwrap();
+        v.clear();
+        QUIET_PINS_HAS.store(false, Ordering::Release);
+    }
     rescue();
 }
 /// 开始往图标里收了：收起着的 Dock 探出来接
@@ -294,6 +301,8 @@ fn veil_note(h: HWND) -> String {
     let ok = unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut f)) }.is_ok();
     format!("样式 {:08X} 标记 {} 属性 {} 透明度 {a} 标志 {}", style(h) as u32, is_faded(h), ok, f.0)
 }
+/// 退出流程进行中：阻止 vanish() 重新加 pin 或关闭系统过渡，确保 rescue() 能完整恢复
+static STOPPING: AtomicBool = AtomicBool::new(false);
 /// vanish() 期间保护指定窗口的系统过渡开关不被 loosen()/tend() 提前恢复
 static QUIET_PINS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static QUIET_PINS_HAS: AtomicBool = AtomicBool::new(false);
@@ -301,6 +310,7 @@ fn quiet_pinned(id: isize) -> bool {
     QUIET_PINS_HAS.load(Ordering::Acquire) && QUIET_PINS.lock().unwrap().contains(&id)
 }
 fn pin_quiet(id: isize) {
+    if STOPPING.load(Ordering::Acquire) { return; }
     let mut v = QUIET_PINS.lock().unwrap();
     v.push(id);
     QUIET_PINS_HAS.store(true, Ordering::Release);
@@ -313,9 +323,10 @@ fn unpin_quiet(id: isize) {
 
 /// 关掉 / 恢复系统给这个窗口的过渡动画，免得两种动画重叠
 fn quiet(h: HWND, on: bool) -> bool {
+    if on && STOPPING.load(Ordering::Acquire) { return false; }
     // 预先关掉的一直关着，由 calm() 统一恢复；若 vanish() 正持有保护锁，推迟恢复以免双动画叠加
     if !on {
-        if quiet_pinned(h.0 as isize) {
+        if !STOPPING.load(Ordering::Acquire) && quiet_pinned(h.0 as isize) {
             unsafe { let _ = SetPropW(h, QUIET, Some(HANDLE(1 as _))); }
             return true;
         }
@@ -350,7 +361,8 @@ pub fn helper_back() {
     HIGH.lock().unwrap().clear();
     let v = std::mem::take(&mut *HIGH_CALM.lock().unwrap());
     CALMED.lock().unwrap().0.retain(|x| !v.contains(&x.0));
-    DULL.lock().unwrap().clear();
+    let mut d = DULL.lock().unwrap();
+    d.clear();
     DULL_HAS.store(false, Ordering::Release);
 }
 /// 离开作用域时必定恢复；pin=true 表示保护期内阻止 loosen()/tend() 提前把系统过渡打开
@@ -921,7 +933,7 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub fn arm(on: bool) {
     let t = EYE_TID.load(Ordering::Relaxed);
     // 界面每秒来一次：有提前藏好的窗口时顺便叫眼线程核对一遍
-    if t != 0 && PREP.lock().unwrap().iter().any(|x| x.2) { unsafe { let _ = PostThreadMessageW(t, EYE_SWEEP, WPARAM(0), LPARAM(0)); } }
+    if t != 0 && PREP_HAS.load(Ordering::Acquire) && PREP.lock().unwrap().iter().any(|x| x.2) { unsafe { let _ = PostThreadMessageW(t, EYE_SWEEP, WPARAM(0), LPARAM(0)); } }
     if ARMED.swap(on, Ordering::SeqCst) == on { return; }
     mouse_look();
     // 能不能做动画变了：要不要听鼠标也跟着变
@@ -1236,7 +1248,7 @@ fn shield_yield(id: isize) {
     let t = { let s = SHIELD.lock().unwrap(); if s.until.is_some() { s.target } else { 0 } };
     if t == 0 || t == id { return; }
     // 正在播动画的窗口已经不在 PREP 里，它的遮罩不能动
-    if !PREP.lock().unwrap().iter().any(|x| x.0 == t) || shown(hw(t)) && !unsafe { IsIconic(hw(t)) }.as_bool() { return; }
+    if !PREP_HAS.load(Ordering::Acquire) || !PREP.lock().unwrap().iter().any(|x| x.0 == t) || shown(hw(t)) && !unsafe { IsIconic(hw(t)) }.as_bool() { return; }
     if crate::taskbar::pid_of(hw(t)) == crate::taskbar::pid_of(hw(id)) && maybe_main(hw(id)) { shield_down(t, false); }
 }
 fn prep_pid(pid: u32) -> bool {
@@ -1259,7 +1271,7 @@ fn prep_pid(pid: u32) -> bool {
         let h = hw(id);
         let action = if unsafe { IsIconic(h) }.as_bool() { MINIMIZE } else { OPEN };
         if !enabled(action) { continue; }
-        let already_faded = PREP.lock().unwrap().iter().find(|x| x.0 == id).is_some_and(|x| x.3);
+        let already_faded = PREP_HAS.load(Ordering::Acquire) && PREP.lock().unwrap().iter().find(|x| x.0 == id).is_some_and(|x| x.3);
         // 有画面在飞时拍背景遮罩会把它们拍进去：藏得住的窗口就只藏、不铺遮罩
         let shielded = if lead == Some(id) && needs_shield(h) && (FLYING.load(Ordering::Relaxed) == 0 || stripper(h) || layered(h)) { shield_up(id) } else { false };
         let is_strip = stripper(h);
@@ -1334,7 +1346,11 @@ fn early() -> bool {
 /// 兜底：提前藏好的窗口已经露面，却连续两次（约两秒）都没人接手，说明漏掉了通知，立即恢复原样
 fn sweep() {
     static SEEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-    let now: Vec<(isize, bool)> = PREP.lock().unwrap().iter().filter(|x| x.2 && shown(hw(x.0)) && !unsafe { IsIconic(hw(x.0)) }.as_bool()).map(|x| (x.0, x.3)).collect();
+    let now: Vec<(isize, bool)> = if PREP_HAS.load(Ordering::Acquire) {
+        PREP.lock().unwrap().iter().filter(|x| x.2 && shown(hw(x.0)) && !unsafe { IsIconic(hw(x.0)) }.as_bool()).map(|x| (x.0, x.3)).collect()
+    } else {
+        Vec::new()
+    };
     let mut seen = SEEN.lock().unwrap();
     for (id, faded) in &now {
         if seen.contains(id) {
@@ -1643,8 +1659,8 @@ pub fn loosen(h: HWND) {
         SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (p.x as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 20, Some(&mut r));
         if button_enabled_or_near_min(r as u32, (f.r - x) / s, ACTIONS.load(Ordering::Relaxed), || {
             let mut nr = 0usize;
-            let px = (x + 18.0 * s) as i32;
-            SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (px as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 20, Some(&mut nr));
+            let px = (x + 12.0 * s) as i32;
+            SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (px as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 8, Some(&mut nr));
             nr as u32
         }) { return; }
     }
@@ -1653,7 +1669,7 @@ pub fn loosen(h: HWND) {
 /// 部分自绘标题栏（如 Wails）视觉最小化按钮左侧边缘会误报 HTCAPTION：右侧紧邻 HTMINBUTTON 时保留 calm，交由 shrunk() 接管
 fn button_enabled_or_near_min(hit: u32, right: f32, mask: u32, probe_right: impl FnOnce() -> u32) -> bool {
     if button_enabled(hit, right, mask) { return true; }
-    hit == HTCAPTION && (mask & MINIMIZE != 0) && right > 92.0 && right < 150.0 && probe_right() == HTMINBUTTON
+    hit == HTCAPTION && (mask & MINIMIZE != 0) && right > 92.0 && right < 140.0 && probe_right() == HTMINBUTTON
 }
 /// 按的是最小化、关闭按钮。自绘标题栏多半答「客户区」，看离右边多远：右边第二个是最大化
 fn button_enabled(hit: u32, right: f32, mask: u32) -> bool {

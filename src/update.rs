@@ -802,7 +802,10 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
         let last = b.get(1)? == 1;
         let (lit, dist) = match b.get(2)? {
             0 => {
-                (b.b, b.n) = (0, 0);
+                // Tree::next 预读 9 位后，b.n 可能为 8..=12（b.b 中已含下一字节）；仅丢弃当前字节内对齐位
+                let skip = b.n & 7;
+                b.b >>= skip;
+                b.n -= skip;
                 let (n, m) = (b.get(16)?, b.get(16)?);
                 if n ^ m != 0xFFFF || o.len + n > size { return None; }
                 for _ in 0..n { o.push(b.s.next()?)?; }
@@ -1255,5 +1258,50 @@ pub mod tests {
         let dt_new = t1.elapsed();
         assert_eq!(s0, s1);
         eprintln!("CRC32_1MB: old={:.2}us/MB new={:.2}us/MB speedup={:.2}x", dt_old.as_secs_f64() * 1e6 / n as f64, dt_new.as_secs_f64() * 1e6 / n as f64, dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9));
+    }
+    #[test]
+    fn inflate_dynamic_short_eob_followed_by_stored_block() {
+        // 构造动态哈夫曼块（btype=2, BFINAL=0），仅含 256(EOB, 码长 1 位) 且距离码表为 1 项 1 位，
+        // 触发 Tree::next 的 9 位预读后紧接非空未压缩块（btype=0），验证不会丢弃 LEN 低字节。
+        struct W { buf: Vec<u8>, acc: u32, n: u32 }
+        impl W {
+            fn put(&mut self, v: u32, bits: u32) {
+                self.acc |= v << self.n;
+                self.n += bits;
+                while self.n >= 8 { self.buf.push(self.acc as u8); self.acc >>= 8; self.n -= 8; }
+            }
+            fn align(&mut self) { if self.n > 0 { self.buf.push(self.acc as u8); self.acc = 0; self.n = 0; } }
+        }
+        let mut w = W { buf: Vec::new(), acc: 0, n: 0 };
+        w.put(0, 1); // BFINAL = 0
+        w.put(2, 2); // BTYPE = 2 (dynamic)
+        w.put(0, 5); // HLIT = 257 (256 个 0 + 1 个 1)
+        w.put(0, 5); // HDIST = 1 (1 个 1)
+        w.put(15, 4); // HCLEN = 19 (覆盖到顺序索引 17 的符号 1)
+        // order = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+        // 码长表: sym18(idx 2)=1, sym0(idx 3)=2, sym1(idx 17)=2 => Kraft 和 = 1/2+1/4+1/4 = 1
+        for i in 0..19 {
+            let cl = match i { 2 => 1, 3 => 2, 17 => 2, _ => 0 };
+            w.put(cl, 3);
+        }
+        // 哈夫曼码: sym18=0(1b), sym0=01(2b, LSB-first of 10), sym1=11(2b)
+        // 需编码 256 个 0 + 1 个 1 (sym 256) + 1 个 1 (dist 0):
+        // 256 = 138 + 118 => sym18(127+11=138), sym18(107+11=118), sym1, sym1
+        w.put(0, 1); w.put(127, 7);
+        w.put(0, 1); w.put(107, 7);
+        w.put(0b11, 2); // lit[256] = 1
+        w.put(0b11, 2); // dist[0] = 1
+        // 此时 lit[256] 码长为 1 位，码字为 0；Tree::next 预读 9 位后只消耗 1 位！
+        w.put(0, 1); // EOB (sym 256)
+        // 紧接 BFINAL=1, BTYPE=0 (stored) 块
+        w.put(1, 1);
+        w.put(0, 2);
+        w.align();
+        let payload = b"stored-after-dyn";
+        let len = payload.len() as u16;
+        w.buf.extend_from_slice(&len.to_le_bytes());
+        w.buf.extend_from_slice(&(!len).to_le_bytes());
+        w.buf.extend_from_slice(payload);
+        assert_eq!(inflate(&w.buf, payload.len()).as_deref(), Some(payload.as_slice()));
     }
 }

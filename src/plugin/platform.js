@@ -1,7 +1,7 @@
 // Compiled for manifests declaring API 11 and later. Keep state private to this instance.
 (function(api) {
 'use strict';
-const {desk,n,i,call,rpc,on,toBytes,isSpecScaled}=api;
+const {desk,n,i,call,rpc,on,toBytes,isSpecScaled,hasOtherSpecListeners}=api;
 const api12=i.level>=12;
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
@@ -87,11 +87,15 @@ const downBands=(src,n)=>{
   return out;
 };
 const onSpecEvent=d=>{
-  if(!d||!Array.isArray(d.bands))return;
+  if(!d||!Array.isArray(d.bands)||!specSubs.size)return;
   const now=Date.now();
-  const bl=d.bands.length,bands=d.bands;
-  const wave=Array.isArray(d.wave)&&d.wave.length?d.wave:[];
-  if(!isSpecScaled()){
+  const bl=d.bands.length;
+  const rawWave=Array.isArray(d.wave)&&d.wave.length?d.wave:[];
+  const shared=hasOtherSpecListeners();
+  const scaled=isSpecScaled();
+  const bands=scaled?d.bands:(shared?d.bands.map(v=>v*0.001):d.bands);
+  const wave=scaled?rawWave:(shared?rawWave.map(v=>v*0.001):rawWave);
+  if(!scaled&&!shared){
     for(let i=0;i<bl;i++)bands[i]*=0.001;
     for(let i=0;i<wave.length;i++)wave[i]*=0.001;
   }
@@ -102,12 +106,12 @@ const onSpecEvent=d=>{
     s.due=d.silent?0:(s.due+gap<=now?now+gap:s.due+gap);
     try{
       let payload;
-      if(single&&bl<=s.bands){
+      if(single&&bl<=s.bands&&!shared){
         if(!s.wave&&wave.length)d.wave=[];
         else if(!Array.isArray(d.wave))d.wave=wave;
         payload=d;
       }else{
-        payload={...d,bands:downBands(bands,s.bands),wave:s.wave?(single?wave:wave.slice()):[]};
+        payload={...d,bands:downBands(bands,s.bands),wave:s.wave?(single&&!shared?wave:wave.slice()):[]};
       }
       const result=s.fn(payload);
       if(result?.then)Promise.resolve(result).catch(n.fail);

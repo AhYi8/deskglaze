@@ -613,14 +613,30 @@ fn bring_back(h: HWND) {
         if !IsIconic(h).as_bool() {
             let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             if GetWindowPlacement(h, &mut p).is_ok() && !MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL).is_invalid() {
+                static PENDING: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
                 let raw = h.0 as isize;
-                let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                let pid = crate::taskbar::pid_of(h);
+                if pid == 0 { return; }
+                {
+                    let mut v = PENDING.lock().unwrap();
+                    if v.contains(&raw) { return; }
+                    v.push(raw);
+                }
+                struct DropPending(isize);
+                impl Drop for DropPending {
+                    fn drop(&mut self) { PENDING.lock().unwrap().retain(|x| *x != self.0); }
+                }
+                let ok = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                    let _guard = DropPending(raw);
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     let h = hw(raw);
-                    if IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() && !IsHungAppWindow(h).as_bool() && lost(h) {
+                    if IsWindow(Some(h)).as_bool() && crate::taskbar::pid_of(h) == pid && !IsIconic(h).as_bool() && !IsHungAppWindow(h).as_bool() && lost(h) {
                         bring_back_now(h);
                     }
                 });
+                if ok.is_err() {
+                    PENDING.lock().unwrap().retain(|x| *x != raw);
+                }
                 return;
             }
         }

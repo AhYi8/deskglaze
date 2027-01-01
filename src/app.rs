@@ -1733,12 +1733,14 @@ impl App {
             self.sub = None;
             self.release_switcher_cache();
             (self.eq, self.eq2) = (None, None);
-            // 毛玻璃开关需要重建窗口，设置面板也一起重开
+            // 毛玻璃开关需要重建窗口，设置面板也一起重开（rebuild_surfaces 内已调用 sync_lens）
             self.rebuild_surfaces();
             self.prefs_rebuild();
-        } else { self.arrange(); }
+        } else {
+            self.arrange();
+            self.sync_lens();
+        }
         self.fit_arm();
-        self.sync_lens();
         self.over();
         self.each(|a| a.draw_pop());
         self.draw_prefs();

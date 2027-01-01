@@ -1308,7 +1308,6 @@ impl App {
             }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 && !*over_win && !lens_live { g.origin.set(Some((ox, oy, s))); }
-            g.no_static_refract.set(lens_live);
             g.lens_active.set(lens_live);
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
             let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
@@ -1324,7 +1323,6 @@ impl App {
             if let Some((r, radius)) = painted { g.plate(r, radius, (c.style, plate_alpha)); }
             if c.finish == FLAT && matches!(pos, 1 | 2) && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
-            g.no_static_refract.set(false);
             g.lens_active.set(false);
             let mut scratch = String::new();
             // 刚关掉的：原地缩小、淡出

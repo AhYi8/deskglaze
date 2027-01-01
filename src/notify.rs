@@ -1044,17 +1044,20 @@ pub fn start(ui: HWND) {
                         });
                         if need_scan {
                             banners(true);
+                            let mut checked = std::collections::HashSet::new();
                             for n in &all {
-                                if n.aumid.is_empty() { continue; }
+                                if n.aumid.is_empty() || !checked.insert(n.aumid.as_str()) { continue; }
+                                if matches!(known.get(&n.aumid), Some(&(u8::MAX, _)) | Some(&(5.., _))) { continue; }
+                                if let Some(&(_, next_at)) = known.get(&n.aumid) {
+                                    if now < next_at { continue; }
+                                }
                                 if banner_handled(&n.aumid) {
                                     known.insert(n.aumid.clone(), (u8::MAX, now));
                                 } else {
                                     let prev = known.get(&n.aumid).map_or(0, |x| x.0);
-                                    if prev < 5 {
-                                        let next_tries = prev + 1;
-                                        let wait = Duration::from_secs(2u64 << prev.min(4));
-                                        known.insert(n.aumid.clone(), (next_tries, now + wait));
-                                    }
+                                    let next_tries = prev + 1;
+                                    let wait = Duration::from_secs(2u64 << prev.min(4));
+                                    known.insert(n.aumid.clone(), (next_tries, now + wait));
                                 }
                             }
                         }

@@ -14,8 +14,7 @@ cbuffer C : register(b0) {
     float blur;      // 边缘柔化强度 0..1
     float edge;      // 高光与轮廓强弱（跟随用户「边框」滑块）
     float dark;      // 0 浅色 / 1 深色
-    float _p0;
-    float _p1;
+    float2 max_uv;   // 有效条带像素边界（减去半像素，避免采样到扩容空白 padding）
 };
 
 float4 vs(uint i : SV_VertexID) : SV_Position {
@@ -29,7 +28,7 @@ float sd(float2 p) {
 }
 
 float3 at(float2 q) {
-    return t.SampleLevel(s, (q + off) * inv_tex, 0.0).rgb;
+    return t.SampleLevel(s, clamp((q + off) * inv_tex, float2(0.0, 0.0), max_uv), 0.0).rgb;
 }
 
 // 5-tap 对角柔化核（比十字核在斜向高反差边缘更少锯齿，采样数相同）

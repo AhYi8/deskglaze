@@ -313,8 +313,7 @@ pub struct Gfx {
     lin_grads: RefCell<Vec<(u64, ID2D1LinearGradientBrush)>>,
     /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
-    /// 实时折射生效或开启方案 B 时跳过静态壁纸折射；仅当实时层已可见时关闭重复白边描边
-    pub no_static_refract: std::cell::Cell<bool>,
+    /// 实时折射层已可见时跳过静态壁纸折射并关闭重复白边描边
     pub lens_active: std::cell::Cell<bool>,
     /// 边缘折射位图，尺寸位置不变时复用
     lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
@@ -373,7 +372,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, last_brush: std::cell::Cell::new([u32::MAX; 4]), p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), no_static_refract: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, last_brush: std::cell::Cell::new([u32::MAX; 4]), p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -1301,7 +1300,7 @@ impl Gfx {
         }).as_ref()
     }
     /// 液态玻璃的表面光泽：顶部高光、斜向菲涅尔亮边、外侧极细收边。
-    /// 实时折射着色器激活时（no_static_refract），仅叠加轻盈顶部穹顶光泽，避免重复描边压住光学边缘。
+    /// 实时折射着色器激活时（lens_active），仅叠加轻盈顶部穹顶光泽，避免重复描边压住光学边缘。
     pub fn liquid(&self, r: R, rad: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 4.0) { return; }
         let Some((body, rim)) = self.grads() else { return };
@@ -1324,7 +1323,7 @@ impl Gfx {
     }
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
-        if self.no_static_refract.get() || crate::lens::has_external_wallpaper() { return; }
+        if self.lens_active.get() || crate::lens::has_external_wallpaper() { return; }
         let (Some((ox, oy, s)), Some(w)) = (self.origin.get(), crate::wall::get()) else { return };
         if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
         let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());

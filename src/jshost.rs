@@ -593,11 +593,15 @@ impl DirectPipe {
     const MAX_LINES: usize = 128;
     const MAX_BYTES: usize = 4 << 20;
     fn new() -> Self { Self { q: Mutex::new((VecDeque::new(), 0, false)), bell: Condvar::new() } }
-    fn send_owned(&self, line: String) -> Fed {
+    fn send_owned(&self, line: String, is_delete: bool) -> Fed {
         let mut q = self.q.lock().unwrap();
         if q.2 { return Fed::Shut; }
         if !q.0.is_empty() && (q.0.len() >= Self::MAX_LINES || q.1 + line.len() > Self::MAX_BYTES) {
-            return Fed::Full;
+            if !is_delete { return Fed::Full; }
+            // 为 v: null 删除屏障预留额外空间，满载时优先挤掉最旧的非删除帧
+            if q.0.len() >= Self::MAX_LINES + 32 {
+                if let Some(old) = q.0.pop_front() { q.1 = q.1.saturating_sub(old.len()); }
+            }
         }
         q.1 += line.len();
         q.0.push_back(line);
@@ -697,8 +701,8 @@ type Share = Rc<RefCell<Shared>>;
 fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); s.hash(&mut h); h.finish() }
 
 /// 严格按 `spectrum_message` 的 ASCII JSON 格式扫描并直接构建预乘 0.001 的 QuickJS Object（零中间 Vec 分配）。
-/// 任意不匹配格式返回 None，自动回退到 QuickJS JSON.parse + platform.js 缩放路径。
-fn parse_and_build_spectrum_js<'js>(c: &Ctx<'js>, s: &str) -> Option<Object<'js>> {
+/// 任意不匹配格式返回 Ok(None) 回退 QuickJS JSON.parse；JS 分配/OOM 错误原样返回 Err 交由 turn() 清理异常。
+fn parse_and_build_spectrum_js<'js>(c: &Ctx<'js>, s: &str) -> rquickjs::Result<Option<Object<'js>>> {
     let mut b = s.as_bytes();
     fn eat<'a>(b: &mut &'a [u8], pat: &[u8]) -> bool {
         if b.starts_with(pat) { *b = &b[pat.len()..]; true } else { false }
@@ -714,28 +718,29 @@ fn parse_and_build_spectrum_js<'js>(c: &Ctx<'js>, s: &str) -> Option<Object<'js>
         *b = &b[i..];
         Some(v)
     }
-    fn read_scaled_js_array<'js>(c: &Ctx<'js>, b: &mut &[u8], limit: usize) -> Option<Array<'js>> {
-        if !eat(b, b"[") { return None; }
-        let arr = Array::new(c.clone()).ok()?;
-        if eat(b, b"]") { return Some(arr); }
+    fn read_scaled_js_array<'js>(c: &Ctx<'js>, b: &mut &[u8], limit: usize) -> rquickjs::Result<Option<Array<'js>>> {
+        if !eat(b, b"[") { return Ok(None); }
+        let arr = Array::new(c.clone())?;
+        if eat(b, b"]") { return Ok(Some(arr)); }
         let mut idx = 0usize;
         loop {
-            if idx >= limit { return None; }
+            if idx >= limit { return Ok(None); }
             let neg = eat(b, b"-");
             let mut i = 0;
             let mut v = 0i64;
             while i < b.len() && b[i].is_ascii_digit() {
-                v = v.checked_mul(10)?.checked_add((b[i] - b'0') as i64)?;
+                let Some(next) = v.checked_mul(10).and_then(|x| x.checked_add((b[i] - b'0') as i64)) else { return Ok(None); };
+                v = next;
                 i += 1;
             }
-            if i == 0 { return None; }
+            if i == 0 { return Ok(None); }
             *b = &b[i..];
             if neg { v = -v; }
-            arr.set(idx, v as f64 * 0.001).ok()?;
+            arr.set(idx, v as f64 * 0.001)?;
             idx += 1;
             if eat(b, b",") { continue; }
-            if eat(b, b"]") { return Some(arr); }
-            return None;
+            if eat(b, b"]") { return Ok(Some(arr)); }
+            return Ok(None);
         }
     }
     fn read_f64(b: &mut &[u8]) -> Option<f64> {
@@ -754,33 +759,33 @@ fn parse_and_build_spectrum_js<'js>(c: &Ctx<'js>, s: &str) -> Option<Object<'js>
         *b = &b[i..];
         Some(v)
     }
-    if !eat(&mut b, br#"{"seq":"#) { return None; }
-    let seq = read_u64(&mut b)?;
-    if !eat(&mut b, br#","bands":"#) { return None; }
-    let bands = read_scaled_js_array(c, &mut b, 512)?;
-    if !eat(&mut b, br#","wave":"#) { return None; }
-    let wave = read_scaled_js_array(c, &mut b, 512)?;
-    if !eat(&mut b, br#","bass":"#) { return None; }
-    let bass = read_f64(&mut b)?;
-    if !eat(&mut b, br#","mid":"#) { return None; }
-    let mid = read_f64(&mut b)?;
-    if !eat(&mut b, br#","high":"#) { return None; }
-    let high = read_f64(&mut b)?;
-    if !eat(&mut b, br#","peak":"#) { return None; }
-    let peak = read_f64(&mut b)?;
-    if !eat(&mut b, br#","silent":"#) { return None; }
-    let silent = if eat(&mut b, b"true}") { true } else if eat(&mut b, b"false}") { false } else { return None };
-    if !b.is_empty() { return None; }
-    let o = Object::new(c.clone()).ok()?;
-    if seq <= i32::MAX as u64 { o.set("seq", seq as i32).ok()?; } else { o.set("seq", seq as f64).ok()?; }
-    o.set("bands", bands).ok()?;
-    o.set("wave", wave).ok()?;
-    o.set("bass", bass).ok()?;
-    o.set("mid", mid).ok()?;
-    o.set("high", high).ok()?;
-    o.set("peak", peak).ok()?;
-    o.set("silent", silent).ok()?;
-    Some(o)
+    if !eat(&mut b, br#"{"seq":"#) { return Ok(None); }
+    let Some(seq) = read_u64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","bands":"#) { return Ok(None); }
+    let Some(bands) = read_scaled_js_array(c, &mut b, 512)? else { return Ok(None); };
+    if !eat(&mut b, br#","wave":"#) { return Ok(None); }
+    let Some(wave) = read_scaled_js_array(c, &mut b, 512)? else { return Ok(None); };
+    if !eat(&mut b, br#","bass":"#) { return Ok(None); }
+    let Some(bass) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","mid":"#) { return Ok(None); }
+    let Some(mid) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","high":"#) { return Ok(None); }
+    let Some(high) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","peak":"#) { return Ok(None); }
+    let Some(peak) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","silent":"#) { return Ok(None); }
+    let silent = if eat(&mut b, b"true}") { true } else if eat(&mut b, b"false}") { false } else { return Ok(None); };
+    if !b.is_empty() { return Ok(None); }
+    let o = Object::new(c.clone())?;
+    if seq <= i32::MAX as u64 { o.set("seq", seq as i32)?; } else { o.set("seq", seq as f64)?; }
+    o.set("bands", bands)?;
+    o.set("wave", wave)?;
+    o.set("bass", bass)?;
+    o.set("mid", mid)?;
+    o.set("high", high)?;
+    o.set("peak", peak)?;
+    o.set("silent", silent)?;
+    Ok(Some(o))
 }
 
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
@@ -900,13 +905,12 @@ impl Plug {
             return;
         }
         if name == "spectrum.detail" && self.s.borrow().platform.is_some() && data.starts_with(r#"{"seq":"#) {
-            let mut ran = false;
-            self.turn(|c, p| {
-                let Some(obj) = parse_and_build_spectrum_js(c, data) else { return Ok(()) };
-                ran = true;
-                p.event.clone().restore(c)?.call((name, "", obj, true))
+            let mut miss = false;
+            self.turn(|c, p| match parse_and_build_spectrum_js(c, data)? {
+                Some(obj) => p.event.clone().restore(c)?.call((name, "", obj, true)),
+                None => { miss = true; Ok(()) }
             });
-            if ran { return; }
+            if !miss || self.full.get() { return; }
         }
         if name == "window" && !self.s.borrow().may("window") { return; }
         // 换了搜索词，结果碰巧一样也要再发一次：主程序靠它知道列表已经是新的
@@ -1091,12 +1095,27 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
             let _ = write!(line, ",\"mx\":{x},\"my\":{y}");
         }
         line.push('}');
+        let is_delete = v == "null";
         if let Some(df) = q.direct.as_ref().filter(|_| q.bridge) {
             line.push('\n');
-            match df.send_owned(line) {
+            match df.send_owned(line, is_delete) {
                 Fed::New | Fed::Over | Fed::Full => return Ok(()),
                 Fed::Shut => {
+                    // 直连管道已关闭：回退至主管道而非丢弃触发帧
                     q.direct = None;
+                    let mut fallback = String::with_capacity(49 + q.id.len() + short.len() + v.len());
+                    fallback.push_str("{\"t\":\"layer\",\"id\":");
+                    if q.quoted_id.is_empty() { write_quoted(&mut fallback, &q.id); } else { fallback.push_str(&q.quoted_id); }
+                    fallback.push_str(",\"name\":");
+                    write_quoted(&mut fallback, &short);
+                    fallback.push_str(",\"v\":");
+                    fallback.push_str(&v);
+                    if let Some((x, y)) = motion {
+                        use std::fmt::Write as _;
+                        let _ = write!(fallback, ",\"mx\":{x},\"my\":{y}");
+                    }
+                    fallback.push('}');
+                    q.says.push(fallback);
                     return Ok(());
                 }
             }
@@ -1562,10 +1581,11 @@ impl Host {
                 }
             }
             "direct" => {
-                if let Some(pipe) = env.pipe.filter(|&h| h != 0 && !id.is_empty()) {
-                    if self.direct.is_none() {
-                        use std::os::windows::io::FromRawHandle;
-                        let mut w = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+                if let Some(pipe) = env.pipe.filter(|&h| h != 0 && h != usize::MAX) {
+                    use std::os::windows::io::FromRawHandle;
+                    // 无条件接管原始句柄，确保任何早退分支都能正确关闭，防止句柄泄漏
+                    let mut w = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+                    if !id.is_empty() && self.direct.is_none() && self.at(id).is_some_and(|p| p.s.borrow().bridge) {
                         let df = Arc::new(DirectPipe::new());
                         let q = df.clone();
                         let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
@@ -1579,7 +1599,14 @@ impl Host {
                         if ok {
                             self.direct = Some((id.into(), df.clone()));
                             if let Some(p) = self.at(id) {
-                                p.s.borrow_mut().direct = Some(df);
+                                let mut s = p.s.borrow_mut();
+                                s.direct = Some(df);
+                                // 排在切换前所有 layer 行之后发回确认，由主进程转为 direct_go 屏障
+                                let mut ack = String::with_capacity(24 + s.id.len());
+                                ack.push_str(r#"{"t":"direct_ack","id":"#);
+                                if s.quoted_id.is_empty() { write_quoted(&mut ack, &s.id); } else { ack.push_str(&s.quoted_id); }
+                                ack.push('}');
+                                s.says.push(ack);
                             }
                         }
                     }
@@ -2635,7 +2662,7 @@ mod tests {
         let sample = r#"{"seq":123456,"bands":[0,50,1000],"wave":[-1000,0,500],"bass":0.420,"mid":0.310,"high":0.180,"peak":0.770,"silent":false}"#;
         let empty_wave = r#"{"seq":42,"bands":[200,0],"wave":[],"bass":0.000,"mid":0.000,"high":0.000,"peak":0.000,"silent":true}"#;
         ctx.with(|c| {
-            let a = parse_and_build_spectrum_js(&c, sample).unwrap();
+            let a = parse_and_build_spectrum_js(&c, sample).unwrap().unwrap();
             let b: Object = c.json_parse(sample).unwrap().get().unwrap();
             assert_eq!(a.get::<_, i32>("seq").unwrap(), b.get::<_, i32>("seq").unwrap());
             assert_eq!(a.get::<_, bool>("silent").unwrap(), false);
@@ -2651,11 +2678,11 @@ mod tests {
                 assert_eq!(aw.get::<f64>(i).unwrap(), bw.get::<f64>(i).unwrap() * 0.001);
             }
             assert_eq!(a.get::<_, f64>("bass").unwrap(), 0.42);
-            let e = parse_and_build_spectrum_js(&c, empty_wave).unwrap();
+            let e = parse_and_build_spectrum_js(&c, empty_wave).unwrap().unwrap();
             assert_eq!(e.get::<_, Array>("wave").unwrap().len(), 0);
             assert_eq!(e.get::<_, bool>("silent").unwrap(), true);
-            assert!(parse_and_build_spectrum_js(&c, r#"{"bands":[1]}"#).is_none());
-            assert!(parse_and_build_spectrum_js(&c, r#"{"seq":1,"bands":[1],"wave":[],"bass":0,"mid":0,"high":0,"peak":0,"silent":false} trailing"#).is_none());
+            assert!(parse_and_build_spectrum_js(&c, r#"{"bands":[1]}"#).unwrap().is_none());
+            assert!(parse_and_build_spectrum_js(&c, r#"{"seq":1,"bands":[1],"wave":[],"bass":0,"mid":0,"high":0,"peak":0,"silent":false} trailing"#).unwrap().is_none());
         });
     }
     #[test]
@@ -2713,7 +2740,7 @@ mod tests {
                 let f_obj: Function = api.get("runObj").unwrap();
                 if native_obj {
                     for _ in 0..n {
-                        let o = parse_and_build_spectrum_js(&c, &msg).unwrap();
+                        let o = parse_and_build_spectrum_js(&c, &msg).unwrap().unwrap();
                         sink += f_obj.call::<_, usize>((o,)).unwrap();
                     }
                 } else {

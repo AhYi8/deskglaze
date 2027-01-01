@@ -310,7 +310,7 @@ Object.assign(globalThis, {
       ...(extend && {arrayBuffer:async()=>n.bytes(r.body,binary)})};
   }),
 });
-if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,isSpecScaled:()=>preScaled});
+if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,isSpecScaled:()=>preScaled,hasOtherSpecListeners:()=>(on.get('spectrum.detail')?.length??0)>1});
 let preScaled=false;
 return {
   event(name, json, pre, scaled) {

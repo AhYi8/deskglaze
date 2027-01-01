@@ -201,7 +201,7 @@ fn once(url: &str, method: &str, body: Option<Own>, to: Option<std::path::PathBu
         Some(Own::File(p)) => { let f = std::fs::File::open(p).map_err(ferr)?; Some((u32::try_from(f.metadata().map_err(ferr)?.len()).map_err(|_| "文件太大")?, Box::new(f) as Box<dyn std::io::Read>)) }
         None => None,
     }.filter(|b| b.0 > 0);
-    let local = p.host.eq_ignore_ascii_case("localhost") || p.host == "127.0.0.1" || p.host == "::1";
+    let local = p.host.eq_ignore_ascii_case("localhost") || p.host == "127.0.0.1" || matches!(p.host.as_str(), "::1" | "[::1]");
     let hs = session(local)?;
     unsafe {
         let host_w = HSTRING::from(&p.host);
@@ -217,8 +217,9 @@ fn once(url: &str, method: &str, body: Option<Own>, to: Option<std::path::PathBu
         if raw_hr.is_null() { return Err(os_err()); }
         shared.0.store(raw_hr as usize, std::sync::atomic::Ordering::SeqCst);
 
-        let no_redir = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
-        WinHttpSetOption(Some(shared.get()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&no_redir)).map_err(|e| werr_at("set redirect", e))?;
+        // 会话句柄进程级复用，必须禁用自动 Cookie 缓存以免跨请求/跨账号串 Cookie 或绕过跨域跳转剥离
+        let disable = (WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES).to_ne_bytes();
+        WinHttpSetOption(Some(shared.get()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disable)).map_err(|e| werr_at("set redirect", e))?;
         WinHttpSetTimeouts(shared.get(), stage_cap(5000, left), stage_cap(connect_ms, left), stage_cap(15000, left), stage_cap(if body.as_ref().is_some_and(|b| b.0 as usize > CHUNK) { 120_000 } else { 12000 }, left)).map_err(|e| werr_at("set timeout", e))?;
 
         let mut hstr = String::new();

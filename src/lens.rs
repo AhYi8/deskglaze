@@ -244,7 +244,14 @@ pub fn sync(want: bool, dev: Option<(ID3D11Device, ID2D1Multithread)>, ui: HWND)
             let mut g = CORE.lock().unwrap();
             if g.as_ref().is_some_and(|c| c.gen == gen) {
                 g.take();
-                EXT_WALL.store(false, Relaxed);
+                drop(g);
+                let mut changed = EXT_WALL.swap(false, Relaxed);
+                for s in SLOTS.lock().unwrap().iter() {
+                    if s.live.swap(false, Release) { changed = true; }
+                }
+                if changed {
+                    unsafe { let _ = PostMessageW(Some(HWND(ui_id as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0)); }
+                }
             }
             unsafe { CoUninitialize(); }
         })
@@ -256,11 +263,15 @@ pub fn sync(want: bool, dev: Option<(ID3D11Device, ID2D1Multithread)>, ui: HWND)
 }
 
 pub fn stop() {
-    if let Some(c) = CORE.lock().unwrap().take() {
-        c.wake.ring();
+    let ui = CORE.lock().unwrap().take().map(|c| { c.wake.ring(); c.ui });
+    let mut changed = EXT_WALL.swap(false, Relaxed);
+    for s in SLOTS.lock().unwrap().iter() {
+        if s.live.swap(false, Release) { changed = true; }
     }
-    for s in SLOTS.lock().unwrap().iter_mut() {
-        s.live.store(false, Release);
+    if changed {
+        if let Some(ui) = ui {
+            unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0)); }
+        }
     }
 }
 
@@ -479,8 +490,7 @@ struct Consts {
     blur: f32,
     edge: f32,
     dark: f32,
-    _p0: f32,
-    _p1: f32,
+    max_uv: [f32; 2],
 }
 
 /// 交换链后缓冲 RTV 缓存（FLIP_DISCARD 双缓冲轮换，消除每帧 CreateRenderTargetView 分配）
@@ -688,7 +698,6 @@ unsafe fn render_slot_from_strip(
     if cache.size != size {
         cache.slots.clear();
         ctx.OMSetRenderTargets(None, None);
-        ctx.Flush();
         chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
         cache.size = size;
     }
@@ -705,6 +714,8 @@ unsafe fn render_slot_from_strip(
     ctx.RSSetState(Some(&pipe.rs));
     ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
 
+    let valid_w = (br.right - br.left).max(1) as f32;
+    let valid_h = (br.bottom - br.top).max(1) as f32;
     let c = Consts {
         rect: slot.rect,
         off: [(slot.x - br.left) as f32, (slot.y - br.top) as f32],
@@ -715,8 +726,7 @@ unsafe fn render_slot_from_strip(
         blur: slot.blur,
         edge: slot.edge,
         dark: if slot.dark { 1.0 } else { 0.0 },
-        _p0: 0.0,
-        _p1: 0.0,
+        max_uv: [((valid_w - 0.5).max(0.0)) / st.w as f32, ((valid_h - 0.5).max(0.0)) / st.h as f32],
     };
     ctx.UpdateSubresource(&pipe.cb, 0, None, &c as *const _ as _, 0, 0);
     ctx.PSSetConstantBuffers(0, Some(&[Some(pipe.cb.clone())]));
@@ -748,6 +758,7 @@ struct WgcCap {
     size: SizeInt32,
     mon: isize,
     hwnd: isize,
+    cap_hwnd: isize,
     origin: (i32, i32),
     last_ts: Option<i64>,
 }
@@ -775,7 +786,7 @@ fn start_wgc_window(winrt: &IDirect3DDevice, bell: &Arc<Bell>, target: WallTarge
     let b = bell.clone();
     pool.FrameArrived(&TypedEventHandler::new(move |_, _| { b.ring(); Ok(()) }))?;
     let session = pool.CreateCaptureSession(&item)?;
-    let cap = WgcCap { pool, session, size, mon, hwnd: target.hwnd, origin: (root_rect.left, root_rect.top), last_ts: None };
+    let cap = WgcCap { pool, session, size, mon, hwnd: target.hwnd, cap_hwnd, origin: (root_rect.left, root_rect.top), last_ts: None };
     let _ = cap.session.SetIsCursorCaptureEnabled(false);
     let _ = cap.session.SetIsBorderRequired(false);
     cap.session.StartCapture()?;
@@ -822,6 +833,37 @@ fn wait_throttle(d: Duration) {
     pump_messages();
 }
 
+struct MonCap {
+    wgc: Option<WgcCap>,
+    strip: Option<StripTex>,
+    cached_wall: Option<WallTarget>,
+    last_probe_gen: u64,
+    last_probe_at: Instant,
+    last_draw: Instant,
+    busy_retries: u8,
+}
+
+impl MonCap {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            wgc: None,
+            strip: None,
+            cached_wall: None,
+            last_probe_gen: 0,
+            last_probe_at: now - PROBE_COOLDOWN,
+            last_draw: now - Duration::from_secs(1),
+            busy_retries: 0,
+        }
+    }
+    fn has_res(&self) -> bool { self.wgc.is_some() || self.strip.is_some() }
+    fn clear_res(&mut self) {
+        self.wgc = None;
+        self.strip = None;
+        self.busy_retries = 0;
+    }
+}
+
 fn run_worker(
     dev: &ID3D11Device,
     lock: &ID2D1Multithread,
@@ -833,16 +875,11 @@ fn run_worker(
         let ctx = dev.GetImmediateContext()?;
         let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>()?)?.cast()?;
         let pipe = Pipeline::new(dev)?;
-        let mut strip: Option<StripTex> = None;
+        let mut mons: HashMap<isize, MonCap> = HashMap::new();
         let mut rtvs: HashMap<usize, RtvCache> = HashMap::new();
-        let mut wgc: Option<WgcCap> = None;
-        let mut last_probe_gen = 0u64;
-        let mut last_probe_at = Instant::now() - PROBE_COOLDOWN;
-        let mut cached_wall: Option<(isize, Option<WallTarget>)> = None;
         let mut idle_since: Option<Instant> = None;
-        let mut last_draw = Instant::now() - Duration::from_secs(1);
         let mut slots: Vec<Slot> = Vec::new();
-        let mut live_flags: Vec<Arc<AtomicBool>> = Vec::new();
+        let mut live_flags: Vec<(usize, Arc<AtomicBool>)> = Vec::new();
         let mut last_ver: HashMap<usize, u64> = HashMap::new();
 
         while alive() {
@@ -858,158 +895,197 @@ fn run_worker(
                 rtvs.retain(|id, _| v.iter().any(|s| s.id == *id));
                 last_ver.retain(|id, _| v.iter().any(|s| s.id == *id));
                 slots.extend(v.iter().filter(|s| !paused && s.wants_live(pwr)).cloned());
-                live_flags.extend(v.iter().map(|s| s.live.clone()));
+                live_flags.extend(v.iter().map(|s| (s.id, s.live.clone())));
                 for s in v.iter_mut() { s.dirty = false; }
             }
 
             if slots.is_empty() {
                 let since = *idle_since.get_or_insert_with(Instant::now);
-                for f in &live_flags { set_slot_live(f, false, ui); }
-                if (wgc.is_some() || strip.is_some() || !rtvs.is_empty()) && (paused || since.elapsed() >= IDLE_CLOSE) {
-                    wgc = None;
-                    strip = None;
+                for (_, f) in &live_flags { set_slot_live(f, false, ui); }
+                let has_res = mons.values().any(MonCap::has_res) || !rtvs.is_empty();
+                if has_res && (paused || since.elapsed() >= IDLE_CLOSE) {
+                    mons.clear();
                     rtvs.clear();
                     trim_all(dev, lock);
                 }
-                let wait_ms = if wgc.is_some() || strip.is_some() || !rtvs.is_empty() { 200 } else { INFINITE };
+                let wait_ms = if mons.values().any(MonCap::has_res) || !rtvs.is_empty() { 200 } else { INFINITE };
                 wait_bell(bell, wait_ms);
                 continue;
             }
             idle_since = None;
 
-            let slot = &slots[0];
-            let mon = monitor_of(slot);
-            let mon_rect = area_of(mon);
-            let gap = if crate::sys::saver() { SAVER_GAP } else { ACTIVE_GAP };
+            for (id, f) in &live_flags {
+                if !slots.iter().any(|s| s.id == *id) {
+                    set_slot_live(f, false, ui);
+                }
+            }
 
-            let pgen = PROBE_GEN.load(Acquire);
-            let stale_hwnd = cached_wall.as_ref().and_then(|x| x.1).is_some_and(|t| {
-                !IsWindow(Some(HWND(t.hwnd as _))).as_bool()
-                    || (t.root_hwnd != 0 && !IsWindow(Some(HWND(t.root_hwnd as _))).as_bool())
+            let active_mons: Vec<isize> = slots.iter().map(monitor_of).collect();
+            let mut released_any = false;
+            mons.retain(|m, mc| {
+                let keep = active_mons.contains(m);
+                if !keep && mc.has_res() { released_any = true; }
+                keep
             });
-            let need_probe = stale_hwnd
-                || cached_wall.as_ref().is_none_or(|x| x.0 != mon)
-                || pgen != last_probe_gen
-                || (cached_wall.as_ref().is_some_and(|x| x.1.is_none()) && last_probe_at.elapsed() >= PROBE_COOLDOWN);
-            if need_probe {
-                last_probe_gen = pgen;
-                last_probe_at = Instant::now();
-                let found = find_wallpaper_for(mon_rect);
-                let was_ext = EXT_WALL.swap(found.is_some(), Relaxed);
-                if was_ext != found.is_some() {
-                    let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0));
+
+            let gap = if crate::sys::saver() { SAVER_GAP } else { ACTIVE_GAP };
+            let pgen = PROBE_GEN.load(Acquire);
+            let mut next_wait_ms: u32 = 1500;
+            let mut throttle_wait: Option<Duration> = None;
+
+            for (slot, &mon) in slots.iter().zip(active_mons.iter()) {
+                let mon_rect = area_of(mon);
+                let mc = mons.entry(mon).or_insert_with(MonCap::new);
+                let stale_hwnd = mc.cached_wall.is_some_and(|t| {
+                    !IsWindow(Some(HWND(t.hwnd as _))).as_bool()
+                        || !IsWindowVisible(HWND(t.hwnd as _)).as_bool()
+                        || (t.root_hwnd != 0 && !IsWindow(Some(HWND(t.root_hwnd as _))).as_bool())
+                });
+                let need_probe = stale_hwnd
+                    || pgen != mc.last_probe_gen
+                    || (mc.cached_wall.is_none() && mc.last_probe_at.elapsed() >= PROBE_COOLDOWN);
+                if need_probe {
+                    mc.last_probe_gen = pgen;
+                    mc.last_probe_at = Instant::now();
+                    let found = find_wallpaper_for(mon_rect);
+                    if let Some(t) = found {
+                        if mc.cached_wall.map(|x| x.hwnd) != Some(t.hwnd) {
+                            log(&format!("探测到壁纸窗口 {:?} hwnd=0x{:X} root=0x{:X} rect=({},{},{},{})", t.kind, t.hwnd, t.root_hwnd, t.rect.left, t.rect.top, t.rect.right, t.rect.bottom));
+                        }
+                    }
+                    mc.cached_wall = found;
                 }
-                if let Some(t) = found {
-                    if cached_wall.as_ref().and_then(|x| x.1).map(|x| x.hwnd) != Some(t.hwnd) {
-                        log(&format!("探测到壁纸窗口 {:?} hwnd=0x{:X} root=0x{:X} rect=({},{},{},{})", t.kind, t.hwnd, t.root_hwnd, t.rect.left, t.rect.top, t.rect.right, t.rect.bottom));
+
+                let Some(target) = mc.cached_wall else {
+                    // 纯系统静态壁纸：关闭实时捕获，零 GPU/CPU 开销（交由 wall.rs 静态折射）
+                    if mc.has_res() {
+                        mc.clear_res();
+                        released_any = true;
+                    }
+                    set_slot_live(&slot.live, false, ui);
+                    let rem = PROBE_COOLDOWN.saturating_sub(mc.last_probe_at.elapsed()).as_millis().clamp(100, 4000) as u32;
+                    next_wait_ms = next_wait_ms.min(rem);
+                    continue;
+                };
+
+                if mc.wgc.as_ref().is_some_and(|c| c.mon != mon || c.hwnd != target.hwnd) {
+                    mc.clear_res();
+                }
+                if mc.wgc.is_none() {
+                    match start_wgc_window(&winrt, bell, target, mon) {
+                        Ok(c) => mc.wgc = Some(c),
+                        Err(e) => {
+                            log(&format!("壁纸窗口捕获失败 (0x{:X}): {e}", target.hwnd));
+                            set_slot_live(&slot.live, false, ui);
+                            next_wait_ms = next_wait_ms.min(1000);
+                            continue;
+                        }
                     }
                 }
-                cached_wall = Some((mon, found));
-            }
 
-            let Some(target) = cached_wall.as_ref().and_then(|x| x.1) else {
-                // 纯系统静态壁纸：关闭实时捕获，零 GPU/CPU 开销（交由 wall.rs 静态折射）
-                if wgc.is_some() || strip.is_some() || !rtvs.is_empty() {
-                    wgc = None;
-                    strip = None;
-                    rtvs.clear();
-                    trim_all(dev, lock);
-                }
-                set_slot_live(&slot.live, false, ui);
-                let rem = PROBE_COOLDOWN.saturating_sub(last_probe_at.elapsed()).as_millis().clamp(100, 4000) as u32;
-                wait_bell(bell, rem);
-                continue;
-            };
-
-            if wgc.as_ref().is_some_and(|c| c.mon != mon || c.hwnd != target.hwnd) {
-                wgc = None;
-                strip = None;
-            }
-            if wgc.is_none() {
-                match start_wgc_window(&winrt, bell, target, mon) {
-                    Ok(c) => wgc = Some(c),
-                    Err(e) => {
-                        log(&format!("壁纸窗口捕获失败 (0x{:X}): {e}", target.hwnd));
-                        set_slot_live(&slot.live, false, ui);
-                        wait_bell(bell, 1000);
-                        continue;
-                    }
-                }
-            }
-
-            let cap = wgc.as_mut().unwrap();
-            let cap_limit = RECT {
-                left: cap.origin.0,
-                top: cap.origin.1,
-                right: cap.origin.0 + cap.size.Width,
-                bottom: cap.origin.1 + cap.size.Height,
-            };
-            let need_shape = last_ver.get(&slot.id).copied() != Some(slot.shape_ver);
-            let mut copied_new = false;
-            if let Ok(frame) = cap.pool.TryGetNextFrame() {
-                let f = Frame(frame);
-                let ts = f.0.SystemRelativeTime().ok().map(|t| t.Duration);
-                let strip_ok = strip.as_ref().is_some_and(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd));
-                if strip_ok && ((ts.is_some() && ts == cap.last_ts) || last_draw.elapsed() < gap) {
-                    drop(f);
-                } else {
-                    let n = f.0.ContentSize()?;
-                    let src: ID3D11Texture2D = f.0.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-                    if (n.Width, n.Height) != (cap.size.Width, cap.size.Height) && n.Width > 0 && n.Height > 0 {
-                        cap.size = n;
-                        cap.last_ts = None;
-                        strip = None;
+                let cap = mc.wgc.as_mut().unwrap();
+                let cap_limit = RECT {
+                    left: cap.origin.0,
+                    top: cap.origin.1,
+                    right: cap.origin.0 + cap.size.Width,
+                    bottom: cap.origin.1 + cap.size.Height,
+                };
+                let need_shape = last_ver.get(&slot.id).copied() != Some(slot.shape_ver);
+                let mut copied_new = false;
+                let mut pending_ts: Option<i64> = None;
+                if let Ok(frame) = cap.pool.TryGetNextFrame() {
+                    let f = Frame(frame);
+                    let ts = f.0.SystemRelativeTime().ok().map(|t| t.Duration);
+                    let strip_ok = mc.strip.as_ref().is_some_and(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd));
+                    if strip_ok && ((ts.is_some() && ts == cap.last_ts) || mc.last_draw.elapsed() < gap) {
+                        drop(f);
+                    } else {
+                        let n = f.0.ContentSize()?;
+                        let src: ID3D11Texture2D = f.0.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+                        if (n.Width, n.Height) != (cap.size.Width, cap.size.Height) && n.Width > 0 && n.Height > 0 {
+                            let mut root_rect = RECT::default();
+                            if GetWindowRect(HWND(cap.cap_hwnd as _), &mut root_rect).is_ok() {
+                                cap.origin = (root_rect.left, root_rect.top);
+                            }
+                            cap.size = n;
+                            cap.last_ts = None;
+                            mc.strip = None;
+                            drop(src);
+                            drop(f);
+                            cap.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, n)?;
+                            next_wait_ms = next_wait_ms.min(16);
+                            continue;
+                        }
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        src.GetDesc(&mut desc);
+                        if let Err(e) = copy_band_to_strip(dev, &ctx, lock, &mut mc.strip, slot, &src, &desc, cap.origin, mon, target.hwnd) {
+                            log(&format!("壁纸条带拷贝失败: {e}"));
+                            set_slot_live(&slot.live, false, ui);
+                        } else {
+                            pending_ts = ts;
+                            copied_new = true;
+                        }
                         drop(src);
                         drop(f);
-                        cap.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, n)?;
-                        continue;
                     }
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    src.GetDesc(&mut desc);
-                    if let Err(e) = copy_band_to_strip(dev, &ctx, lock, &mut strip, slot, &src, &desc, cap.origin, mon, target.hwnd) {
-                        log(&format!("壁纸条带拷贝失败: {e}"));
-                        set_slot_live(&slot.live, false, ui);
-                    } else {
-                        cap.last_ts = ts;
-                        copied_new = true;
+                }
+
+                let mut retry_now = false;
+                if copied_new || need_shape {
+                    if let Some(st) = mc.strip.as_ref().filter(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd)) {
+                        match render_slot_from_strip(dev, &ctx, lock, &pipe, st, slot, &mut rtvs, pwr) {
+                            Ok(true) => {
+                                if let Some(ts) = pending_ts { cap.last_ts = Some(ts); }
+                                last_ver.insert(slot.id, slot.shape_ver);
+                                set_slot_live(&slot.live, true, ui);
+                                mc.busy_retries = 0;
+                                if copied_new { mc.last_draw = Instant::now(); }
+                            }
+                            Ok(false) => {
+                                // DXGI_ERROR_WAS_STILL_DRAWING：不推进 last_ts 与 shape_ver，指数退避重试并在上限后回退等待
+                                mc.busy_retries = mc.busy_retries.saturating_add(1);
+                                if mc.busy_retries <= 8 {
+                                    retry_now = true;
+                                    let back = match mc.busy_retries { 1..=2 => 4, 3..=5 => 8, _ => 16 };
+                                    let d = Duration::from_millis(back);
+                                    throttle_wait = Some(throttle_wait.map_or(d, |cur| cur.min(d)));
+                                } else {
+                                    mc.busy_retries = 0;
+                                    next_wait_ms = next_wait_ms.min(100);
+                                }
+                            }
+                            Err(e) => {
+                                mc.busy_retries = 0;
+                                log(&format!("壁纸折射渲染失败: {e}"));
+                                set_slot_live(&slot.live, false, ui);
+                            }
+                        }
                     }
-                    drop(src);
-                    drop(f);
+                }
+
+                if !retry_now {
+                    let since = mc.last_draw.elapsed();
+                    if since < gap {
+                        let d = gap - since;
+                        throttle_wait = Some(throttle_wait.map_or(d, |cur| cur.min(d)));
+                    }
                 }
             }
 
-            let mut retry_shape = false;
-            if copied_new || need_shape {
-                if let Some(st) = strip.as_ref().filter(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd)) {
-                    match render_slot_from_strip(dev, &ctx, lock, &pipe, st, slot, &mut rtvs, pwr) {
-                        Ok(true) => {
-                            last_ver.insert(slot.id, slot.shape_ver);
-                            set_slot_live(&slot.live, true, ui);
-                            if copied_new { last_draw = Instant::now(); }
-                        }
-                        Ok(false) => {
-                            // DXGI_ERROR_WAS_STILL_DRAWING：保留未提交的 shape_ver，稍后立刻补画最后一帧
-                            retry_shape = need_shape;
-                        }
-                        Err(e) => {
-                            log(&format!("壁纸折射渲染失败: {e}"));
-                            set_slot_live(&slot.live, false, ui);
-                        }
-                    }
-                }
+            let ext_any = mons.values().any(|m| m.cached_wall.is_some());
+            if EXT_WALL.swap(ext_any, Relaxed) != ext_any {
+                let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0));
+            }
+            if released_any {
+                trim_all(dev, lock);
             }
 
             // 完全事件驱动：壁纸静止时 WGC 不发 FrameArrived，线程 0% CPU 休眠；
-            // 若 Dock 悬停放大导致 shape_ver 待补画，立即短等重试，不卡在壁纸 30fps 限帧里。
-            if retry_shape {
-                wait_throttle(Duration::from_millis(4));
+            // 若 DXGI_ERROR_WAS_STILL_DRAWING 待补画或处于限帧窗口，则按最短剩余间隔唤醒。
+            if let Some(d) = throttle_wait {
+                wait_throttle(d);
             } else {
-                let since = last_draw.elapsed();
-                if since < gap {
-                    wait_throttle(gap - since);
-                } else {
-                    wait_bell(bell, 1500);
-                }
+                wait_bell(bell, next_wait_ms);
             }
         }
     }

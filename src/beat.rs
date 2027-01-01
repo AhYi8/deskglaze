@@ -168,7 +168,8 @@ impl HrTimer {
         }
     }
     fn sleep_100ns(&self, ticks: i64) {
-        let due = -ticks.max(1);
+        let ticks = ticks.max(1);
+        let due = -ticks;
         let timeout_ms = ((ticks / 10_000) as u32).saturating_add(50);
         unsafe {
             if SetWaitableTimer(self.0, &due, 0, None, None, false).is_ok() {
@@ -176,7 +177,7 @@ impl HrTimer {
                 return;
             }
         }
-        std::thread::sleep(Duration::from_nanos((ticks.max(1) as u64).saturating_mul(100)));
+        std::thread::sleep(Duration::from_nanos((ticks as u64).saturating_mul(100)));
     }
 }
 

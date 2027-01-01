@@ -221,12 +221,26 @@ impl Channel {
                     if w.write_all(&buf).is_err() {
                         break;
                     }
-                    // 首帧图层写入主管道后再把直连写端交给脚本宿主，确保首帧先到渲染端启动 STA 线程且不竞态乱序。
+                    // 首帧图层写入主管道后再把直连写端交给脚本宿主；若入队失败则关闭目标进程中的重复句柄防泄漏。
                     if is_layer {
                         if let Some((dw, host_feed)) = pending_direct.take() {
                             if let Some(h) = duplicate_to_child(&host_for_direct, &dw) {
                                 let msg = format!(r#"{{"t":"direct","id":{},"pipe":{h}}}"#, quote(&id_for_direct));
-                                let _ = host_feed.send(&msg);
+                                if matches!(host_feed.send(&msg), Fed::Full | Fed::Shut) {
+                                    if let Some(c) = host_for_direct.lock().unwrap().as_ref() {
+                                        unsafe {
+                                            let _ = DuplicateHandle(
+                                                HANDLE(c.as_raw_handle()),
+                                                HANDLE(h as _),
+                                                HANDLE::default(),
+                                                std::ptr::null_mut(),
+                                                0,
+                                                false,
+                                                DUPLICATE_CLOSE_SOURCE,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             drop(dw);
                         }
@@ -293,7 +307,7 @@ pub(crate) fn serve() {
         let mut parts = line.split_whitespace();
         let (Some(rs), Some(ws)) = (parts.next(), parts.next()) else { break };
         let (Ok(r), Ok(w)) = (rs.parse::<usize>(), ws.parse::<usize>()) else { break };
-        let direct_r = parts.next().and_then(|s| s.parse::<usize>().ok()).filter(|&h| h != 0 && h != r && h != w);
+        let direct_r = parts.next().and_then(|s| s.parse::<usize>().ok()).filter(|&h| h != 0 && h != usize::MAX && h != r && h != w);
         if r == 0 || w == 0 || r == w {
             break;
         }
@@ -366,7 +380,14 @@ fn session(r: File, output: File, mut direct_r: Option<File>) -> io::Result<()> 
             if layers {
                 if let Some(p) = parse_layer_for(&line, &id) {
                     renderer.submit(p);
-                    // 首帧已提交并启动 STA 线程后才开始读取宿主直连管道；该管道仅接受本插件的 layer 指令，不可伪造控制命令。
+                }
+            }
+        } else if line.starts_with(r#"{"t":"direct_go","#) {
+            // 收到严格排在切换前所有主管道 layer 帧之后的 direct_go 屏障，再拉起宿主直连读取线程；该管道仅接受本插件的 layer 指令。
+            if layers {
+                #[derive(serde::Deserialize)]
+                struct Go { id: String }
+                if serde_json::from_str::<Go>(&line).is_ok_and(|g| g.id == id) {
                     if let Some(dr) = direct_r.take() {
                         let sub = renderer.direct();
                         let expected = id.clone();
