@@ -223,7 +223,7 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: (...a) => put(0, a.at(-1)), sub: v => put(1, text(v)), menu: v => list(2, v), panel, island: (...a) => put(4, a.at(-1)), control: v => put(5, v),
   layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
+    const m = i.bridge || v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
   islandHost: {focus:id=>rpc("islandFocus",id), render: frame => {extra.frame=frame; publish();}, onChange: fn => desk.on("islandState",fn) },

@@ -36,7 +36,8 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
 }
 /// 一行消息是给哪个插件的；后来的能盖掉前面的，再给出「哪一种」。只认 Link 自己写出来的格式，认不出就当作不能丢。
 /// 能盖掉的都是「现在是什么样」：布局、窗口、媒体、主题、全部设置、输入框和搜索词、鼠标在哪。点击、滚轮、进出、开关面板一条都不能少
-fn sort(l: &str) -> (&str, Option<String>) {
+fn sort(l: &str) -> (&str, Option<std::borrow::Cow<'_, str>>) {
+    use std::borrow::Cow;
     let Some((id, rest)) = l.split_once(",\"id\":").and_then(|(_, r)| quoted(r)) else { return ("", None) };
     let key = || {
         let (name, data) = quoted(rest.strip_prefix(",\"name\":")?)?;
@@ -48,11 +49,11 @@ fn sort(l: &str) -> (&str, Option<String>) {
             "layer" => {
                 let (layer, what) = data.split_once(",\"type\":")?;
                 if !["\"move\"", "\"near\"", "\"far\""].contains(&quoted(what)?.0) { return None; }
-                return Some(format!("{name}{layer}{}", what.starts_with("\"move")));
+                return Some(Cow::Owned(format!("{name}{layer}{}", what.starts_with("\"move"))));
             }
             _ => return None,
         };
-        Some(format!("{name}{which}"))
+        if which.is_empty() { Some(Cow::Borrowed(name)) } else { Some(Cow::Owned(format!("{name}{which}"))) }
     };
     (id, l.starts_with("{\"t\":\"event\"").then(key).flatten())
 }
@@ -70,15 +71,16 @@ impl Feed {
         if q.shut { return Fed::Shut; }
         let (id, key) = sort(text);
         // 越过点击、重新载入这些去改前面的，先后就乱了
-        if let Some(old) = key.as_ref().and_then(|_| q.v.iter_mut().rev().filter(|r| r.id == id).take_while(|r| r.key.is_some()).find(|r| r.key == key)) {
+        if let Some(old) = key.as_deref().and_then(|k| q.v.iter_mut().rev().filter(|r| r.id == id).take_while(|r| r.key.is_some()).find(|r| r.key.as_deref() == Some(k))) {
             q.bytes = q.bytes - old.text.len() + text.len();
-            old.text = text.into();
+            old.text.clear();
+            old.text.push_str(text);
             return Fed::Over;
         }
         // 空着的时候再长也收，不然它永远过不去
         if !q.v.is_empty() && (q.v.len() >= self.lines || q.bytes + text.len() > self.bytes) { return Fed::Full; }
         q.bytes += text.len();
-        q.v.push_back(Row { id: id.into(), key, text: text.into() });
+        q.v.push_back(Row { id: id.into(), key: key.map(std::borrow::Cow::into_owned), text: text.into() });
         self.bell.notify_all();
         Fed::New
     }

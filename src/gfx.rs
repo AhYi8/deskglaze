@@ -665,6 +665,47 @@ impl Gfx {
             self.rt.SetTransform(&old);
         }
     }
+    pub(crate) fn cached_lin_brush(&self, angle_deg: f32, stops: &[(f32, C)]) -> Option<(ID2D1LinearGradientBrush, f32, f32)> {
+        let (uy, ux) = angle_deg.to_radians().sin_cos();
+        let br = self.linear_brush_pts(Vector2 { X: 0.0, Y: 0.0 }, Vector2 { X: 1.0, Y: 0.0 }, stops)?;
+        Some((br, ux, uy))
+    }
+    pub(crate) fn fill_grad_brush(&self, r: R, rad: f32, br: &ID2D1LinearGradientBrush, ux: f32, uy: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let proj = (r.w * 0.5 * ux.abs() + r.h * 0.5 * uy.abs()).max(0.5);
+        unsafe {
+            br.SetStartPoint(Vector2 { X: cx - ux * proj, Y: cy - uy * proj });
+            br.SetEndPoint(Vector2 { X: cx + ux * proj, Y: cy + uy * proj });
+            if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), br); }
+            else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, br); }
+        }
+    }
+    pub(crate) fn get_transform(&self) -> Matrix3x2 {
+        let mut m = Matrix3x2::default();
+        unsafe { self.rt.GetTransform(&mut m); }
+        m
+    }
+    pub(crate) fn set_transform(&self, m: &Matrix3x2) {
+        unsafe { self.rt.SetTransform(m); }
+    }
+    pub(crate) fn set_rot_in(&self, old: &Matrix3x2, cx: f32, cy: f32, deg: f32) -> bool {
+        let rot = deg.rem_euclid(360.0);
+        if rot <= 0.01 || rot >= 359.99 { return false; }
+        let (sn, cs) = rot.to_radians().sin_cos();
+        let (m11, m12, m21, m22) = (cs, sn, -sn, cs);
+        let (m31, m32) = (cx - cx * m11 - cy * m21, cy - cx * m12 - cy * m22);
+        self.set_transform(&Matrix3x2 {
+            M11: m11 * old.M11 + m12 * old.M21,
+            M12: m11 * old.M12 + m12 * old.M22,
+            M21: m21 * old.M11 + m22 * old.M21,
+            M22: m21 * old.M12 + m22 * old.M22,
+            M31: m31 * old.M11 + m32 * old.M21 + old.M31,
+            M32: m31 * old.M12 + m32 * old.M22 + old.M32,
+        });
+        true
+    }
+    pub(crate) fn fill_rect_raw(&self, r: R, rad: f32, c: C) { self.fill_raw(r, rad, c); }
     pub fn fill_grad(&self, r: R, rad: f32, angle_deg: f32, stops: &[(f32, C)]) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         self.fill_grad_raw(r, rad, angle_deg, stops);

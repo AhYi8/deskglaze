@@ -514,22 +514,26 @@ pub fn draw_with_cover(
                         g.fill(R::new(px, by + 2.0 * k, bw, dh), drad, C { a: col.a * 0.24, ..col });
                     }
                 } else {
-                    let gp0 = (gs > 0.0).then(|| (gs, resolve_paint(g, p, 0.12)));
-                    let gp1 = (gs > 0.0).then(|| (gs * 0.45, resolve_paint(g, p, 0.24)));
+                    let hoist = |g: &Gfx, sc: C, gr: &Option<ResolvedGrad>| {
+                        gr.as_ref().and_then(|rg| g.cached_lin_brush(rg.deg, &rg.stops[..rg.len])).map(|b| (sc, Some(b))).unwrap_or((sc, None))
+                    };
+                    let gp0 = (gs > 0.0).then(|| { let (sc, gr) = resolve_paint(g, p, 0.12); (gs, hoist(g, sc, &gr)) });
+                    let gp1 = (gs > 0.0).then(|| { let (sc, gr) = resolve_paint(g, p, 0.24); (gs * 0.45, hoist(g, sc, &gr)) });
+                    let core = hoist(g, base_c, &grad);
                     for (i, &v) in vals.iter().enumerate() {
                         let px = bx0 + i as f32 * (bw + gp);
                         let bh = (v * um).max(mh);
                         let rad = bw.min(bh) * *rad_k;
                         let rr = R::new(px, by - bh, bw, bh);
                         for gp_opt in [&gp0, &gp1] {
-                            if let Some((pad, (sc, ref gr))) = gp_opt {
+                            if let Some((pad, (sc, ref br))) = gp_opt {
                                 let g_rect = R::new(rr.x - *pad, rr.y - *pad, rr.w + *pad * 2.0, rr.h + *pad * 2.0);
-                                if let Some(ref rg) = gr { g.fill_grad(g_rect, rad + *pad, rg.deg, &rg.stops[..rg.len]); }
+                                if let Some((b, ux, uy)) = br { g.fill_grad_brush(g_rect, rad + *pad, b, *ux, *uy); }
                                 else { g.fill(g_rect, rad + *pad, *sc); }
                             }
                         }
-                        if let Some(ref rg) = grad { g.fill_grad(rr, rad, rg.deg, &rg.stops[..rg.len]); }
-                        else { g.fill(rr, rad, base_c); }
+                        if let Some((b, ux, uy)) = &core.1 { g.fill_grad_brush(rr, rad, b, *ux, *uy); }
+                        else { g.fill(rr, rad, core.0); }
                     }
                 }
             }
@@ -547,27 +551,37 @@ pub fn draw_with_cover(
                 let (base_c, grad) = resolve_paint(g, p, 1.0);
                 let inv_h = if half > 1 { 1.0 / (half - 1) as f32 } else { 0.0 };
                 let step_deg = 360.0 / n as f32;
+                let old_tf = g.get_transform();
+                let mut touched_tf = false;
                 for i in 0..n {
                     let idx = if i < half { i } else { n - 1 - i };
                     let v = half_vals[idx];
                     let angle_deg = i as f32 * step_deg - 90.0;
-                    let rad = angle_deg.to_radians();
-                    let (ca, sa) = (rad.cos(), rad.sin());
+                    let (sa, ca) = angle_deg.to_radians().sin_cos();
                     let bh = mh + v * sp;
                     let dist = rr0 + bh * 0.5;
                     let bx = pcx + ca * dist;
                     let by = pcy + sa * dist;
                     let col = if let Some(ref rg) = grad { sample_grad(rg, idx as f32 * inv_h) } else { base_c };
                     let gg = if v > 0.42 { gs } else { 0.0 };
-                    g.rrect_passes(bx, by, bw, bh, angle_deg + 90.0, gg, |draw_one| {
-                        if gg > 0.0 {
-                            for (pad, mul) in [(gg, 0.12), (gg * 0.45, 0.24)] {
-                                draw_one(bw + pad * 2.0, bh + pad * 2.0, brad + pad, C { a: col.a * mul, ..col }, None);
-                            }
+                    let reach = (bw + gg * 2.0).hypot(bh + gg * 2.0) * 0.5 + 1.0;
+                    if g.out(R::new(bx - reach, by - reach, reach * 2.0, reach * 2.0), 1.0) { continue; }
+                    let deg = angle_deg + 90.0;
+                    if g.set_rot_in(&old_tf, bx, by, deg) {
+                        touched_tf = true;
+                    } else if touched_tf {
+                        g.set_transform(&old_tf);
+                        touched_tf = false;
+                    }
+                    if gg > 0.0 {
+                        for (pad, mul) in [(gg, 0.12), (gg * 0.45, 0.24)] {
+                            let (pw, ph) = (bw + pad * 2.0, bh + pad * 2.0);
+                            g.fill_rect_raw(R::new(bx - pw * 0.5, by - ph * 0.5, pw, ph), brad + pad, C { a: col.a * mul, ..col });
                         }
-                        draw_one(bw, bh, brad, col, None);
-                    });
+                    }
+                    g.fill_rect_raw(R::new(bx - bw * 0.5, by - bh * 0.5, bw, bh), brad, col);
                 }
+                if touched_tf { g.set_transform(&old_tf); }
             }
             Op::MGrid([x0, y0, w, h, cols_f, rows_f], peak_p, p, vals, peaks) => {
                 let cols = cols_f.floor() as usize;

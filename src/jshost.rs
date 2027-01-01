@@ -83,14 +83,27 @@ const UI: usize = 3;
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
 fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
+fn write_quoted(o: &mut String, s: &str) {
+    o.push('"');
+    if s.bytes().all(|b| b >= 32 && b != b'"' && b != b'\\') {
+        o.push_str(s);
+    } else {
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                c if (c as u32) < 32 => { use std::fmt::Write as _; let _ = write!(o, "\\u{:04x}", c as u32); }
+                c => o.push(c),
+            }
+        }
+    }
+    o.push('"');
+}
 /// JSON 字符串，带引号
 fn quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c { '"' => o += "\\\"", '\\' => o += "\\\\", '\n' => o += "\\n", c if (c as u32) < 32 => o += &format!("\\u{:04x}", c as u32), c => o.push(c) }
-    }
-    o.push('"');
+    write_quoted(&mut o, s);
     o
 }
 /// 只能是插件文件夹里的文件名：不含路径，也不是 NUL、COM1 这类设备名
@@ -579,7 +592,7 @@ struct Shared {
     grant:Option<crate::plugin::folder::Grant>, last_pick:Option<Instant>,
     web: Option<std::process::Child>,
     slow: u8, elapsed: u64,
-    id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
+    id: String, quoted_id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
     says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
@@ -613,7 +626,18 @@ impl Shared {
 
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
     /// 这一轮说得太多时不收，返回收没收下
-    fn say(&mut self, t: &str, rest: &str) -> bool { let ok = self.says.len() < SAYS; if ok { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } ok }
+    fn say(&mut self, t: &str, rest: &str) -> bool {
+        if self.says.len() >= SAYS { return false; }
+        let mut line = String::with_capacity(16 + t.len() + self.id.len() + rest.len());
+        line.push_str("{\"t\":\"");
+        line.push_str(t);
+        line.push_str("\",\"id\":");
+        if self.quoted_id.is_empty() { write_quoted(&mut line, &self.id); } else { line.push_str(&self.quoted_id); }
+        line.push_str(rest);
+        line.push('}');
+        self.says.push(line);
+        true
+    }
     /// 把存的数据写下去。和磁盘上的一样就不写；last 是插件正在退出，这时数据文件已被删掉（卸载了）就不再写回来
     fn save(&mut self, last: bool) {
         self.save_at = None;
@@ -896,20 +920,43 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         let mut q = q.borrow_mut();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
-        let short = cut(&name, 40);
+        let short: std::borrow::Cow<'_, str> = if name.len() <= 40 || name.chars().nth(40).is_none() {
+            std::borrow::Cow::Borrowed(&name)
+        } else {
+            std::borrow::Cow::Owned(cut(&name, 40))
+        };
         // 主程序收不到的，也不告诉别的插件
         let motion = q.motion;
         if let Some(renderer) = &mut q.renderer {
             // 和旧协议用同样的长度、路径、坐标与指令校验。draw 永远不进主进程的管道。
-            let msg = format!("{{\"t\":\"layer\",\"name\":{},\"v\":{v}}}", quote(&short));
+            let mut msg = String::with_capacity(28 + short.len() + v.len());
+            msg.push_str("{\"t\":\"layer\",\"name\":");
+            write_quoted(&mut msg, &short);
+            msg.push_str(",\"v\":");
+            msg.push_str(&v);
+            msg.push('}');
             if let Some(crate::live::Msg { what: crate::live::What::Layer(mut patch), .. }) = crate::live::parse(&msg) {
                 patch.motion = motion;
                 renderer.submit(patch);
             }
             return Ok(());
         }
-        let source = q.motion.map(|(x, y)| format!(",\"mx\":{x},\"my\":{y}")).unwrap_or_default();
-        if !q.say("layer", &format!(",\"name\":{},\"v\":{v}{source}", quote(&short))) || q.bridge { return Ok(()); }
+        if q.says.len() >= SAYS { return Ok(()); }
+        let mut line = String::with_capacity(48 + q.id.len() + short.len() + v.len());
+        line.push_str("{\"t\":\"layer\",\"id\":");
+        if q.quoted_id.is_empty() { write_quoted(&mut line, &q.id); } else { line.push_str(&q.quoted_id); }
+        line.push_str(",\"name\":");
+        write_quoted(&mut line, &short);
+        line.push_str(",\"v\":");
+        line.push_str(&v);
+        if let Some((x, y)) = motion {
+            use std::fmt::Write as _;
+            let _ = write!(line, ",\"mx\":{x},\"my\":{y}");
+        }
+        line.push('}');
+        q.says.push(line);
+        if q.bridge { return Ok(()); }
+        let short = short.into_owned();
         let mut moved = false;
         {
             let mut map = q.peer_layers.borrow_mut();
@@ -1355,7 +1402,7 @@ impl Host {
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
                 }
-                let s = Shared { renderer,platform,bridge,id: id.into(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                let s = Shared { renderer,platform,bridge,id: id.into(), quoted_id: quote(id), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { self.unload(id); let mut s = Shared { id: id.into(), ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
@@ -1539,7 +1586,11 @@ fn run_host() {
             b.clear();
             if !i.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { break; }
             // 盖掉旧的那条时，它的通知已经在路上了
-            if feed.wait(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim()) == Fed::New && tx.send(Msg::Line).is_err() { return; }
+            let text = match std::str::from_utf8(&b) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(&b),
+            };
+            if feed.wait(text.trim_start_matches('\u{feff}').trim()) == Fed::New && tx.send(Msg::Line).is_err() { return; }
         }
         let _ = tx.send(Msg::End);
     });

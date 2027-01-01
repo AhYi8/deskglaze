@@ -640,15 +640,29 @@ unsafe fn listen() -> Result<()> {
                     }
                 } else if ch == 2 && bits == 32 {
                     let s = p as *const f32;
-                    for i in 0..n as usize {
-                        let l = s.add(i * 2).read_unaligned();
-                        let r = s.add(i * 2 + 1).read_unaligned();
-                        let x = (l + r) * 0.5;
-                        let x = if x.is_finite() { x } else { 0.0 };
-                        if want_b {
-                            if let Some(v) = m.push(x) { put(v); }
+                    let nf = n as usize;
+                    match (want_b, fft.as_mut()) {
+                        (false, Some(fm)) => {
+                            for i in 0..nf {
+                                let x = (s.add(i * 2).read_unaligned() + s.add(i * 2 + 1).read_unaligned()) * 0.5;
+                                fm.push(if x.is_finite() { x } else { 0.0 });
+                            }
                         }
-                        if let Some(fm) = fft.as_mut() { fm.push(x); }
+                        (true, None) => {
+                            for i in 0..nf {
+                                let x = (s.add(i * 2).read_unaligned() + s.add(i * 2 + 1).read_unaligned()) * 0.5;
+                                if let Some(v) = m.push(if x.is_finite() { x } else { 0.0 }) { put(v); }
+                            }
+                        }
+                        (true, Some(fm)) => {
+                            for i in 0..nf {
+                                let x = (s.add(i * 2).read_unaligned() + s.add(i * 2 + 1).read_unaligned()) * 0.5;
+                                let x = if x.is_finite() { x } else { 0.0 };
+                                if let Some(v) = m.push(x) { put(v); }
+                                fm.push(x);
+                            }
+                        }
+                        (false, None) => {}
                     }
                 } else {
                     for i in 0..n as usize {

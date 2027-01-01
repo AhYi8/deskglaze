@@ -89,24 +89,28 @@ const downBands=(src,n)=>{
 const onSpecEvent=d=>{
   if(!d||!Array.isArray(d.bands))return;
   const now=Date.now();
-  const bl=d.bands.length,bands=new Array(bl);
-  for(let i=0;i<bl;i++)bands[i]=d.bands[i]*0.001;
-  let wave=[];
-  if(Array.isArray(d.wave)&&d.wave.length){
-    const wl=d.wave.length;
-    wave=new Array(wl);
-    for(let i=0;i<wl;i++)wave[i]=d.wave[i]*0.001;
-  }
+  const bl=d.bands.length,bands=d.bands;
+  for(let i=0;i<bl;i++)bands[i]*=0.001;
+  const wave=Array.isArray(d.wave)&&d.wave.length?d.wave:[];
+  for(let i=0;i<wave.length;i++)wave[i]*=0.001;
+  const single=specSubs.size===1;
   const deliver=s=>{
     if(bl<s.bands||(!d.silent&&now+2<s.due))return;
     const gap=1000/s.fps;
     s.due=d.silent?0:(s.due+gap<=now?now+gap:s.due+gap);
     try{
-      const result=s.fn({...d,bands:single&&bl<=s.bands?bands:downBands(bands,s.bands),wave:s.wave?(single?wave:wave.slice()):[]});
+      let payload;
+      if(single&&bl<=s.bands){
+        if(!s.wave&&wave.length)d.wave=[];
+        else if(!Array.isArray(d.wave))d.wave=wave;
+        payload=d;
+      }else{
+        payload={...d,bands:downBands(bands,s.bands),wave:s.wave?(single?wave:wave.slice()):[]};
+      }
+      const result=s.fn(payload);
       if(result?.then)Promise.resolve(result).catch(n.fail);
     }catch(e){n.fail(e);}
   };
-  const single=specSubs.size===1;
   if(single){
     deliver(specSubs.values().next().value);
   }else{
