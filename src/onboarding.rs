@@ -515,6 +515,11 @@ impl App {
 }
 
 pub(super) fn reset(o: &mut Opts, key: &'static str) {
+    match key {
+        "alpha" => { o.alpha = super::material_alpha(o.style); return; }
+        "bar_alpha" if o.bar_style != 0 => { o.bar_alpha = super::material_alpha(o.bar_style - 1); return; }
+        _ => {}
+    }
     let mut defaults = Opts::default();
     if let (Some(v), Some(d)) = (o.flag(key), defaults.flag(key)) { *v = *d; }
     if let (Some((v,..)), Some((d,..))) = (o.num(key), defaults.num(key)) { *v = *d; }

@@ -215,6 +215,7 @@ impl Scene {
         }
         let before = self.cfg.render;
         self.cfg.o = layout.opts;
+        self.cfg.custom_font.clone_from(&layout.custom_font);
         self.cfg.tones = layout.tones;
         self.tall = layout.tall;
         self.displays = layout
@@ -644,7 +645,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         icons: Icons::deferred(ctl),
         g: Gfx::new(initial.opts.render)?,
         cfg: crate::config::Config {
-            o: initial.opts,
+            o: initial.opts, custom_font: initial.custom_font.clone(),
             ..Default::default()
         },
         layer_due: false,

@@ -2143,7 +2143,7 @@ impl App {
         let player = media::get(|n| n.app.clone()).unwrap_or_default();
         if self.island.is_some() && self.feat("jobs") {
             let t = tray::TASKS.lock().unwrap();
-            for w in &self.wins { if let Some(k) = t.get(&w.hwnd).filter(|k| k.state != 0 && !self.job_hushed(w, &player)) { v.push(Job { win: w.hwnd, name: self.name_of(w), pct: if k.state == 1 { -1.0 } else { (k.progress as f32 / 65534.0).clamp(0.0, 1.0) }, state: k.state }); } }
+            for w in &self.wins { if let Some(k) = t.get(&w.hwnd).filter(|k| k.has_progress() && !self.job_hushed(w, &player)) { v.push(Job { win: w.hwnd, name: self.name_of(w), pct: if k.state == 1 { -1.0 } else { (k.progress as f32 / 65534.0).clamp(0.0, 1.0) }, state: k.state }); } }
         }
         if v == self.isle.jobs { return; }
         let old = std::mem::replace(&mut self.isle.jobs, v);

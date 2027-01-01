@@ -378,6 +378,8 @@ struct Scene {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Layout {
+    #[serde(default)]
+    custom_font: String,
     screens: Vec<Display>, opts: crate::config::Opts, tones: Option<[(u32, u32); 2]>, dark: bool, tall: i32,
     #[serde(default)]
     game_first: bool,
@@ -435,7 +437,7 @@ pub enum Notice {
 pub(crate) fn test_layout() -> Layout {
     Layout {
         screens: vec![Display { tag:"test".into(), mon:0, rect:[-24000,-24000,-22720,-23280], scale:1., hz:60, full:false }],
-        opts: crate::config::Opts { desk_ink:false, accent_auto:false, ..Default::default() },
+        custom_font: String::new(), opts: crate::config::Opts { desk_ink:false, accent_auto:false, ..Default::default() },
         tones:None, dark:false, tall:0, game_first:false,
     }
 }
@@ -480,7 +482,7 @@ impl App {
                 // 只让渲染进程沿用全屏时的隐藏逻辑，插件的全屏事件仍取真实状态。
                 scale: p.scale, hz: p.hz, full: p.full || crate::display_power::off(),
             }).collect(),
-            opts: self.cfg.o, tones: self.cfg.tones, dark: self.g.dark, tall: self.slot_tall(),
+            custom_font: self.cfg.custom_font.clone(), opts: self.cfg.o, tones: self.cfg.tones, dark: self.g.dark, tall: self.slot_tall(),
             game_first: self.game.game_first,
         };
         self.plugins.live.layout(layout);
