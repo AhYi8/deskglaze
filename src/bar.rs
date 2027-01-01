@@ -71,6 +71,17 @@ impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, 
 /// 不然 125%、175% 缩放下会和最大化的窗口差出一条缝，透出壁纸
 fn plate_h(h: f32, gap: f32, px: i32, s: f32) -> f32 { if gap == 0.0 { px as f32 / s } else { h } }
 
+/// 托盘箭头的透明背景要覆盖 bar_hit 命中的整列像素，避免抗锯齿让边缘穿透。
+fn tray_more_fill(r: R, slide: f32, s: f32) -> R {
+    // 两端都取第一个满足 px / s >= x 的像素，避免浮点误差让 ceil 多进一列。
+    let first = |x: f32| {
+        let px = (x * s).round();
+        if px / s < x { px + 1.0 } else { px }
+    };
+    let (left, right) = (first(r.x), first(r.x + r.w));
+    R::new(left / s, slide, (right - left) / s, r.h)
+}
+
 /// 顶栏自动隐藏的目标值：1.0 收起，0.0 展开
 pub fn bar_hide_to(bar_on: bool, autohide: bool, hide_when: u8, blocked: bool, mouse: bool, busy: bool) -> f32 {
     if bar_on && autohide && (hide_when == 0 || blocked) && !mouse && !busy { 1.0 } else { 0.0 }
@@ -823,7 +834,7 @@ impl App {
             hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line | D::Slot | D::TraySpace)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
             // 分层窗口的全透明像素会穿透鼠标，给托盘箭头的点击区垫一层最小可见度。
             if let Some((r, _)) = hits.iter().find(|(_, hit)| *hit == Hit::More) {
-                g.fill(R::new(r.x, slide, r.w, r.h), 0.0, rgba(0, 0.005));
+                g.fill(tray_more_fill(*r, slide, s), 0.0, rgba(0, 0.005));
             }
             // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
             let mut held = None;
@@ -2113,6 +2124,25 @@ mod tests {
         assert_eq!(indicator_tint(&o, base, true), base);
         o.dock_dot_opacity = 0.0;
         assert_eq!(indicator_tint(&o, base, false).a, 0.0);
+    }
+
+    #[test]
+    fn tray_more_fill_matches_hit_pixels() {
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            // 125% 下 x=13 应覆盖 [17, 47)，175% 下 57 / s 再乘 s 会略大于 57。
+            for x in [13.0, 13.2, 57.0 / s] {
+                let hit = R::new(x, 0.0, 24.0, 30.0);
+                let fill = super::tray_more_fill(hit, -3.0, s);
+                assert_eq!((fill.y, fill.h), (-3.0, hit.h));
+                let left = crate::gfx::snap(fill.x * s);
+                let right = crate::gfx::snap((fill.x + fill.w) * s);
+                assert_eq!((left.fract(), right.fract()), (0.0, 0.0));
+                for px in 0..120 {
+                    let px = px as f32;
+                    assert_eq!((left..right).contains(&px), hit.has(px / s, 0.0), "{s} {x} {px}");
+                }
+            }
+        }
     }
 
     #[test]
