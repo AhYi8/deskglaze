@@ -3206,6 +3206,27 @@ pub fn run() {
                 }
                 with(|a| say(format!("控制中心 {v}：找到={} 内容={:?}", q.is_some(), a.plugins.list.iter().find(|p| p.id == id).and_then(|p| p.ctl.as_ref()).map(|c| (c.text.clone(), c.value.clone(), c.on)))));
             }
+            // 插件收起后，按实际点击区域检查“更多”及其子菜单。
+            "barmore" => {
+                with(|a| {
+                    a.draw_bar();
+                    let r = a.bar.rect(&bar::Hit::PluginOverflow);
+                    let expected = v.parse::<usize>().unwrap();
+                    if expected == 0 { assert_eq!(r.w, 0.); return; }
+                    assert!(r.w > 0.);
+                    let (x, y) = (((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    assert_eq!(a.bar_hit(x, y), Some(bar::Hit::PluginOverflow));
+                    a.bar_down(0, x, y, false);
+                    let popup::Kind::Menu(items) = &a.pop.as_ref().unwrap().kind else { panic!("missing plugin menu") };
+                    assert_eq!(items.len(), expected);
+                    assert!(items.iter().all(|m| matches!(&m.act, popup::Act::PlugSub(sub) if !sub.is_empty())));
+                    a.pop_key(VK_DOWN.0);
+                    a.pop_key(VK_RIGHT.0);
+                    assert!(a.pop.as_ref().unwrap().child.is_some());
+                });
+                pump(300);
+                say(format!("barmore {v} ok"));
+            }
             // 点顶栏上的插件
             "barplug" => {
                 let mut q = None;

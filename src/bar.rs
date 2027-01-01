@@ -93,6 +93,7 @@ pub struct Bar {
     pub sensor: Surface,
     pub(crate) edge: Option<edge::Edge>,
     pub hits: Vec<(R, Hit)>,
+    /// 拥挤时“更多”列出原顺序的全部顶栏插件，包括移到另一侧、只剩图标的插件。
     overflow: Vec<usize>,
     pub hover: Option<Hit>,
     /// 音乐动画的位置
@@ -350,6 +351,26 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: Option<[f32; 3]>) -> [(f32, u
     let (mut le, mut lw) = (0, 0.0);
     while le < w[0].len() && x0 + lw + w[0][le] <= limit { lw += w[0][le]; le += 1; }
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
+}
+
+// 固定模块或托盘也可能超宽。若最后裁切时连插件入口都被挤掉，把它收成
+// 一个省略号，移到有空间的一端，再让托盘按剩余宽度布局。
+fn arrange_bar(zones: &mut [Vec<Piece>; 3], x0: f32, x1: f32, space: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
+    let pos = arrange_tray(zones, x0, x1, space);
+    for (z, &(_, from, to)) in pos.iter().enumerate() {
+        let row = &mut zones[z];
+        if !row[..from].iter().chain(&row[to..]).any(|p| p.hit == Hit::PluginOverflow) { continue; }
+        row.retain(|p| p.hit != Hit::PluginOverflow);
+        let left = space.map_or_else(|| if pos[1].2 > 0 { pos[1].0 - x0 } else { pos[2].0 - x0 }, |s| s[0]);
+        let right = space.map_or((x1 - x0) * 0.75, |s| s[2]);
+        let room = |i: usize, w: f32| w - if zones[i].iter().any(|p| matches!(p.hit, Hit::More | Hit::Tray(..))) { 24. } else { 0. };
+        let (l, r) = (room(0, left), room(2, right));
+        let button = Piece { w: 28., hit: Hit::PluginOverflow, d: D::Glyph(0xE712) };
+        if l >= 28. && (z != 2 || r < 28.) { zones[0].insert(0, button); }
+        else { zones[2].push(button); }
+        return arrange_tray(zones, x0, x1, space);
+    }
+    pos
 }
 
 // 常驻和系统提升的图标可超过自动上限。先按实际宽度布局，若托盘被截断，
@@ -676,18 +697,26 @@ impl App {
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| { let m = crate::config::mod_id(*m); self.stand_in(m).map(|p| vec![p]).unwrap_or_else(|| self.pieces(m, &tray)) }).collect());
         let pad = 8.0 + rad * 0.3;
         self.bar.isle_slot = self.island_slot();
-        let space = island_space(plate.w - 2.0 * pad, self.bar.isle_slot);
-        if let Some(limits @ [_, gap, _]) = space {
+        let available = plate.w - 2.0 * pad;
+        let space = island_space(available, self.bar.isle_slot);
+        if let Some([_, gap, _]) = space {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
+        }
+        self.bar.overflow = adaptive::reserve(&mut zones, available, space, || {
+            let label = t!("bar.plugin.more");
+            Piece { w: self.g.width(label, c.bar_font, c.bar_bold).ceil() + 28.0,
+                hit: Hit::PluginOverflow, d: D::Text(label.into(), c.bar_bold, Al::C) }
+        });
+        if let Some(limits) = space {
             let [l, _, r] = &mut zones;
             balance(l, r, limits, |i| {
                 let l = &self.plugins.list[i].bar;
                 l.compact.is_empty() && l.icon == 0 && l.priority.is_none() && l.box_w == 0.0
             });
         }
-        if c.float_islands { self.expand_module(&mut zones, plate.w - 2.0 * pad, space); }
-        let (compact, overflow) = adaptive::fit(&mut zones, plate.w - 2.0 * pad, space, |i| {
+        if c.float_islands { self.expand_module(&mut zones, available, space); }
+        let compact = if self.bar.overflow.is_empty() { HashMap::new() } else { adaptive::fit(&mut zones, available, space, |i| {
             let p = &self.plugins.list[i];
             let line = &p.bar;
             let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
@@ -696,14 +725,13 @@ impl App {
             };
             let priority = if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
             adaptive::Options { priority, short, icon }
-        });
-        self.bar.overflow = overflow;
+        }) };
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
         let mut slot_right: Option<i32> = None;
         let away = self.away();
-        let pos = arrange_tray(&mut zones, plate.x + pad, plate.x + plate.w - pad, space);
+        let pos = arrange_bar(&mut zones, plate.x + pad, plate.x + plate.w - pad, space);
         let cards = if c.float_islands {
             let cards = floating::plates(&zones, &pos, plate);
             self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur);
@@ -926,6 +954,10 @@ impl App {
                         D::Ime => {
                             let n = c.bar_icon + 1.0;
                             if let Some(b) = self.ime_icon() { g.image(&b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0); }
+                        }
+                        D::Text(s, bold, _) if p.hit == Hit::PluginOverflow => {
+                            g.text(s, R::new(x + 7., y, p.w - 26., bh), f, *bold, Al::C, fg);
+                            g.glyph(0xE70D, R::new(x + p.w - 17., y, 11., bh), 9., fg);
                         }
                         D::Text(s, bold, Al::C) => g.text(s, r, f, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
