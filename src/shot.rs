@@ -3210,16 +3210,36 @@ pub fn run() {
             "barmore" => {
                 with(|a| {
                     a.draw_bar();
-                    let r = a.bar.rect(&bar::Hit::PluginOverflow);
-                    let expected = v.parse::<usize>().unwrap();
+                    let (count, side) = v.split_once('/').unwrap_or((v, "0"));
+                    let z = side.parse::<usize>().unwrap();
+                    let hit = bar::Hit::PluginOverflow(z);
+                    let r = a.bar.rect(&hit);
+                    let expected = count.parse::<usize>().unwrap();
+                    let mid = (a.screen.right - a.screen.left) as f32 / a.scale / 2.;
+                    let mut visible = vec![];
+                    for (rect, target) in &a.bar.hits {
+                        match target {
+                            bar::Hit::Plug(i) => visible.push(&a.plugins.list[*i].id),
+                            bar::Hit::PluginOverflow(s) => assert_eq!(*s, z),
+                            _ => continue,
+                        }
+                        if z == 0 { assert!(rect.x + rect.w <= mid + 0.5); }
+                        if z == 2 { assert!(rect.x >= mid - 0.5); }
+                    }
                     if expected == 0 { assert_eq!(r.w, 0.); return; }
                     assert!(r.w > 0.);
+                    let missing: Vec<_> = a.cfg.plugins.iter().filter(|id| !visible.contains(id)).cloned().collect();
+                    assert_eq!(visible.len() + missing.len(), expected);
+                    say(format!("顶栏可见 {}，收起 {}", visible.len(), missing.len()));
                     let (x, y) = (((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
-                    assert_eq!(a.bar_hit(x, y), Some(bar::Hit::PluginOverflow));
+                    assert_eq!(a.bar_hit(x, y), Some(hit));
                     a.bar_down(0, x, y, false);
                     let popup::Kind::Menu(items) = &a.pop.as_ref().unwrap().kind else { panic!("missing plugin menu") };
-                    assert_eq!(items.len(), expected);
-                    assert!(items.iter().all(|m| matches!(&m.act, popup::Act::PlugSub(sub) if !sub.is_empty())));
+                    assert_eq!(items.len(), missing.len());
+                    for (item, id) in items.iter().zip(missing) {
+                        let popup::Act::PlugSub(sub) = &item.act else { panic!("missing submenu") };
+                        assert!(sub.iter().any(|m| matches!(&m.act, popup::Act::KeepOnBar(k) if *k == id)));
+                    }
                     a.pop_key(VK_DOWN.0);
                     a.pop_key(VK_RIGHT.0);
                     assert!(a.pop.as_ref().unwrap().child.is_some());

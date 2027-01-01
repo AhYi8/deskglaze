@@ -13,39 +13,24 @@ pub(super) enum Mode {
     Icon,
 }
 
-// 按原始宽度判断，避免跨岛搬动、裁短旧插件或压成图标以后，误以为全部放得下。
-fn crowded(w: [f32; 3], width: f32, space: Option<[f32; 3]>) -> [bool; 3] {
+// 右区先布局，中区避开右区，左区再使用剩余空间，与 arrange 的顺序一致。
+// 无岛时，左右插件也各自留在对应半边，组内侧的其它模块可以继续使用空位。
+fn room(row: &[Piece], z: usize, w: [f32; 3], width: f32, space: Option<[f32; 3]>) -> f32 {
     if let Some(limits) = space {
-        return [w[0] > limits[0], false, w[2] > limits[2]];
+        return limits[z];
     }
-    // 中间可以左移，不能右移。右侧最多占整条的四分之三。
-    let right = width * 0.75;
-    let total = w[0] + w[1] + w[2].min(right) > width;
-    let left = total || (w[1] > 0. && w[0] > (width - w[1]) * 0.5);
-    [left, left, total || w[2] > right]
-}
-
-/// 在原插件组的末尾预留一个入口。菜单沿用屏上原有顺序，与压缩优先级无关。
-pub(super) fn reserve(
-    zones: &mut [Vec<Piece>; 3],
-    width: f32,
-    space: Option<[f32; 3]>,
-    button: impl FnOnce() -> Piece,
-) -> Vec<usize> {
-    let tight = crowded(std::array::from_fn(|z| zones[z].iter().map(|p| p.w).sum()), width, space);
-    let Some((z, last)) = (0..3).filter(|&z| tight[z]).find_map(|z| {
-        zones[z].iter().rposition(|p| matches!(p.hit, Hit::Plug(_))).map(|i| (z, i))
-    }) else {
-        return vec![];
-    };
-    let mut ids = vec![];
-    for p in zones.iter().flatten() {
-        if let Hit::Plug(i) = p.hit {
-            if !ids.contains(&i) { ids.push(i); }
+    let right = w[2].min(width * 0.75);
+    let other = |p: &&Piece| !matches!(p.hit, Hit::Plug(_));
+    match z {
+        2 => (width * 0.5 + row.iter().take_while(other).map(|p| p.w).sum::<f32>()).min(width * 0.75),
+        1 => width - right,
+        _ => {
+            let middle = if w[1] > 0. { (width - w[1]) * 0.5 } else {
+                width * 0.5 + row.iter().rev().take_while(other).map(|p| p.w).sum::<f32>()
+            };
+            middle.min(width - right - w[1])
         }
     }
-    zones[z].insert(last + 1, button());
-    ids
 }
 
 pub(super) fn fit(
@@ -53,52 +38,67 @@ pub(super) fn fit(
     width: f32,
     space: Option<[f32; 3]>,
     options: impl Fn(usize) -> Options,
-) -> HashMap<usize, Mode> {
+    button: impl Fn(usize) -> Piece,
+) -> (HashMap<usize, Mode>, [Vec<usize>; 3]) {
     let mut widths: [f32; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).sum());
     let mut modes = HashMap::new();
-    let mut tight = crowded(widths, width, space);
-    if !tight.contains(&true) {
-        return modes;
-    }
-    let mut candidates = Vec::new();
-    for (z, row) in zones.iter().enumerate() {
+    let mut hidden: [Vec<usize>; 3] = Default::default();
+    for z in (0..3).rev() {
+        let row = &mut zones[z];
+        let mut over = widths[z] - room(row, z, widths, width, space);
+        if over <= 0. { continue; }
+        let mut candidates = Vec::new();
         for (j, p) in row.iter().enumerate() {
             if let Hit::Plug(i) = p.hit {
-                candidates.push((z, j, i, options(i)));
+                candidates.push((j, i, options(i)));
             }
         }
-    }
-    candidates.sort_by_key(|x| x.3.priority);
-    'outer: for stage in 0..3 {
-        for &(z, j, i, ref opt) in &candidates {
-            if !tight.contains(&true) {
-                break 'outer;
-            }
-            if !tight[z] {
-                continue;
-            }
-            let p = &mut zones[z][j];
-            let next = match stage {
-                0 if opt.short > 0. && opt.short < p.w => {
+        let Some(&(last, _, _)) = candidates.last() else { continue };
+        // 先收低优先级的，同级从组尾收，保持用户排在前面的项目可见。
+        candidates.sort_by_key(|(j, _, opt)| (opt.priority, std::cmp::Reverse(*j)));
+        let mut more = None;
+        for stage in 0..3 {
+            for &(j, i, ref opt) in &candidates {
+                if over <= 0. { break; }
+                let p = &mut row[j];
+                if p.w == 0. { continue; }
+                let next = if stage == 0 {
+                    if opt.short <= 0. || opt.short >= p.w { continue; }
                     modes.insert(i, Mode::Short);
                     opt.short
-                }
-                1 if opt.icon > 0. && opt.icon < p.w => {
+                } else if stage == 1 && opt.icon > 0. && opt.icon < p.w && (p.w - opt.icon >= over || opt.priority > 100) {
+                    // 边界处只差一点时保留图标，避免把整组文字都挤成图标。
                     modes.insert(i, Mode::Icon);
                     opt.icon
-                }
-                2 => 0.,
-                _ => continue,
-            };
-            widths[z] += next - p.w;
-            p.w = next;
-            tight = crowded(widths, width, space);
+                } else {
+                    if more.is_none() {
+                        let entry = button(z);
+                        over += entry.w;
+                        more = Some(entry);
+                    }
+                    modes.remove(&i);
+                    0.
+                };
+                over -= p.w - next;
+                p.w = next;
+            }
         }
+        if let Some(entry) = more {
+            row.insert(last + 1, entry);
+            // 按原顺序生成菜单。短文字和图标仍可点击，不属于收起项。
+            row.retain(|p| {
+                if let Hit::Plug(i) = p.hit {
+                    if p.w == 0. {
+                        hidden[z].push(i);
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        widths[z] = row.iter().map(|p| p.w).sum();
     }
-    for row in zones {
-        row.retain(|p| p.w > 0. || !matches!(p.hit, Hit::Plug(_)));
-    }
-    modes
+    (modes, hidden)
 }
 
 #[cfg(test)]
@@ -106,53 +106,50 @@ mod tests {
     use super::*;
     use super::super::{arrange_bar, balance, D};
 
-    fn button() -> Piece {
-        Piece { w: 54., hit: Hit::PluginOverflow, d: D::Glyph(0xE712) }
+    fn button(z: usize) -> Piece {
+        Piece { w: 54., hit: Hit::PluginOverflow(z), d: D::Glyph(0xE712) }
+    }
+
+    fn plug(i: usize) -> Piece {
+        Piece { w: 90., hit: Hit::Plug(i), d: D::Plug(i) }
+    }
+
+    fn plain(_: usize) -> Options {
+        Options { priority: 50, short: 0., icon: 0. }
     }
 
     #[test]
-    fn moved_and_clipped_plugins_still_have_their_original_menu() {
-        for right in [360., 160.] {
-            let limits = [360., 80., right];
-            let width = limits.iter().sum();
-            let mut rows = [
-                vec![Piece { w: 90., hit: Hit::App, d: D::Gap }],
-                vec![Piece { w: 80., hit: Hit::Gap, d: D::Gap }],
-                vec![Piece { w: 160., hit: Hit::Clock, d: D::Gap }],
-            ];
-            for i in [7, 5, 9] {
-                rows[0].push(Piece { w: 100., hit: Hit::Plug(i), d: D::Plug(i) });
+    fn overflow_stays_on_its_own_side_even_when_the_other_side_is_empty() {
+        for z in [0, 2] {
+            for space in [None, Some([240., 80., 240.])] {
+                let mut rows: [Vec<Piece>; 3] = Default::default();
+                rows[z] = (0..4).map(plug).collect();
+                if let Some(limits) = space {
+                    rows[1].push(Piece { w: limits[1], hit: Hit::Gap, d: D::Gap });
+                    let [l, _, r] = &mut rows;
+                    balance(l, r, limits, |_| false);
+                }
+                let (_, hidden) = fit(&mut rows, 560., space, plain, button);
+                assert_eq!(hidden[z], [2, 3]);
+                assert_eq!(rows[z].iter().map(|p| &p.hit).collect::<Vec<_>>(),
+                    [&Hit::Plug(0), &Hit::Plug(1), &Hit::PluginOverflow(z)]);
+                assert!(rows[2-z].is_empty() && hidden[2-z].is_empty());
             }
-            assert_eq!(reserve(&mut rows, width, Some(limits), button), [7, 5, 9]);
-            let [l, _, r] = &mut rows;
-            balance(l, r, limits, |_| true);
-            assert_eq!(r.len(), if right == 360. { 2 } else { 1 });
-            let pos = arrange_bar(&mut rows, 0., width, Some(limits));
-            assert_eq!(rows[0][pos[0].2 - 1].hit, Hit::PluginOverflow);
         }
     }
 
     #[test]
-    fn plugin_menu_survives_tray_and_fixed_modules_on_either_side() {
-        for z in [0, 1, 2] {
-            let mut rows: [Vec<Piece>; 3] = Default::default();
-            let row = &mut rows[z];
-            let fixed = Piece { w: 300., hit: Hit::App, d: D::Gap };
-            row.push(Piece { w: 120., hit: Hit::Plug(7), d: D::Plug(7) });
-            row.insert(if z == 2 { 1 } else { 0 }, fixed);
-            for i in 0..16 {
-                rows[2].push(Piece { w: 27., hit: Hit::Tray(1, i), d: D::Tray(i as usize) });
-            }
-            assert_eq!(reserve(&mut rows, 400., None, button), [7]);
-            fit(&mut rows, 400., None, |_| Options { priority: 50, short: 0., icon: 0. });
-            let pos = arrange_bar(&mut rows, 0., 400., None);
-            let shown: Vec<_> = pos.iter().enumerate().flat_map(|(z, &(_, a, b))| {
-                rows[z][a..b].iter().map(|p| &p.hit)
-            }).collect();
-            assert_eq!(shown.iter().filter(|h| ***h == Hit::PluginOverflow).count(), 1);
-            assert!(shown.contains(&&Hit::More));
-        }
+    fn left_and_right_have_independent_menus_in_configured_order() {
+        let mut rows = [vec![plug(3), plug(2), plug(1)], vec![], vec![plug(7), plug(6), plug(5)]];
+        let (_, hidden) = fit(&mut rows, 320., None, |i| Options {
+            priority: if i == 1 { 101 } else { 50 }, ..plain(i)
+        }, button);
+        assert_eq!(hidden, [vec![3, 2], vec![], vec![6, 5]]);
+        assert_eq!(rows[0][0].hit, Hit::Plug(1));
+        assert_eq!(rows[2][0].hit, Hit::Plug(7));
+        for z in [0, 2] { assert_eq!(rows[z][1].hit, Hit::PluginOverflow(z)); }
     }
+
     #[test]
     fn keep_left_plugins_clear_of_the_centred_clock() {
         let p = |w, hit| Piece { w, hit, d: D::Gap };
@@ -161,68 +158,53 @@ mod tests {
             vec![p(60., Hit::Clock)],
             vec![p(60., Hit::Plug(1))],
         ];
-        let m = fit(&mut rows, 400., None, |_| Options {
-            priority: 50,
-            short: 75.,
-            icon: 28.,
-        });
+        let (m, hidden) = fit(&mut rows, 400., None, |_| Options {
+            priority: 50, short: 75., icon: 28.,
+        }, button);
         assert_eq!(m.get(&0), Some(&Mode::Short));
         assert!(!m.contains_key(&1));
+        assert!(hidden.iter().all(Vec::is_empty));
     }
 
     #[test]
-    fn compact_before_hiding_and_respect_order() {
-        for (width, expected) in [
-            (360., None),
-            (330., Some(Mode::Short)),
-            (280., Some(Mode::Short)),
-            (210., Some(Mode::Icon)),
+    fn compact_and_icon_items_never_repeat_in_more() {
+        for (width, expected, ids) in [
+            (540., None, vec![]),
+            (480., Some(Mode::Short), vec![]),
+            (400., Some(Mode::Short), vec![]),
+            (312., Some(Mode::Icon), vec![2]),
+            (264., None, vec![1, 2]),
         ] {
-            let mut rows = [
-                vec![],
-                vec![],
-                (0..3)
-                    .map(|i| Piece {
-                        w: 90.,
-                        hit: Hit::Plug(i),
-                        d: D::Plug(i),
-                    })
-                    .collect(),
-            ];
-            let ids = reserve(&mut rows, width, None, button);
-            let m = fit(&mut rows, width, None, |i| Options {
-                priority: [99, 10, 50][i],
-                short: 50.,
-                icon: 32.,
-            });
-            assert_eq!(m.get(&1).copied(), expected);
-            assert_eq!(rows[2].len(), if expected.is_some() { 4 } else { 3 });
-            if expected.is_some() {
-                assert_eq!(ids, [0, 1, 2]);
-                assert_eq!(rows[2].last().unwrap().hit, Hit::PluginOverflow);
-            } else {
-                assert!(ids.is_empty());
+            let mut rows = [vec![plug(0), plug(1), plug(2)], vec![], vec![]];
+            let (m, hidden) = fit(&mut rows, width, None, |i| Options {
+                priority: if i == 0 { 101 } else { 50 }, short: 70., icon: 32.,
+            }, button);
+            assert_eq!(m.get(&1).copied(), expected, "width={width}");
+            assert_eq!(hidden[0], ids);
+            assert_eq!(rows[0].iter().any(|p| matches!(p.hit, Hit::PluginOverflow(_))), !ids.is_empty());
+            for i in 0..3 {
+                assert_ne!(ids.contains(&i), rows[0].iter().any(|p| p.hit == Hit::Plug(i)));
             }
         }
-        let mut rows = [
-            vec![],
-            vec![],
-            (0..3)
-                .map(|i| Piece {
-                    w: 90.,
-                    hit: Hit::Plug(i),
-                    d: D::Plug(i),
-                })
-                .collect(),
-        ];
-        assert_eq!(reserve(&mut rows, 200., None, button), [0, 1, 2]);
-        fit(&mut rows, 200., None, |i| Options {
-            priority: [101, 10, 50][i],
-            short: 0.,
-            icon: 0.,
-        });
-        assert_eq!(rows[2].len(), 2);
-        assert_eq!(rows[2][0].hit, Hit::Plug(0));
-        assert_eq!(rows[2][1].hit, Hit::PluginOverflow);
+    }
+
+    #[test]
+    fn plugin_menu_survives_tray_and_fixed_modules_on_either_side() {
+        for z in [0, 1, 2] {
+            let mut rows: [Vec<Piece>; 3] = Default::default();
+            let row = &mut rows[z];
+            row.push(plug(7));
+            row.insert(if z == 2 { 1 } else { 0 }, Piece { w: 320., hit: Hit::App, d: D::Gap });
+            for i in 0..16 {
+                rows[2].push(Piece { w: 27., hit: Hit::Tray(1, i), d: D::Tray(i as usize) });
+            }
+            let (_, hidden) = fit(&mut rows, 400., None, plain, button);
+            assert_eq!(hidden[z], [7]);
+            let pos = arrange_bar(&mut rows, 0., 400., None);
+            let (_, a, b) = pos[z];
+            assert!(rows[z][a..b].iter().any(|p| p.hit == Hit::PluginOverflow(z)));
+            let (_, a, b) = pos[2];
+            assert!(rows[2][a..b].iter().any(|p| p.hit == Hit::More));
+        }
     }
 }

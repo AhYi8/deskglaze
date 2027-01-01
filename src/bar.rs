@@ -15,13 +15,13 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, PluginOverflow, ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, PluginOverflow(usize), ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 impl Hit {
     /// 告诉插件这一块是什么；空着的地方不说
     pub fn kind(&self) -> Option<&'static str> {
         Some(match self {
-            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More | Hit::PluginOverflow => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
+            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More | Hit::PluginOverflow(_) => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
             Hit::Desk => "desktop", Hit::Control => "control", Hit::Clock => "clock", Hit::Bell => "bell", Hit::Plug(_) => "plugin", Hit::Start => "start", Hit::Task(_) | Hit::Win(_) => "app", Hit::Gap => return None,
         })
     }
@@ -93,8 +93,8 @@ pub struct Bar {
     pub sensor: Surface,
     pub(crate) edge: Option<edge::Edge>,
     pub hits: Vec<(R, Hit)>,
-    /// 拥挤时“更多”列出原顺序的全部顶栏插件，包括移到另一侧、只剩图标的插件。
-    overflow: Vec<usize>,
+    /// 各区按原顺序收起的插件。
+    overflow: [Vec<usize>; 3],
     pub hover: Option<Hit>,
     /// 音乐动画的位置
     pub eq: Option<R>,
@@ -151,7 +151,7 @@ impl Bar {
         Ok(Bar {
             edge: None,
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
+            surf, sensor, hits: vec![], overflow: Default::default(), hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -232,7 +232,7 @@ fn name(h: &Hit) -> String { format!("{h:?}") }
 pub enum Part { Clock, Plugins, Tray }
 impl Part {
     fn has(self, h: &Hit) -> bool {
-        match self { Part::Clock => *h == Hit::Clock, Part::Plugins => matches!(h, Hit::Plug(_) | Hit::PluginOverflow), Part::Tray => matches!(h, Hit::Tray(..) | Hit::More) }
+        match self { Part::Clock => *h == Hit::Clock, Part::Plugins => matches!(h, Hit::Plug(_) | Hit::PluginOverflow(_)), Part::Tray => matches!(h, Hit::Tray(..) | Hit::More) }
     }
 }
 /// 上次画完时顶栏的样子。除了各块的内容，别的都一样才能只补一部分
@@ -301,30 +301,19 @@ fn island_space(width: f32, (gap, shift): (f32, f32)) -> Option<[f32; 3]> {
     (end > left).then_some([left, end - left, width - end])
 }
 
-/// 一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
-/// 托盘、时钟等留在原位，不拆散
-fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, [left, _, right]: [f32; 3], legacy: impl Fn(usize) -> bool) {
+/// 灵动岛两侧独立布局。只在固定模块本身已经挤满时收起应用菜单，插件留在原区。
+fn balance(l: &mut Vec<Piece>, r: &mut [Piece], [left, _, right]: [f32; 3], legacy: impl Fn(usize) -> bool) {
     let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
-    let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
-    let movable = |p: &Piece| plug(p) || matches!(p.d, D::Slot);
     let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::Edit | Hit::Window);
-    if sum(r) > right {
-        // 菜单可以让位，算空间时不计
-        let mut room = left - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
-        let mut i = 0;
-        while i < r.len() && sum(r) > right {
-            if movable(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
-        }
-    } else {
-        for i in (0..l.len()).rev() {
-            if sum(l) <= left { break; }
-            if movable(&l[i]) && sum(r) + l[i].w <= right { r.insert(0, l.remove(i)); }
-        }
+    let mut fixed: f32 = l.iter().filter(|p| !matches!(p.hit, Hit::Plug(_))).map(|p| p.w).sum();
+    if l.iter().any(|p| matches!(p.hit, Hit::Plug(_))) { fixed += 28.; }
+    while fixed > left {
+        let Some(i) = l.iter().rposition(menu) else { break };
+        fixed -= l.remove(i).w;
     }
-    while sum(l) > left { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
     // 只有未声明紧凑文字、也没有图标的旧插件才截短文字。其余由 adaptive 按优先级处理。
     let clip = |p: &Piece| matches!(p.hit, Hit::Plug(i) if legacy(i));
-    for (v, limit) in [(l, left), (r, right)] {
+    for (v, limit) in [(l.as_mut_slice(), left), (r, right)] {
         const MIN: f32 = 72.0;
         let (over, slack) = (sum(v) - limit, v.iter().filter(|p| clip(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
         if over <= 0.0 || slack <= 0.0 { continue; }
@@ -353,24 +342,24 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: Option<[f32; 3]>) -> [(f32, u
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
 }
 
-// 固定模块或托盘也可能超宽。若最后裁切时连插件入口都被挤掉，把它收成
-// 一个省略号，移到有空间的一端，再让托盘按剩余宽度布局。
+// 固定模块或托盘超宽时，省略号也留在原区，从本区优先保留的一端腾出位置。
 fn arrange_bar(zones: &mut [Vec<Piece>; 3], x0: f32, x1: f32, space: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
     let pos = arrange_tray(zones, x0, x1, space);
-    for (z, &(_, from, to)) in pos.iter().enumerate() {
+    let mut changed = false;
+    for (z, &(start, from, to)) in pos.iter().enumerate() {
         let row = &mut zones[z];
-        if !row[..from].iter().chain(&row[to..]).any(|p| p.hit == Hit::PluginOverflow) { continue; }
-        row.retain(|p| p.hit != Hit::PluginOverflow);
-        let left = space.map_or_else(|| if pos[1].2 > 0 { pos[1].0 - x0 } else { pos[2].0 - x0 }, |s| s[0]);
-        let right = space.map_or((x1 - x0) * 0.75, |s| s[2]);
-        let room = |i: usize, w: f32| w - if zones[i].iter().any(|p| matches!(p.hit, Hit::More | Hit::Tray(..))) { 24. } else { 0. };
-        let (l, r) = (room(0, left), room(2, right));
-        let button = Piece { w: 28., hit: Hit::PluginOverflow, d: D::Glyph(0xE712) };
-        if l >= 28. && (z != 2 || r < 28.) { zones[0].insert(0, button); }
-        else { zones[2].push(button); }
-        return arrange_tray(zones, x0, x1, space);
+        let Some(i) = row.iter().position(|p| p.hit == Hit::PluginOverflow(z)) else { continue };
+        if (from..to).contains(&i) {
+            let x = start + row[from..i].iter().map(|p| p.w).sum::<f32>();
+            let mid = (x0 + x1) * 0.5;
+            if space.is_some() || z == 1 || (z == 0 && x + row[i].w <= mid) || (z == 2 && x >= mid) { continue; }
+        }
+        row.remove(i);
+        let button = Piece { w: 28., hit: Hit::PluginOverflow(z), d: D::Glyph(0xE712) };
+        if z == 2 { row.push(button); } else { row.insert(0, button); }
+        changed = true;
     }
-    pos
+    if changed { arrange_tray(zones, x0, x1, space) } else { pos }
 }
 
 // 常驻和系统提升的图标可超过自动上限。先按实际宽度布局，若托盘被截断，
@@ -703,11 +692,6 @@ impl App {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
         }
-        self.bar.overflow = adaptive::reserve(&mut zones, available, space, || {
-            let label = t!("bar.plugin.more");
-            Piece { w: self.g.width(label, c.bar_font, c.bar_bold).ceil() + 28.0,
-                hit: Hit::PluginOverflow, d: D::Text(label.into(), c.bar_bold, Al::C) }
-        });
         if let Some(limits) = space {
             let [l, _, r] = &mut zones;
             balance(l, r, limits, |i| {
@@ -716,7 +700,7 @@ impl App {
             });
         }
         if c.float_islands { self.expand_module(&mut zones, available, space); }
-        let compact = if self.bar.overflow.is_empty() { HashMap::new() } else { adaptive::fit(&mut zones, available, space, |i| {
+        let (compact, overflow) = adaptive::fit(&mut zones, available, space, |i| {
             let p = &self.plugins.list[i];
             let line = &p.bar;
             let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
@@ -725,7 +709,12 @@ impl App {
             };
             let priority = if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
             adaptive::Options { priority, short, icon }
-        }) };
+        }, |z| {
+            let label = t!("bar.plugin.more");
+            Piece { w: self.g.width(label, c.bar_font, c.bar_bold).ceil() + 28.0,
+                hit: Hit::PluginOverflow(z), d: D::Text(label.into(), c.bar_bold, Al::C) }
+        });
+        self.bar.overflow = overflow;
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
@@ -955,7 +944,7 @@ impl App {
                             let n = c.bar_icon + 1.0;
                             if let Some(b) = self.ime_icon() { g.image(&b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0); }
                         }
-                        D::Text(s, bold, _) if p.hit == Hit::PluginOverflow => {
+                        D::Text(s, bold, _) if matches!(p.hit, Hit::PluginOverflow(_)) => {
                             g.text(s, R::new(x + 7., y, p.w - 26., bh), f, *bold, Al::C, fg);
                             g.glyph(0xE70D, R::new(x + p.w - 17., y, 11., bh), 9., fg);
                         }
@@ -1279,8 +1268,8 @@ impl App {
             Hit::Edit => self.toggle(Kind::Menu(edit_menu()), At::Below(r.x)),
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
-            Hit::PluginOverflow => {
-                let menu = self.bar.overflow.iter().filter_map(|&i| {
+            Hit::PluginOverflow(z) => {
+                let menu = self.bar.overflow[z].iter().filter_map(|&i| {
                     let p = self.plugins.list.get(i)?;
                     let label = if p.bar.text.is_empty() { p.name.clone() } else { format!("{}   {}", p.name, p.bar.text) };
                     let mut menu = self.plugin_menu(i);
@@ -1945,24 +1934,24 @@ mod tests {
         };
         // 放得下：原样
         assert!(run(vec![p(50.0, Hit::Logo)], vec![p(100.0, Hit::Plug(0)), p(80.0, Hit::Clock)]) == [vec![(50, Hit::Logo)], vec![(100, Hit::Plug(0)), (80, Hit::Clock)]]);
-        // 右侧放不下：只挪插件，够了就停；托盘和时钟不动
-        assert!(run(vec![p(50.0, Hit::Logo)], vec![p(200.0, Hit::More), p(80.0, Hit::Clock), p(100.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))])
-            == [vec![(50, Hit::Logo), (100, Hit::Plug(0))], vec![(200, Hit::More), (80, Hit::Clock), (100, Hit::Plug(1))]]);
-        // 左侧菜单太长：给挪过来的插件让位
-        assert!(run(vec![p(50.0, Hit::Logo), p(150.0, Hit::Native(0)), p(150.0, Hit::Native(1))], vec![p(100.0, Hit::Plug(0)), p(350.0, Hit::Clock)])
-            == [vec![(50, Hit::Logo), (150, Hit::Native(0)), (100, Hit::Plug(0))], vec![(350, Hit::Clock)]]);
-        // 插件放在左侧时反过来挪
-        assert!(run(vec![p(350.0, Hit::App), p(100.0, Hit::Plug(0))], vec![p(100.0, Hit::Clock)]) == [vec![(350, Hit::App)], vec![(100, Hit::Plug(0)), (100, Hit::Clock)]]);
+        // 即使对面有空位，插件也留在原区；左侧菜单不为右侧插件让位。
+        let v = run(vec![p(50., Hit::Logo), p(150., Hit::Native(0)), p(150., Hit::Native(1))],
+            vec![p(100., Hit::Plug(0)), p(350., Hit::Clock)]);
+        assert_eq!(v[0], [(50, Hit::Logo), (150, Hit::Native(0)), (150, Hit::Native(1))]);
+        assert_eq!(v[1], [(72, Hit::Plug(0)), (350, Hit::Clock)]);
+        assert_eq!(run(vec![p(350., Hit::App), p(100., Hit::Plug(0))], vec![p(100., Hit::Clock)]),
+            [vec![(350, Hit::App), (72, Hit::Plug(0))], vec![(100, Hit::Clock)]]);
         // 两边都满：压短文字，一个也不少
         let v = run(vec![p(350.0, Hit::App)], vec![p(200.0, Hit::Clock), p(200.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))]);
         assert_eq!((v[0].len(), v[1].len()), (1, 3));
         assert!(v[1].iter().map(|p| p.0).sum::<i32>() <= 400);
-        // 声明式插槽：右侧放不下时可挪到左侧，但不被文字压缩逻辑压窄
+        // 声明式插槽也不跨区、不压缩
         let mut l = vec![p(80.0, Hit::Logo)];
         let mut r = vec![Piece { w: 260.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
         balance(&mut l, &mut r, [400., 200., 400.], |_| true);
-        assert_eq!(l.iter().map(|p| (p.w.round() as i32, matches!(p.d, D::Slot))).collect::<Vec<_>>(), vec![(80, false), (260, true)]);
-        assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![220]);
+        assert_eq!(l.len(), 1);
+        assert!(matches!(r[0].d, D::Slot));
+        assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![260, 220]);
         let mut l = vec![p(250.0, Hit::App)];
         let mut r = vec![Piece { w: 240.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
         balance(&mut l, &mut r, [400., 200., 400.], |_| true);
