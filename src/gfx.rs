@@ -304,6 +304,14 @@ impl Gpu {
         }
         Ok(std::cell::RefMut::map(p, |p| p.as_mut().unwrap()))
     }
+    /// 大屏 Dock 首次唤醒只为实际像素分配读回纹理。只初始化已空的槽，
+    /// 不缩放绘制目标、不替换仍可用的纹理，也不改变 2K 的保留策略。
+    fn cold_back(&self, w: u32, h: u32) {
+        let c = self.canvas(w, h, true);
+        if c.back.borrow().is_none() && c.back_room.get().at == (0, 0) {
+            c.back_room.set(Room { at: (w, h), ..Default::default() });
+        }
+    }
     /// 读回用的，至少 w×h；真要读回时才建
     unsafe fn back(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
         self.quiet_since.set(None);
@@ -319,14 +327,13 @@ impl Gpu {
         Ok(t)
     }
     /// 在有界的复制期间共享设备，离开后才可写入插件管道。
-    fn readback<D, T>(&self, pad: &Pad, w: u32, h: u32, prepare: impl FnOnce() -> D, copy: impl FnOnce(&Readback<'_>, D) -> T) -> Result<T> {
+    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
         unsafe {
             self.last_panel.set(None);
             let back = self.back(w, h)?;
             let _guard = graphics_lock();
             self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
-            let dest = prepare();
-            self.mapped(&back, w, h, 0, |data| copy(data, dest))
+            self.mapped(&back, w, h, 0, copy)
         }
     }
 
@@ -1247,7 +1254,7 @@ impl Gfx {
                 u.dc.SetTarget(None);
                 result?;
             }
-            u.readback(&pad, w, h, || (), |data, ()| {
+            u.readback(&pad, w, h, |data| {
                 if rows { u.last_panel.set(Some((ticket, w, h))); }
                 crate::live::render::Reply::capture(ticket, w, h, rows, data.contiguous(), |y| data.row(y))
             })
@@ -1797,7 +1804,7 @@ pub struct Surface {
     stock: HGDIOBJ,
     /// 调整尺寸时可能还握着旧位图，不能只看句柄判断新画布已就绪。
     dib_failed: bool,
-    /// 只在大屏 Dock 空闲回收位图后，下一次整帧读回前预触新位图。
+    /// 大屏 Dock 空闲回收后，第一次完整读回不再预留连续调节尺寸的余量。
     cold_dib: std::cell::Cell<bool>,
     pub x: i32,
     pub y: i32,
@@ -2711,7 +2718,7 @@ impl Surface {
             if let Some(u) = &g.gpu {
                 u.dc.SetTarget(None);
                 if let Err(e) = &done { g.lost(e); return false; }
-                if pad.is_none() {
+                let Some(p) = pad else {
                     let result = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| {
                         let _guard = graphics_lock();
                         if let DrawMode::Overlay(busy) = mode {
@@ -2726,44 +2733,22 @@ impl Surface {
                     #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
                     if reveal && !self.shown.get() { self.show(true); }
                     return true;
-                }
+                };
+                if self.cold_dib.take() && part.is_none() { u.cold_back(pw, ph); }
+                // 读回这一块，写进窗口的位图
+                let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
+                let ok = u.readback(&p, pw, ph, |data| self.bits(|to, _| {
+                    for y in 0..ph as usize {
+                        to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
+                    }
+                }));
+                if !ok.inspect_err(|e| g.lost(e)).unwrap_or(false) { return false; }
             } else if let Err(e) = &done {
                 g.lost(e);
                 return false;
             }
-            // 位图只取一次。读回完成并放开设备锁、画布借用后，才把它交给像素回调。
-            #[cfg(feature = "shot")] let mut lap = lap;
-            let mut ready = false;
-            self.bits(|to, size| {
-                if let (Some(u), Some(p)) = (&g.gpu, pad) {
-                    let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
-                    let cold = self.cold_dib.take() && part.is_none() && to.len() >= 1 << 20;
-                    let dest = &mut *to;
-                    let result = u.readback(&p, pw, ph, move || {
-                        if cold {
-                            // 先提交复制，让新 DIB 的首次缺页与 GPU 工作重叠。随后整帧覆盖。
-                            u.ctx.Flush();
-                            for byte in dest.iter_mut().step_by(4096) { std::ptr::write_volatile(byte, 0); }
-                        }
-                        dest
-                    }, |data, dest| {
-                        if x0 == 0 && pw as usize == w {
-                            if let Some(src) = data.contiguous() {
-                                dest[y0 * n..][..src.len()].copy_from_slice(src);
-                                return;
-                            }
-                        }
-                        for y in 0..ph as usize {
-                            dest[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
-                        }
-                    });
-                    if let Err(e) = result { g.lost(&e); return; }
-                }
-                #[cfg(feature = "shot")] { lap = crate::shot::lap(8, lap); }
-                then(t, to, size);
-                ready = true;
-            });
-            if !ready { return false; }
+            #[cfg(feature = "shot")] let lap = crate::shot::lap(8, lap);
+            if !self.bits(|px, size| then(t, px, size)) { return false; }
             #[cfg(feature = "shot")] let lap = crate::shot::lap(2, lap);
             // 也只把这一块交给系统
             let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
@@ -3480,6 +3465,28 @@ mod tests {
         assert!(!u.slim());
         assert!(u.canvases[1].pad.borrow().is_none() && u.canvases[1].back.borrow().is_none());
     }
+    #[test]
+    fn cold_dock_readback_only_seeds_an_empty_staging_texture() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let gpu = g.gpu.as_ref().unwrap();
+        let dims = (2546, 286);
+        let room = gpu.canvas(dims.0, dims.1, true);
+        assert!(Room::area(Room::up(dims)) > Room::area(dims));
+        gpu.cold_back(dims.0, dims.1);
+        assert_eq!(room.back_room.get().at, dims);
+        assert!(room.back.borrow().is_none() && room.pad.borrow().is_none());
+        unsafe {
+            let tex = gpu.back(dims.0, dims.1).unwrap();
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut d);
+            assert_eq!((d.Width, d.Height), dims);
+            gpu.cold_back(2480, 284);
+            assert_eq!(gpu.back(2480, 284).unwrap().as_raw(), tex.as_raw());
+            let bigger = gpu.back(2546, 295).unwrap();
+            assert_ne!(bigger.as_raw(), tex.as_raw());
+        }
+    }
+
     #[test]
     fn high_dpi_strip_resize_is_bucketed() {
         let mut room = Room::default();
