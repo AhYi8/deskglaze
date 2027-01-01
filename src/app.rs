@@ -2034,6 +2034,8 @@ impl App {
         if changed || self.dock.items.is_empty() { self.sync_dock(); } else { self.sync_tray_dock(); }
         self.check_icons();
         self.busy_tick();
+        // 窗口退到托盘时句柄可能仍有效，首次进度也可能早于窗口枚举。
+        if changed && self.island.is_some() && self.feat("jobs") { self.isle_progress(); }
         if let Some(h) = focus_new { tasks::activate(h); }
         // 只在看得见的内容变化时重绘（有些应用的标题每秒变很多次）
         let mut names = String::new();
@@ -3171,6 +3173,14 @@ impl App {
                 self.dock_left();
             }
         }
+        if let Some(p @ Popup { kind: Kind::Folder(folder), .. }) = &self.pop {
+            let anchor = dock_pt.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| self.dock.items[i].key == folder.key);
+            if !anchor {
+                // 窗口透明边缘也算过渡区，穿过阴影后可能收不到第二次离开消息。
+                if p.grip.is_some() || p.under_cursor() { self.timer(T_LEAVE, 220); } else { self.close_pop(); }
+            }
+            return;
+        }
         let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
         let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
         if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) && !over { self.close_pop(); }
@@ -3530,7 +3540,7 @@ impl App {
                 // 图标陆续到达，攒一批再重绘整个面板
                 if (apps || other && !(self.pack.is_empty() && self.arts.is_empty())) && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }
-                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher | Kind::Control, .. })) { a.pop_soon(); }); }
+                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Folder(_) | Kind::Switcher | Kind::Control, .. })) { a.pop_soon(); }); }
             }
             NOTE_USAGE => {
                 // 首次预读还没赶上面板时补画一次。后续刷新留到下次打开，避免改动鼠标下的排序。
@@ -3678,6 +3688,10 @@ impl App {
                 fx::helper_back();
                 self.draw_prefs();
             }
+            NOTE_FOLDER => self.on_pop(|a| if let Some(Popup { kind: Kind::Folder(f), .. }) = &mut a.pop {
+                f.loaded();
+                a.pop_soon();
+            }),
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v {
@@ -3688,6 +3702,8 @@ impl App {
                         self.cfg.custom_font = f;
                         self.cfg.font = 5;
                         self.apply(&old);
+                    } else if k == crate::helper::DOCK {
+                        self.pin_paths(f.lines().filter(|path| crate::dock::can_pin(path)));
                     } else if k == crate::helper::APPS {
                         let old = self.cfg.clone();
                         for path in f.lines() {

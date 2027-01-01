@@ -85,6 +85,7 @@ pub const MANAGER: &str = "#pick-task-manager";
 pub const PLAYER: &str = "#pick-idle-player";
 pub const FONT: &str = "#pick-font";
 pub const APPS: &str = "#pick-custom-apps";
+pub const DOCK: &str = "#pick-dock";
 
 pub fn pick_font(current: &str) {
     use windows::Win32::Graphics::Gdi::LOGFONTW;
@@ -147,8 +148,8 @@ pub fn pick_backup(save: bool) {
         print!("{}", String::from_utf16_lossy(&b[..n]));
     }
 }
-/// 选择要放进分组的文件或文件夹，可以多选；每行输出一个
-pub fn pick_many(dir: bool, apps: bool) {
+/// 选择要放进分组、应用面板或 Dock 的项目，可以多选，每行输出一个。
+pub fn pick_many(kind: &str) {
     use windows::core::HSTRING;
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
@@ -158,13 +159,19 @@ pub fn pick_many(dir: bool, apps: bool) {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
             // 选中快捷方式时要它本身，不要它指向的文件
             let o = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_NODEREFERENCELINKS;
-            d.SetOptions(if dir { o | FOS_PICKFOLDERS } else { o })?;
-            if apps {
+            d.SetOptions(if matches!(kind, "folder" | "dock-folders") { o | FOS_PICKFOLDERS } else { o })?;
+            if matches!(kind, "custom-apps" | "dock-apps") {
                 use windows::core::w;
                 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("*.exe, *.lnk"), pszSpec: w!("*.exe;*.lnk") }])?;
+                let spec = if kind == "dock-apps" { w!("*.exe;*.lnk;*.url") } else { w!("*.exe;*.lnk") };
+                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: spec, pszSpec: spec }])?;
             }
-            d.SetTitle(&HSTRING::from(if apps { t!("set.apps.add") } else { t!("group.pick") }))?;
+            let title = match kind {
+                "custom-apps" | "dock-apps" => t!("set.apps.add"),
+                "dock-folders" => t!("group.folders"),
+                _ => t!("group.pick"),
+            };
+            d.SetTitle(&HSTRING::from(title))?;
             d.Show(None)?;
             let v = d.GetResults()?;
             (0..v.GetCount()?).map(|i| { let p = v.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?; let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); Ok(s) }).collect()
