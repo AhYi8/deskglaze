@@ -358,6 +358,7 @@ fn tall(slots: bool, bar: f32, scale: f32) -> i32 { if slots { (bar * scale).cei
 fn rect(x: f32, y: f32, w: f32, h: f32) -> String { format!("\"x\":{x:.0},\"y\":{y:.0},\"w\":{w:.0},\"h\":{h:.0}") }
 
 // 贴着底板运动的图层需要保留缩放后的亚像素坐标。
+#[cfg(test)]
 fn dock_plate(x: f32, y: f32, plate: Option<(R, f32)>) -> String {
     let Some((r, radius)) = plate else { return String::new() };
     format!(",\"plate\":{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"radius\":{radius:.2}}}", x + r.x, y + r.y, r.w, r.h)

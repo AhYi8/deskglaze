@@ -123,10 +123,44 @@ fn ink_alpha(s: &str) -> Option<(Ink, f32)> {
     }
 }
 
+fn fast_f32(s: &str) -> Option<f32> {
+    let b = s.as_bytes();
+    if b.is_empty() { return None; }
+    let (neg, mut i) = if b[0] == b'-' { (true, 1) } else { (false, 0) };
+    if i >= b.len() { return None; }
+    let mut int_part = 0u64;
+    let mut digits = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        digits += 1;
+        if digits > 9 { return s.parse::<f32>().ok(); }
+        int_part = int_part * 10 + (b[i] - b'0') as u64;
+        i += 1;
+    }
+    let mut frac_part = 0u64;
+    let mut flen = 0usize;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            digits += 1;
+            if digits > 9 || flen >= 7 { return s.parse::<f32>().ok(); }
+            frac_part = frac_part * 10 + (b[i] - b'0') as u64;
+            flen += 1;
+            i += 1;
+        }
+    }
+    if i != b.len() || digits == 0 { return s.parse::<f32>().ok(); }
+    const POW10: [f64; 8] = [1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7];
+    let v = (int_part as f64 + frac_part as f64 * POW10[flen]) as f32;
+    Some(if neg { -v } else { v })
+}
+
 fn paint(s: &str) -> Option<Paint> {
+    if s.as_bytes().first() == Some(&b'#') && matches!(s.len(), 7 | 9) {
+        return ink(s).map(|c| Paint::Solid(c, 1.0));
+    }
     if let Some(inner) = s.strip_prefix("g(").and_then(|t| t.strip_suffix(')')) {
         let mut parts = inner.split(',');
-        let deg = parts.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?.rem_euclid(360.0);
+        let deg = fast_f32(parts.next()?).filter(|n| n.is_finite())?.rem_euclid(360.0);
         let mut colors = [(Ink::Fg, 1.0f32); 4];
         let mut len = 0usize;
         for p in parts {
@@ -154,8 +188,8 @@ pub(crate) fn op(s: &str) -> Option<Op> {
         r = rest;
         (!token.is_empty()).then_some(token)
     };
-    fn num(s: Option<&str>) -> Option<f32> { s?.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(-4000.0, 4000.0)) }
-    fn glow_of(s: Option<&str>) -> f32 { s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 24.0)).unwrap_or(0.0) }
+    fn num(s: Option<&str>) -> Option<f32> { fast_f32(s?).filter(|n| n.is_finite()).map(|n| n.clamp(-4000.0, 4000.0)) }
+    fn glow_of(s: Option<&str>) -> f32 { s.and_then(fast_f32).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 24.0)).unwrap_or(0.0) }
     macro_rules! nums { ($n:expr) => {{ let mut a = [0f32; $n]; for x in &mut a { *x = num(word())?; } a }} }
     Some(match word()? {
         "rect" => {
@@ -851,5 +885,38 @@ mod tests {
         assert!(parse("mgrid 0 0 480 112 2 8 #FF2E97 #38D3F5 AA __AA").is_empty());
         assert!(matches!(&parse("curveu 2.6 0 8 60 48 0.92 6 g(0,#FF2E97,#38D3F5) none 1 AA__")[..], [Op::CurveU(_, _, None, v)] if (v[0] + 1.0).abs() < 1e-4 && (v[1] - 1.0).abs() < 1e-4));
         assert!(parse("bars m 6 66 1900 1.8 5.6 52 37 3 0 0.5 #FFFFFF AAA").is_empty());
+    }
+    #[test]
+    fn fast_f32_matches_std_parse() {
+        for s in ["0", "-0", "0.0", "123.4", "-45.678", "1920", "0.0001", "99999.999", "1e-5", "1234567890", "NaN", "inf", "", "-", ".", "12."] {
+            let a = fast_f32(s);
+            let b = s.parse::<f32>().ok();
+            match (a, b) {
+                (Some(x), Some(y)) if (x.is_nan() && y.is_nan()) || x == y => {}
+                (Some(x), Some(y)) => assert!((x - y).abs() <= 1e-5 * y.abs().max(1.0), "{s}: fast={x} std={y}"),
+                (None, None) => {}
+                _ => panic!("{s}: fast={a:?} std={b:?}"),
+            }
+        }
+    }
+    #[test]
+    #[ignore = "性能基准：测量典型 dock-beats 340 指令帧的 canvas::parse 吞吐"]
+    fn parse_dock_beats_bench() {
+        let cmds: Vec<String> = (0..340).map(|i| {
+            if i % 5 == 0 {
+                format!("circle {:.1} {:.1} 2.4 #70F6FF39", 10.0 + i as f32 * 3.5, 42.0 + (i % 17) as f32)
+            } else {
+                format!("rect {:.1} {:.1} 4.2 {:.1} 2.1 #FFA7CF", 8.0 + i as f32 * 3.5, 22.0 + (i % 9) as f32, 6.0 + (i % 35) as f32)
+            }
+        }).collect();
+        let joined = cmds.join(";");
+        let n = 2000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            sink = sink.wrapping_add(parse(&joined).len());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("CANVAS_BEATS_PARSE n={n} bytes={} ops=340 avg_us={us:.2} sink={sink}", joined.len());
     }
 }

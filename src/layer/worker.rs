@@ -85,7 +85,45 @@ impl Drop for Renderer {
         self.mail.wake();
     }
 }
+fn push_patch(q: &mut Pending, mut p: Put) -> bool {
+    if q.patches
+        .iter_mut()
+        .rev()
+        .find(|v| v.name == p.name)
+        .is_some_and(|v| v.join(&mut p))
+    {
+        return true;
+    }
+    if q.patches.len() >= 64 {
+        // 删除是顺序屏障，不能跨过删除合并。
+        if p.gone {
+            q.patches.retain(|old| old.name != p.name);
+        }
+        if q.patches.len() >= 64 {
+            return false;
+        }
+    }
+    q.patches.push(p);
+    true
+}
+
+/// 供宿主→渲染直连管道读取线程复用：首帧已通过主管道启动 STA 线程后，后续图层帧直接入队，不再经过主进程中转。
+pub(crate) struct DirectSubmitter(Arc<Mail>);
+impl DirectSubmitter {
+    pub(crate) fn submit(&self, p: Put) -> bool {
+        let mut q = self.0.pending.lock().unwrap();
+        if q.stop { return false; }
+        let _ = push_patch(&mut q, p);
+        drop(q);
+        self.0.wake();
+        true
+    }
+}
+
 impl Renderer {
+    pub(crate) fn direct(&self) -> DirectSubmitter {
+        DirectSubmitter(self.mail.clone())
+    }
     pub fn new(
         id: String,
         dir: std::path::PathBuf,
@@ -129,27 +167,12 @@ impl Renderer {
         }
         self.mail.wake();
     }
-    pub fn submit(&mut self, mut p: Put) {
+    pub fn submit(&mut self, p: Put) {
         {
             let mut q = self.mail.pending.lock().unwrap();
-            if q.patches
-                .iter_mut()
-                .rev()
-                .find(|v| v.name == p.name)
-                .is_some_and(|v| v.join(&mut p))
-            {
+            if !push_patch(&mut q, p) {
                 return;
             }
-            if q.patches.len() >= 64 {
-                // 删除是顺序屏障，不能跨过删除合并。
-                if p.gone {
-                    q.patches.retain(|old| old.name != p.name);
-                }
-                if q.patches.len() >= 64 {
-                    return;
-                }
-            }
-            q.patches.push(p);
         }
         self.ensure();
     }

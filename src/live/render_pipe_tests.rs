@@ -41,8 +41,8 @@ fn blocked_reply_is_private() {
         )
         .unwrap();
     };
-    let (_sa, pid, mut wa, ra) = connect(&exe).unwrap();
-    let (_sb, pid2, mut wb, rb) = connect(&exe).unwrap();
+    let (_sa, pid, mut wa, ra) = connect(&exe, None).unwrap();
+    let (_sb, pid2, mut wb, rb) = connect(&exe, None).unwrap();
     assert_eq!(pid, pid2);
     writeln!(wa, "{init}").unwrap();
     writeln!(wb, "{init}").unwrap();

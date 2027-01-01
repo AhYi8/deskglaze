@@ -33,13 +33,13 @@ fn pipe() -> io::Result<(File, File)> {
 
 // Only the drawing child gets the two handles. In particular there are no
 // inheritable handles that concurrently starting JS processes could keep open.
-fn endpoint(child: &Child, file: &File) -> io::Result<usize> {
+fn endpoint_raw(target_proc: HANDLE, file: &File) -> io::Result<usize> {
     let mut copy = HANDLE::default();
     unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
             HANDLE(file.as_raw_handle()),
-            HANDLE(child.as_raw_handle()),
+            target_proc,
             &mut copy,
             0,
             false,
@@ -49,7 +49,17 @@ fn endpoint(child: &Child, file: &File) -> io::Result<usize> {
     Ok(copy.0 as usize)
 }
 
-fn connect(exe: &std::ffi::OsStr) -> io::Result<(Arc<Server>, u32, File, File)> {
+fn endpoint(child: &Child, file: &File) -> io::Result<usize> {
+    endpoint_raw(HANDLE(child.as_raw_handle()), file)
+}
+
+fn duplicate_to_child(child: &Arc<Mutex<Option<Child>>>, file: &File) -> Option<usize> {
+    let guard = child.lock().ok()?;
+    let c = guard.as_ref()?;
+    endpoint(c, file).ok()
+}
+
+fn connect(exe: &std::ffi::OsStr, direct_in: Option<&File>) -> io::Result<(Arc<Server>, u32, File, File)> {
     let (input, requests) = pipe()?;
     let (replies, output) = pipe()?;
     let mut slot = SERVER.lock().unwrap();
@@ -70,8 +80,13 @@ fn connect(exe: &std::ffi::OsStr) -> io::Result<(Arc<Server>, u32, File, File)> 
     };
     let mut c = server.0.lock().unwrap();
     let pair = [endpoint(&c, &input)?, endpoint(&c, &output)?];
+    let direct_h = direct_in.map(|f| endpoint(&c, f)).transpose()?;
     let pid = c.id();
-    writeln!(c.stdin.as_mut().unwrap(), "{} {}", pair[0], pair[1])?;
+    if let Some(d) = direct_h {
+        writeln!(c.stdin.as_mut().unwrap(), "{} {} {d}", pair[0], pair[1])?;
+    } else {
+        writeln!(c.stdin.as_mut().unwrap(), "{} {}", pair[0], pair[1])?;
+    }
     drop(c);
     Ok((server, pid, requests, replies))
 }
@@ -80,6 +95,7 @@ pub(super) struct Channel {
     pub feed: Arc<Feed>,
     pub(super) pid: AtomicU32,
     tid: AtomicU32,
+    layers: bool,
     failed: AtomicBool,
 }
 
@@ -104,6 +120,7 @@ impl Channel {
             feed,
             pid: 0.into(),
             tid: 0.into(),
+            layers,
             failed: false.into(),
         }))
     }
@@ -157,7 +174,7 @@ impl Channel {
                 if !channel.wait_for_draw() {
                     return;
                 }
-                if let Err(e) = channel.run(&exe, &id, script, tell) {
+                if let Err(e) = channel.run(&exe, &id, script, &child, tell) {
                     crate::config::log(&format!("插件 {id} 绘制管道异常: {e}"));
                 }
                 // Normal unload closes the request queue first. A broken renderer
@@ -176,22 +193,43 @@ impl Channel {
         exe: &std::ffi::OsStr,
         id: &str,
         script: Arc<Feed>,
+        child: &Arc<Mutex<Option<Child>>>,
         tell: impl Fn(Msg),
     ) -> io::Result<()> {
-        let (_server, pid, mut w, r) = connect(exe)?;
+        let direct_pair = if self.layers { Some(pipe()?) } else { None };
+        let (direct_r, direct_w) = match direct_pair {
+            Some((r, w)) => (Some(r), Some(w)),
+            None => (None, None),
+        };
+        let (_server, pid, mut w, r) = connect(exe, direct_r.as_ref())?;
+        drop(direct_r);
         self.pid.store(pid, Ordering::Release);
         let queue = self.feed.clone();
+        let host_for_direct = child.clone();
+        let id_for_direct = id.to_owned();
+        let mut pending_direct = direct_w.map(|dw| (dw, script.clone()));
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
                 let mut buf = Vec::new();
                 while let Some(s) = queue.pull() {
+                    let is_layer = s.starts_with(r#"{"t":"layer","#);
                     buf.clear();
                     buf.reserve(s.len() + 1);
                     buf.extend_from_slice(s.as_bytes());
                     buf.push(b'\n');
                     if w.write_all(&buf).is_err() {
                         break;
+                    }
+                    // 首帧图层写入主管道后再把直连写端交给脚本宿主，确保首帧先到渲染端启动 STA 线程且不竞态乱序。
+                    if is_layer {
+                        if let Some((dw, host_feed)) = pending_direct.take() {
+                            if let Some(h) = duplicate_to_child(&host_for_direct, &dw) {
+                                let msg = format!(r#"{{"t":"direct","id":{},"pipe":{h}}}"#, quote(&id_for_direct));
+                                let _ = host_feed.send(&msg);
+                            }
+                            drop(dw);
+                        }
                     }
                 }
             })?;
@@ -252,17 +290,16 @@ pub(crate) fn serve() {
     }
     crate::lang::set(crate::config::Config::pick_lang());
     for line in io::stdin().lock().lines().map_while(Result::ok) {
-        let Some((r, w)) = line.split_once(' ') else {
-            break;
-        };
-        let (Ok(r), Ok(w)) = (r.parse::<usize>(), w.parse::<usize>()) else {
-            break;
-        };
+        let mut parts = line.split_whitespace();
+        let (Some(rs), Some(ws)) = (parts.next(), parts.next()) else { break };
+        let (Ok(r), Ok(w)) = (rs.parse::<usize>(), ws.parse::<usize>()) else { break };
+        let direct_r = parts.next().and_then(|s| s.parse::<usize>().ok()).filter(|&h| h != 0 && h != r && h != w);
         if r == 0 || w == 0 || r == w {
             break;
         }
         // The only writer is the parent, which transferred each endpoint once.
         let (r, w) = unsafe { (File::from_raw_handle(r as _), File::from_raw_handle(w as _)) };
+        let direct_r = direct_r.map(|h| unsafe { File::from_raw_handle(h as _) });
         let _ = std::thread::Builder::new().spawn(move || {
             use windows::Win32::System::WinRT::*;
             unsafe {
@@ -270,7 +307,7 @@ pub(crate) fn serve() {
                     return;
                 }
             }
-            let _ = session(r, w);
+            let _ = session(r, w, direct_r);
             unsafe {
                 RoUninitialize();
             }
@@ -288,7 +325,7 @@ struct Init {
     files: bool,
 }
 
-fn session(r: File, output: File) -> io::Result<()> {
+fn session(r: File, output: File, mut direct_r: Option<File>) -> io::Result<()> {
     let mut r = BufReader::new(r);
     let mut line = String::new();
     (&mut r).take(LINE).read_line(&mut line)?;
@@ -329,6 +366,26 @@ fn session(r: File, output: File) -> io::Result<()> {
             if layers {
                 if let Some(p) = parse_layer_for(&line, &id) {
                     renderer.submit(p);
+                    // 首帧已提交并启动 STA 线程后才开始读取宿主直连管道；该管道仅接受本插件的 layer 指令，不可伪造控制命令。
+                    if let Some(dr) = direct_r.take() {
+                        let sub = renderer.direct();
+                        let expected = id.clone();
+                        let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                            let mut dr = BufReader::new(dr);
+                            let mut dline = String::new();
+                            loop {
+                                dline.clear();
+                                match (&mut dr).take(4 << 20).read_line(&mut dline) {
+                                    Ok(n) if n > 0 && dline.ends_with('\n') => {}
+                                    _ => break,
+                                }
+                                if !dline.starts_with(r#"{"t":"layer","#) { continue; }
+                                if let Some(p) = parse_layer_for(&dline, &expected) {
+                                    if !sub.submit(p) { break; }
+                                }
+                            }
+                        });
+                    }
                 }
             }
         } else if line.starts_with(r#"{"t":"paint","#) {

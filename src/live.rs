@@ -101,7 +101,7 @@ impl Feed {
         Some(r.text)
     }
     /// 等下一条；关了而且取完了才是空
-    fn pull(&self) -> Option<String> {
+    pub(crate) fn pull(&self) -> Option<String> {
         loop {
             if let Some(s) = self.next() { return Some(s); }
             let q = self.q.lock().unwrap();
@@ -111,7 +111,7 @@ impl Feed {
         }
     }
     /// 不再收新的；drop 为真时没处理的也不要了
-    fn shut(&self, drop: bool) {
+    pub(crate) fn shut(&self, drop: bool) {
         let mut q = self.q.lock().unwrap();
         q.shut = true;
         if drop { (q.v, q.bytes) = Default::default(); }

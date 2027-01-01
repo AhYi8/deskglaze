@@ -600,6 +600,8 @@ struct Shared {
     bridge: bool, peer_depth: u8, sent: usize,
     motion: Option<(f32, f32)>,
     renderer: Option<crate::layer::Renderer>,
+    /// 宿主→渲染进程直连图层写队列（仅在主程序完成首帧握手后开启，绕开主进程管道中转）
+    direct: Option<Arc<Feed>>,
     /// 等着写盘的数据和最晚什么时候写；磁盘上现在那份的摘要
     store: Option<String>, save_at: Option<Instant>, saved: Option<u64>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
@@ -1050,6 +1052,12 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
             let _ = write!(line, ",\"mx\":{x},\"my\":{y}");
         }
         line.push('}');
+        if let Some(df) = q.direct.as_ref().filter(|_| q.bridge) {
+            match df.send(&line) {
+                Fed::New | Fed::Over | Fed::Full => return Ok(()),
+                Fed::Shut => { q.direct = None; }
+            }
+        }
         q.says.push(line);
         if q.bridge { return Ok(()); }
         let short = short.into_owned();
@@ -1384,9 +1392,10 @@ struct MotionMsg<'a> {
     x: Option<f64>,
     y: Option<f64>,
 }
-struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
+struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant>, direct: Option<(String, Arc<Feed>)> }
 impl Drop for Host {
     fn drop(&mut self) {
+        if let Some((_, df)) = self.direct.take() { df.shut(false); }
         unsafe {
             if self.hr != 0 { let _ = CloseHandle(HANDLE(self.hr as _)); }
         }
@@ -1399,11 +1408,14 @@ impl Host {
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
+        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None, direct: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
         if let Some(p)=self.at(id).filter(|p|p.strikes<STRIKES) {p.event("unload","{}");}
+        if self.direct.as_ref().is_some_and(|(oid, _)| oid == id) {
+            if let Some((_, df)) = self.direct.take() { df.shut(false); }
+        }
         self.list.retain(|p| p.s.borrow().id != id);
         if self.peer_layers.borrow_mut().remove(id).is_some() {
             let mut d = self.peers_dirty.borrow_mut();
@@ -1441,6 +1453,7 @@ impl Host {
             #[serde(default)] level: Option<u32>,
             #[serde(default)] quiet: Option<bool>,
             #[serde(default)] bridge: Option<bool>,
+            #[serde(default)] pipe: Option<usize>,
             #[serde(default, deserialize_with = "some_raw")] layout: Option<&'a RawValue>,
         }
         let Ok(env) = serde_json::from_str::<Envelope>(l) else { return };
@@ -1498,10 +1511,40 @@ impl Host {
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
                 }
-                let s = Shared { renderer,platform,bridge,id: id.into(), quoted_id: quote(id), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                let direct = self.direct.as_ref().filter(|(oid, _)| oid == id).map(|(_, df)| df.clone());
+                let s = Shared { renderer,platform,bridge,direct,id: id.into(), quoted_id: quote(id), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { self.unload(id); let mut s = Shared { id: id.into(), ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
+                }
+            }
+            "direct" => {
+                if let Some(pipe) = env.pipe.filter(|&h| h != 0 && !id.is_empty()) {
+                    if self.direct.is_none() {
+                        use std::os::windows::io::FromRawHandle;
+                        let mut w = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+                        let df = Arc::new(Feed::new(128, 4 << 20));
+                        let q = df.clone();
+                        let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                            let mut buf = Vec::new();
+                            while let Some(s) = q.pull() {
+                                buf.clear();
+                                buf.reserve(s.len() + 1);
+                                buf.extend_from_slice(s.as_bytes());
+                                buf.push(b'\n');
+                                if w.write_all(&buf).is_err() {
+                                    q.shut(true);
+                                    break;
+                                }
+                            }
+                        }).is_ok();
+                        if ok {
+                            self.direct = Some((id.into(), df.clone()));
+                            if let Some(p) = self.at(id) {
+                                p.s.borrow_mut().direct = Some(df);
+                            }
+                        }
+                    }
                 }
             }
             "unload" => self.unload(id),
