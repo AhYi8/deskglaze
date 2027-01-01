@@ -45,11 +45,15 @@ fn shared_frames_preserve_mixed_pixels_and_legacy_boundaries() {
         (frame(4, |y| y.saturating_sub(10) as u8), true, false),
         (frame(5, |y| if y < 16 { y as u8 } else { 255 }), true, true),
         (Frame { ticket: u64::MAX, w: 1, h: 4096, pixels: vec![7; 16384] }, true, true),
+        // More than 64 KiB of literal rows exercises the in-place decode.
+        (Frame { ticket: 7, w: 512, h: 100, pixels: (0..100).flat_map(|y| [y / 2; 2048]).collect() }, true, true),
         (Frame { ticket: 6, w: 1, h: 1, pixels: vec![0; 4] }, true, false),
     ] {
         let start = stream.len();
-        let source = Frame { pixels: f.pixels.clone(), ..f };
-        write_reply(&mut stream, source, negotiated).unwrap();
+        let stride = f.w as usize * 4;
+        let packet = Reply::capture(f.ticket, f.w, f.h, negotiated, None,
+            |y| &f.pixels[y * stride..(y + 1) * stride]);
+        write_frame(&mut stream, packet).unwrap();
         let packet = &stream[start..];
         if compact {
             assert!(packet.starts_with(b"DGROWS ") && packet.len() < f.pixels.len());

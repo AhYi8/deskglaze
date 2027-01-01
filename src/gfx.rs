@@ -1164,10 +1164,10 @@ impl Gfx {
     /// 画布刚建过、换大过：过一阵该看看还用不用得着这么大。问过就清掉
     pub fn grew(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.grew.take()) }
     /// 嵌入插件的面板只需要 BGRA 数据。直接从读回纹理写进消息，省掉临时窗口、DIB 和桌面提交。
-    pub(crate) fn panel_pixels(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&Gfx)) -> Option<Vec<u8>> {
-        let bytes = crate::raster::bytes(w, h)?;
+    pub(crate) fn panel_reply(&self, ticket: u64, w: u32, h: u32, scale: f32, rows: bool, draw: impl FnOnce(&Gfx)) -> Option<crate::live::render::Reply> {
+        crate::raster::bytes(w, h)?;
         let u = self.gpu.as_ref()?;
-        let render = || -> Result<Vec<u8>> {
+        let render = || -> Result<crate::live::render::Reply> {
             let pad = unsafe { u.pad(w, h)? };
             unsafe {
                 u.dc.SetTarget(&pad.bmp);
@@ -1182,19 +1182,15 @@ impl Gfx {
                 u.dc.SetTarget(None);
                 result?;
             }
-            let mut pixels = Vec::with_capacity(bytes);
             u.readback(&pad, w, h, |data| {
-                if let Some(block) = data.contiguous() {
-                    pixels.extend_from_slice(block);
-                } else {
-                    for y in 0..h as usize {
-                        pixels.extend_from_slice(data.row(y));
-                    }
-                }
-            })?;
-            Ok(pixels)
+                crate::live::render::Reply::capture(ticket, w, h, rows, data.contiguous(), |y| data.row(y))
+            })
         };
         render().inspect_err(|e| self.lost(e)).ok()
+    }
+    #[cfg(test)]
+    fn panel_pixels(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&Gfx)) -> Option<Vec<u8>> {
+        self.panel_reply(0, w, h, scale, false, draw).map(|f| f.raw_pixels())
     }
     /// 多屏共用一个目标。关闭其他屏不影响保温，也不能在多屏交替绘制时反复推迟回收。
     pub(crate) fn dock_size(&self, hwnd: HWND, w: i32, h: i32) {

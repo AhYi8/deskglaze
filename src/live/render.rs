@@ -234,67 +234,93 @@ impl Channel {
     }
 }
 
-pub(crate) fn write_frame(w: &mut impl Write, f: crate::raster::Frame) -> io::Result<()> {
-    // Unbuffered pipes otherwise get separate writes for each number and separator.
-    let mut header = io::Cursor::new([0u8; 64]);
-    writeln!(header, "DGPIX {} {} {}", f.ticket, f.w, f.h)?;
-    w.write_all(&header.get_ref()[..header.position() as usize])?;
-    w.write_all(&f.pixels)?;
-    w.flush()
-}
-
 // DGROWS ticket width height literal_rows\n, followed by one bit per scanline
 // (low bit first, 1 repeats the previous row) and the remaining BGRA rows.
-// raster::bytes caps each side at 4096. The bitset never depends on pipe input.
 const ROW_MASK: usize = 4096 / 8;
 
 fn repeated(mask: &[u8], y: usize) -> bool {
     mask[y / 8] & (1 << (y % 8)) != 0
 }
 
-fn write_reply(w: &mut impl Write, mut f: crate::raster::Frame, rows: bool) -> io::Result<()> {
-    if !rows { return write_frame(w, f); }
-    let len = f.pixels.len();
-    if crate::raster::bytes(f.w, f.h) != Some(len) {
-        return Err(io::ErrorKind::InvalidData.into());
+// A packet owns all its data before the GPU is unmapped. Only complete images
+// become raster::Frame, and a blocked pipe never holds the shared device lock.
+pub(crate) struct Reply {
+    ticket: u64,
+    w: u32,
+    h: u32,
+    mask: Vec<u8>,
+    pixels: Vec<u8>,
+}
+
+impl From<crate::raster::Frame> for Reply {
+    fn from(f: crate::raster::Frame) -> Self {
+        Self { ticket: f.ticket, w: f.w, h: f.h, mask: Vec::new(), pixels: f.pixels }
     }
-    let (stride, height) = (f.w as usize * 4, f.h as usize);
-    if len < 16 << 10 || height < 8 {
-        return write_frame(w, f);
+}
+
+impl Reply {
+    #[cfg(test)]
+    pub(crate) fn raw_pixels(self) -> Vec<u8> {
+        assert!(self.mask.is_empty());
+        self.pixels
     }
-    let same = |y: usize| {
-        let at = y * stride;
-        f.pixels[at - stride..at] == f.pixels[at..at + stride]
-    };
-    // Reject photos and gradients after a few probes. A missed repeat only
-    // changes the encoding, never the pixels. Verify every row before packing.
-    if height > 16 && (0usize..16).filter(|&i| same(1 + i * (height - 1) / 16)).take(2).count() < 2 {
-        return write_frame(w, f);
-    }
-    let mut bits = [0u8; ROW_MASK];
-    let mask = &mut bits[..height.div_ceil(8)];
-    let mut literals = height;
-    for y in 1..height {
-        if same(y) {
-            mask[y / 8] |= 1 << (y % 8);
-            literals -= 1;
+
+    pub(crate) fn capture<'a>(
+        ticket: u64, w: u32, h: u32, rows: bool,
+        block: Option<&[u8]>, row: impl Fn(usize) -> &'a [u8],
+    ) -> Self {
+        // The GPU readback is already validated and rows exclude driver padding.
+        let (stride, height) = (w as usize * 4, h as usize);
+        let len = stride * height;
+        debug_assert_eq!(crate::raster::bytes(w, h), Some(len));
+        let same = |y: usize| row(y - 1) == row(y);
+        // Probe only a few rows for photos or gradients. Bound the time under
+        // the device lock by abandoning the scan once the saving is too small.
+        if rows && height >= 8 && len >= 16 << 10
+            && (height <= 16 || (0..16).filter(|&i| same(1 + i * (height - 1) / 16)).take(2).count() == 2)
+        {
+            let mut bits = [0u8; ROW_MASK];
+            let mask = &mut bits[..height.div_ceil(8)];
+            let limit = (len * 3 / 4 - mask.len()) / stride;
+            let mut literals = 1;
+            for y in 1..height {
+                if same(y) { mask[y / 8] |= 1 << (y % 8); }
+                else {
+                    literals += 1;
+                    if literals > limit { break; }
+                }
+            }
+            if literals <= limit {
+                let mut pixels = Vec::with_capacity(literals * stride);
+                for y in 0..height {
+                    if !repeated(mask, y) { pixels.extend_from_slice(row(y)); }
+                }
+                return Self { ticket, w, h, mask: mask.to_vec(), pixels };
+            }
         }
+        let pixels = if let Some(data) = block {
+            data.to_vec()
+        } else {
+            let mut pixels = Vec::with_capacity(len);
+            for y in 0..height { pixels.extend_from_slice(row(y)); }
+            pixels
+        };
+        Self { ticket, w, h, mask: Vec::new(), pixels }
     }
-    // Require at least 25% less payload including the mask. Compact in the
-    // owned frame so a busy reader never leaves another full frame allocated.
-    if literals * stride + mask.len() > len * 3 / 4 { return write_frame(w, f); }
-    let mut dst = stride;
-    for y in 1..height {
-        if repeated(mask, y) { continue; }
-        let src = y * stride;
-        if src != dst { f.pixels.copy_within(src..src + stride, dst); }
-        dst += stride;
-    }
+}
+
+pub(crate) fn write_frame(w: &mut impl Write, f: impl Into<Reply>) -> io::Result<()> {
+    let f = f.into();
     let mut header = io::Cursor::new([0u8; 64 + ROW_MASK]);
-    writeln!(header, "DGROWS {} {} {} {}", f.ticket, f.w, f.h, literals)?;
-    header.write_all(mask)?;
+    if f.mask.is_empty() {
+        writeln!(header, "DGPIX {} {} {}", f.ticket, f.w, f.h)?;
+    } else {
+        let literals = f.pixels.len() / (f.w as usize * 4);
+        writeln!(header, "DGROWS {} {} {} {}", f.ticket, f.w, f.h, literals)?;
+        header.write_all(&f.mask)?;
+    }
     w.write_all(&header.get_ref()[..header.position() as usize])?;
-    w.write_all(&f.pixels[..dst])?;
+    w.write_all(&f.pixels)?;
     w.flush()
 }
 
@@ -314,6 +340,19 @@ fn read_reply(line: &[u8], r: &mut impl Read) -> Option<crate::raster::Frame> {
     if repeated(mask, 0) || (height..mask.len() * 8).any(|y| repeated(mask, y))
         || mask.iter().map(|b| b.count_ones() as usize).sum::<usize>() != height - literals {
         return None;
+    }
+    // Small packets can expand forwards without zeroing and then overwriting
+    // every page of the destination. Validate the entire mask before allocating.
+    if literals * stride <= 64 << 10 {
+        let mut rows = vec![0; literals * stride];
+        r.read_exact(&mut rows).ok()?;
+        let mut pixels = Vec::with_capacity(len);
+        let mut end = 0;
+        for y in 0..height {
+            if !repeated(mask, y) { end += stride; }
+            pixels.extend_from_slice(&rows[end - stride..end]);
+        }
+        return Some(crate::raster::Frame { ticket, w, h, pixels });
     }
     // The first row is always literal. Expanding backwards keeps unread rows
     // intact and requires only the final, already bounded, pixel allocation.
@@ -389,13 +428,13 @@ fn session(r: File, output: File) -> io::Result<()> {
     } = serde_json::from_str(&line)?;
     let key = quote(&id);
     let sent = std::cell::Cell::new(false);
-    let Some(mut renderer) = Renderer::new(id.clone(), dir, wide, files, layout, move |msg| {
+    let Some(mut renderer) = Renderer::new(id.clone(), dir, wide, files, layout, repeated_rows, move |msg| {
         let mut stream = &output;
         if !sent.replace(true) {
             let _ = writeln!(stream, "STA {}", unsafe { GetCurrentThreadId() });
         }
         let _ = match msg {
-            Output::Pixels(px) => write_reply(&mut stream, px, repeated_rows),
+            Output::Pixels(px) => write_frame(&mut stream, px),
             Output::Input(data) => writeln!(stream, "INPUT {data}"),
             Output::Notice(n) => {
                 if let Ok(data) = serde_json::to_string(&n) {

@@ -1315,7 +1315,7 @@ impl Host {
                 let mut renderer = layout.and_then(|layout| {
                     let (tx,gen) = (self.tx.clone(), self.gen);
                     crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
-                        level >= 11 && perms.iter().any(|p| p == "files"), layout,
+                        level >= 11 && perms.iter().any(|p| p == "files"), layout, false,
                         move |out| {
                             if let crate::layer::Output::Pixels(frame) = out {
                                 let _ = crate::live::render::write_frame(&mut std::io::stdout().lock(), frame);

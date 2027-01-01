@@ -9,9 +9,9 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 pub(crate) enum Output {
     Input(String),
     Notice(Notice),
-    Pixels(crate::raster::Frame),
+    Pixels(crate::live::render::Reply),
 }
-pub(super) struct Bridge(Box<dyn Fn(Output) + Send>);
+pub(super) struct Bridge(Box<dyn Fn(Output) + Send>, bool);
 impl Bridge {
     pub(super) fn input(&self, data: String) {
         (self.0)(Output::Input(data));
@@ -92,6 +92,7 @@ impl Renderer {
         wide: bool,
         files: bool,
         layout: Layout,
+        repeated_rows: bool,
         send: impl Fn(Output) + Send + 'static,
     ) -> Option<Self> {
         let event = unsafe { CreateEventW(None, false, false, None).ok()?.0 as isize };
@@ -105,7 +106,7 @@ impl Renderer {
                 dir,
                 wide,
                 files,
-                bridge: Bridge(Box::new(send)),
+                bridge: Bridge(Box::new(send), repeated_rows),
             }),
             mail: Arc::new(Mail { pending, event }),
         })
@@ -442,19 +443,20 @@ impl Scene {
             );
             g.ink.set(0);
         };
-        let pixels = if self.g.kind == crate::gfx::RENDER_OLD {
+        let reply = if self.g.kind == crate::gfx::RENDER_OLD {
             // 旧版软件绘制需要 DC，保留原有回退路径。
             if surface.is_none() { *surface = Surface::bare(crate::SURF_CLASS, false, scale).ok(); }
             let Some(buf) = surface else { return true };
             buf.scale = scale;
             buf.place(0, 0, w as i32, h as i32);
             if !buf.draw_hidden(&self.g, 255, draw) { return !self.g.lost.get(); }
-            buf.pixels()
+            buf.pixels().filter(|b| Some(b.len()) == crate::raster::bytes(w, h))
+                .map(|pixels| crate::raster::Frame { ticket: req.ticket, w, h, pixels }.into())
         } else {
-            self.g.panel_pixels(w, h, scale, draw)
+            self.g.panel_reply(req.ticket, w, h, scale, self.bridge.1, draw)
         };
-        if let Some(px) = pixels.filter(|b| Some(b.len()) == crate::raster::bytes(w, h)) {
-            (self.bridge.0)(Output::Pixels(crate::raster::Frame { ticket: req.ticket, w, h, pixels: px }));
+        if let Some(frame) = reply {
+            (self.bridge.0)(Output::Pixels(frame));
             return true;
         }
         // 设备丢失时在下一轮重建设备后重试，避免首张面板一直空白。
