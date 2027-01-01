@@ -146,7 +146,7 @@ macro_rules! opts {
 opts! {
     flag {
         preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
-        sound_folded = false, mixer_open = false,
+        sound_folded = false, mixer_open = false, stack_hover = true,
         recording_mode = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,

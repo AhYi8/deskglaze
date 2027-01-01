@@ -3427,6 +3427,26 @@ pub fn run() {
                 if let Some((h, x, y)) = q { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(600); }
                 with(|a| say(format!("点顶栏插件 {v}：在={} 现在显示「{}」", q.is_some(), a.plugins.list.iter().find(|p| p.id == v).map_or("", |p| &p.bar.text))));
             }
+            "dockhover" if v == "folder" => {
+                // 在独立配置中悬停第一个固定文件夹。使用实际计时和目录读取，不启动目录里的文件。
+                with(|a| {
+                    let i = a.dock.items.iter().position(|i| i.folder()).expect("需要固定一个本地文件夹");
+                    let (x, y) = (a.dock.center(i) * a.scale, (a.dock.plate.y + a.dock.plate.h / 2.) * a.scale);
+                    let (x, y) = match a.cfg.dock_pos {
+                        1 => (a.dock.surf.w - y as i32, x as i32), 2 => (y as i32, x as i32),
+                        3 => (x as i32, a.dock.surf.h - y as i32), _ => (x as i32, y as i32),
+                    };
+                    a.dock_move(x, y);
+                });
+                pump(1000);
+                with(|a| {
+                    let p = a.pop.as_ref().expect("文件夹预览没有弹出");
+                    assert!(matches!(p.kind, popup::Kind::Folder(_)));
+                    assert!(p.hits.iter().any(|(_, act)| matches!(act, popup::Act::Launch(..))));
+                    say(format!("dockhover:folder ok, scroll={}", p.max));
+                });
+                save("folder-hover");
+            }
             "dockhover" => {
                 let mut p = None;
                 with(|a| if let Some(i) = a.dock.items.iter().position(|i| !i.wins.is_empty()) { p = Some((a.dock.center(i), a.dock.surf.h as f32 / a.scale - 24.0, a.scale, a.dock.surf.hwnd.0 as isize)); });

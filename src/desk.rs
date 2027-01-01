@@ -15,6 +15,9 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod organize;
+pub use organize::{can_undo, organize};
+
 type Pos = (i32, i32);
 type Icons = HashMap<String, Pos>;
 
@@ -420,7 +423,7 @@ impl Desk {
         Ok((flags & FWF_AUTOARRANGE.0 as u32 == 0).then_some(d))
     }
     fn cell(&self) -> Pos { let mut p = POINT::default(); unsafe { let _ = self.view.GetSpacing(&mut p); } (p.x.clamp(32, 400), p.y.clamp(32, 400)) }
-    fn each(&self, mut f: impl FnMut(String, Pidl, Pos)) -> windows::core::Result<()> {
+    fn each(&self, mut f: impl FnMut(String, Pidl, Pos, &IShellItem)) -> windows::core::Result<()> {
         unsafe {
             for i in 0..self.view.ItemCount(SVGIO_ALLVIEW)? {
                 // 数的途中图标可能增减，单个取不到就跳过
@@ -428,24 +431,28 @@ impl Desk {
                 let (Ok(p), Ok(n)) = (self.view.GetItemPosition(id.0), item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)) else { continue };
                 let name = n.to_string().unwrap_or_default();
                 CoTaskMemFree(Some(n.0 as _));
-                if !name.is_empty() { f(name, id, (p.x + self.org.0, p.y + self.org.1)); }
+                if !name.is_empty() { f(name, id, (p.x + self.org.0, p.y + self.org.1), &item); }
             }
         }
         Ok(())
     }
     fn icons(&self) -> windows::core::Result<Icons> {
         let mut m = Icons::new();
-        self.each(|k, _, p| { m.insert(k, p); })?;
+        self.each(|k, _, p, _| { m.insert(k, p); })?;
         // 登录时已有桌面视图也可能还没枚举出图标，空结果不能冲掉已有记录。
         if m.is_empty() { return Err(windows::core::Error::new(E_FAIL, "Explorer 尚未返回桌面图标")); }
         Ok(m)
     }
     fn put(&self, to: &Icons) -> windows::core::Result<()> {
         if to.is_empty() { return Ok(()); }
-        let (mut ids, mut at) = (vec![], vec![]);
-        self.each(|k, id, _| if let Some(p) = to.get(&k) { ids.push(id); at.push(POINT { x: p.0 - self.org.0, y: p.1 - self.org.1 }); })?;
-        let v: Vec<*const ITEMIDLIST> = ids.iter().map(|i| i.0 as *const _).collect();
+        let mut moves = Vec::new();
+        self.each(|k, id, _, _| if let Some(&p) = to.get(&k) { moves.push((id, p)); })?;
+        self.position(&moves)
+    }
+    fn position(&self, moves: &[(Pidl, Pos)]) -> windows::core::Result<()> {
+        let v: Vec<*const ITEMIDLIST> = moves.iter().map(|(id, _)| id.0 as *const _).collect();
         if v.is_empty() { return Ok(()); }
+        let at: Vec<_> = moves.iter().map(|(_, (x, y))| POINT { x: x - self.org.0, y: y - self.org.1 }).collect();
         unsafe { self.view.SelectAndPositionItems(v.len() as u32, v.as_ptr(), Some(at.as_ptr()), SVSI_POSITIONITEM.0 as u32) }
     }
 }

@@ -97,6 +97,7 @@ pub enum Act {
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
     Goto(usize), /** 对齐选中的桌面小组件，见 App::layer_align */ LayerAlign(u8), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
+    /** 添加应用或文件夹到 Dock */ DockPick(bool), /** 整理桌面图标或撤销 */ Organize(bool),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
     /** Alt+Tab 窗口切换器 */ SwitchPick(usize), SwitchClose(usize), SwitchReset, SwitcherKey(bool),
 }
@@ -122,12 +123,16 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, LaunchSettings(Box<launch::Draft>), Preview(String), Toast(Note), Monitor, Wifi, Bluetooth(crate::bluetooth::Panel), /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan), /** Alt+Tab 窗口切换器 */ Switcher }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, LaunchSettings(Box<launch::Draft>), Preview(String), Toast(Note), Monitor, Wifi, Bluetooth(crate::bluetooth::Panel), /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan), /** 悬停预览文件夹 */ Folder(crate::fan::Folder), /** Alt+Tab 窗口切换器 */ Switcher }
 impl Kind {
+    /// 只有悬停预览能随光标切换、自动收起，单击展开的分组和文件夹不受影响。
+    pub fn hover_key(&self) -> Option<&str> {
+        match self { Kind::Preview(k) => Some(k), Kind::Folder(f) => Some(&f.key), _ => None }
+    }
     /// 不用打字的面板不抢焦点，见 quiet.rs
     pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor) }
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::Switcher => 13, Kind::Bluetooth(_) => 14, Kind::LaunchSettings(_) => 15 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::Switcher => 13, Kind::Bluetooth(_) => 14, Kind::LaunchSettings(_) => 15, Kind::Folder(_) => 16 }
     }
 }
 
@@ -158,7 +163,7 @@ fn menu_view(items: &[Mi], screen_h: f32, scroll: f32, sel: usize) -> (f32, f32,
     (h, max, at)
 }
 
-fn menu_hit(r: R, bottom: f32) -> Option<R> {
+pub(crate) fn menu_hit(r: R, bottom: f32) -> Option<R> {
     let y = r.y.max(M + 5.0);
     let h = (r.y + r.h).min(bottom) - y;
     (h > 0.0).then_some(R { y, h, ..r })
@@ -313,19 +318,20 @@ fn title_match_score(win_title: &str, app: &str, note_title: &str, note_body: &s
 /// 为通知选出最合适的已运行窗口：先按精确 AUMID 匹配（UWP/MSIX/PWA/Chrome），
 /// 再按桌面程序 exe 匹配；同应用多窗口时优先正在闪烁的，其次标题与通知内容最贴合的，最后按最近使用（MRU）
 fn pick_note_window(wins: &[tasks::Win], flash: &std::collections::HashSet<isize>, mru: &[isize], aumid: &str, exe: Option<&str>, note_hint: Option<(&str, &str, &str)>) -> Option<isize> {
-    let mut cand: Vec<isize> = if !aumid.is_empty() && !aumid.contains(":\\") {
+    let synthetic = tasks::is_notify_icon_aumid(aumid);
+    let mut cand: Vec<isize> = if !aumid.is_empty() && (synthetic || !aumid.contains(":\\")) {
         wins.iter().filter(|w| !w.aumid.is_empty() && w.aumid.eq_ignore_ascii_case(aumid)).map(|w| w.hwnd).collect()
     } else {
         vec![]
     };
     if cand.is_empty() && !is_pwa_aumid(aumid) {
         if let Some(exe) = exe.filter(|e| !e.is_empty()) {
-            if !aumid.is_empty() && !aumid.contains(":\\") {
+            if !synthetic && !aumid.is_empty() && !aumid.contains(":\\") {
                 cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && (w.aumid.is_empty() || w.aumid.eq_ignore_ascii_case(aumid))).map(|w| w.hwnd).collect();
             } else {
                 cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && !is_pwa_aumid(&w.aumid)).map(|w| w.hwnd).collect();
             }
-            if cand.is_empty() {
+            if cand.is_empty() && !synthetic {
                 cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| w.hwnd).collect();
             }
         }
@@ -682,8 +688,8 @@ impl Popup {
         p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h + 12
     }
     pub(crate) fn hit(&self) -> Option<usize> { self.hits.iter().rposition(|h| h.0.has(self.mouse.0, self.mouse.1)) }
-    fn menu_rail(&self) -> Option<crate::launcher::Rail> {
-        if self.max <= 0.0 || !matches!(self.kind, Kind::Menu(_)) { return None; }
+    pub(crate) fn menu_rail(&self) -> Option<crate::launcher::Rail> {
+        if self.max <= 0.0 || !matches!(self.kind, Kind::Menu(_) | Kind::Folder(_)) { return None; }
         let s = &self.surf;
         Some(crate::launcher::Rail { x: s.w as f32 / s.scale - M - 8.0, top: M + 8.0,
             bot: s.h as f32 / s.scale - M - 5.0, at: self.scroll, max: self.max })
@@ -982,7 +988,8 @@ impl App {
         if self.cfg.float_islands { self.bar.dirty = true; }
         self.pop_from.clear();
         self.pop_fx();
-        if !matches!(kind, Kind::Toast(_) | Kind::Preview(_)) {
+        let passive = matches!(kind, Kind::Toast(_)) || kind.hover_key().is_some();
+        if !passive {
             self.home(|a| a.close_win_v_clips());
         }
         if matches!(kind, Kind::Settings) { return self.open_prefs(); }
@@ -991,7 +998,7 @@ impl App {
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         let from = if self.is_prefs(front) { front } else { self.pop.as_ref().map_or(0, |p| p.from) };
         // 顶栏正露在全屏游戏上面：面板不拿焦点的话，前台还是游戏，马上会被当成又进了全屏，连顶栏一起收掉
-        let game = if matches!(kind, Kind::Preview(_) | Kind::Toast(_) | Kind::Switcher) { 0 } else { self.panel_game() };
+        let game = if passive || matches!(kind, Kind::Switcher) { 0 } else { self.panel_game() };
         let over = kind.quiet() && game != 0;
         let quiet = kind.quiet() && !over;
         let hooks = if quiet { crate::quiet::prepare() } else { None };
@@ -1019,7 +1026,6 @@ impl App {
         if matches!(&kind, Kind::Menu(v) if v.is_empty()) { crate::media::want_preview(self.any_preview_open(), self.ctl); return; }
         #[cfg(feature = "shot")]
         let start = std::time::Instant::now();
-        let passive = matches!(kind, Kind::Preview(_) | Kind::Toast(_));
         if matches!(kind, Kind::Apps) {
             self.apps_as = self.apps_next.take();
             self.used.refresh(self.ctl);
@@ -1269,7 +1275,9 @@ impl App {
 
     /// 解析通知对应的桌面程序路径：优先直接取路径或 AppsFolder 目标，其次从已匹配窗口/托盘反查（排除 UWP 宿主）
     pub(crate) fn note_exe(&self, aumid: &str) -> Option<String> {
-        if let Some(e) = tasks::aumid_exe(aumid) { return Some(e); }
+        tasks::aumid_exe(aumid).or_else(|| self.note_exe_from_live(aumid))
+    }
+    fn note_exe_from_live(&self, aumid: &str) -> Option<String> {
         if aumid.is_empty() { return None; }
         let real_exe = |e: &str| (!e.is_empty() && !e.to_ascii_lowercase().ends_with("\\applicationframehost.exe")).then(|| e.to_string());
         self.wins.iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid)).and_then(|w| real_exe(&w.exe))
@@ -1341,15 +1349,27 @@ impl App {
     /// 否则优先切到该应用已运行的窗口或唤醒托盘图标，避免后台单实例应用冷启动二次拉起失败触发任务栏闪烁
     fn open_note(&mut self, id: u32, m: String, pid: u32) {
         self.leave = self.sub.is_some();
+        if tasks::is_notify_icon_aumid(&m) {
+            if notify::prepare_tray_open(id, &m, pid, self.mon) { return; }
+            // 监听线程不可用时仍可切到现有窗口，但不能从过期缓存启动程序。
+            return self.finish_open_note(id, m, pid, None, None);
+        }
+        let exe = tasks::aumid_exe(&m);
+        self.finish_open_note(id, m, pid, exe, notify::open_action_now(id));
+    }
+
+    pub(crate) fn finish_open_note(&mut self, id: u32, m: String, pid: u32, resolved: Option<String>, go: Option<notify::Open>) {
         let note_info = notify::LIST.lock().unwrap().iter().find(|n| n.id == id).map(|n| (n.app.clone(), n.title.clone(), n.body.clone()));
-        let go = notify::open_action_now(id);
         let pwa = is_pwa_aumid(&m);
-        let exe = self.note_exe(&m);
+        let synthetic = tasks::is_notify_icon_aumid(&m);
+        let exe = resolved.clone().or_else(|| self.note_exe_from_live(&m));
         let who = Who { exe: exe.clone().unwrap_or_default(), pid };
         let hint = note_info.as_ref().map(|(a, t, b)| (a.as_str(), t.as_str(), b.as_str()));
         // 先选窗再清 flash，多窗口应用可以优先切到正在闪烁或标题最匹配的那一扇
         let pick = |v: &[tasks::Win]| pick_note_window(v, &self.flash, &self.mru, &m, exe.as_deref(), hint);
         let Some((win_hit, tray_hit)) = note_targets(&self.wins, &who, &m, pick) else { return };
+        if synthetic && resolved.is_none() && win_hit.is_none() && tray_hit.is_none()
+            && !matches!(go, Some(notify::Open::Protocol(_) | notify::Open::Launch(_))) { return; }
         let exe_cmp = (!pwa).then_some(exe.as_deref()).flatten().map(str::to_string);
         let m_cmp = m.clone();
         let same_app = |n: &Note| {
@@ -1358,7 +1378,8 @@ impl App {
             if n.is_local() && !who.same(&n.aumid, n.pid) { return false; }
             if !m_cmp.is_empty() && n.aumid.eq_ignore_ascii_case(&m_cmp) { return true; }
             if is_pwa_aumid(&n.aumid) { return false; }
-            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || tasks::aumid_exe(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
+            let resolve = if synthetic { tasks::cached_aumid_exe } else { tasks::aumid_exe };
+            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || resolve(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
         };
         // 人已经过去了：这个应用（含系统通知与闪烁代记）排着队的、正显示着的横幅和红点一起收掉
         notify::opened_match(same_app);
@@ -1393,6 +1414,11 @@ impl App {
                 return notify::activate_tag(id, m, tag, exe, win_hit, tray_hit);
             }
             _ => {}
+        }
+        // 冷启动只用本次查到的路径，等后台确认文件存在且 Shell 接受了请求后再移除通知。
+        if synthetic && win_hit.is_none() && tray_hit.is_none() {
+            if let Some(path) = resolved { tasks::launch_tray_exe(&path, id); }
+            return;
         }
         notify::send(notify::Cmd::Remove(id));
         if m.is_empty() { return; }
@@ -1974,6 +2000,7 @@ impl App {
             Kind::LaunchSettings(d) => self.launch_settings(g, p, d, hits),
             Kind::Panel(id) => self.panel(g, p, id, hits),
             Kind::Fan(f) => self.fan(g, p, f, hits),
+            Kind::Folder(f) => self.dock_folder_preview(g, p, f, hits),
             Kind::Notes => self.notes(g, p, hits),
             Kind::Apps => self.apps(g, p, hits),
             Kind::Settings => self.settings(g, p, hits),
@@ -2518,8 +2545,8 @@ impl App {
                 let has_win = n.as_ref().and_then(|h| self.bar_item(h)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
                 let muted = self.dock.hover_mute.is_some();
                 let dock_armed = self.dock.armed || self.rest.iter().any(|v| v.dock.armed);
-                if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) {
-                    if task && has_win && !muted { self.hover_preview(); } else { if !dock_armed { self.untimer(T_HOVER); } self.timer(T_LEAVE, 220); }
+                if self.pop.as_ref().is_some_and(|p| p.kind.hover_key().is_some()) {
+                    if self.cfg.previews && task && has_win && !muted { self.hover_preview(); } else { if !dock_armed { self.untimer(T_HOVER); } self.timer(T_LEAVE, 220); }
                 } else if task && has_win && self.pop.is_none() && !muted {
                     self.timer(T_HOVER, 420);
                 } else if !dock_armed {
@@ -2562,7 +2589,7 @@ impl App {
                 return self.glide.wheel.set(Some(r.to(m.1, k)));
             }
             let rail = match p.kind {
-                Kind::Menu(_) => p.menu_rail(),
+                Kind::Menu(_) | Kind::Folder(_) => p.menu_rail(),
                 Kind::Control => p.control_rail.get(),
                 _ => self.apps_geo.borrow().rail,
             };
@@ -2715,7 +2742,7 @@ impl App {
         if self.is_pop(h) { self.tray_hover(crate::bar::TrayFrom::Pop, None); }
         if b == 0 && self.haul_begin(h, x, y) { return; }
         if self.is_pop(h) {
-            if !self.pop.as_ref().is_some_and(|p| p.hover_only) { self.pop_now(); }
+            if !self.pop.as_ref().is_some_and(|p| p.hover_only || matches!(p.kind, Kind::Folder(_))) { self.pop_now(); }
             // 直接上屏的面板四周那圈透明的留白也会接到鼠标：当作点在面板外面
             let full = matches!(self.pop.as_ref().map(|p| &p.kind), Some(Kind::Apps)) && self.view() == 2;
             if self.pop.as_ref().is_some_and(|p| p.surf.direct() && !full && ring(p, x, y)) { return self.close_pop(); }
@@ -2737,6 +2764,11 @@ impl App {
                 return;
             }
             if b == 0 { p.apps_drag_cancel = false; }
+            if b == 0 && matches!(p.kind, Kind::Folder(_)) {
+                p.go.cancel_wheel();
+                let hit = p.hit_act();
+                if let Kind::Folder(f) = &mut p.kind { f.press(hit); }
+            }
             if let Some(r) = p.menu_rail().filter(|r| b == 0 && r.zone().has(p.mouse.0, p.mouse.1)) {
                 p.go.cancel_wheel();
                 p.grip = Some(Grip::Main(r.grab(p.mouse.1)));
@@ -2960,6 +2992,9 @@ impl App {
         let is_apps = !toast && matches!(p.kind, Kind::Apps);
         let m = p.mouse;
         let a = p.hit().map(|i| p.hits[i].1.clone());
+        if let Kind::Folder(f) = &mut p.kind {
+            if b != 0 || !f.release(a.as_ref()) { return; }
+        }
         // 保存失败时草稿还属于原输入框：这次点击不能继续把焦点切走，否则密码会漏进别的字段
         if matches!(p.kind, Kind::Settings) && p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k) | Act::PlugFieldDrop(k)) if Some(k) == p.focus.as_ref()) { if !self.commit() { return self.draw_pop(); } }
         if is_apps && b == 1 {
@@ -3865,11 +3900,20 @@ impl App {
                 self.save_cfg();
                 return self.draw_prefs();
             }
-            Act::PickManager | Act::PickPlayer | Act::PickFont | Act::AddApps => {
+            Act::Organize(undo) => {
+                if let Err(key) = crate::desk::organize(undo) {
+                    let msg = crate::lang::tr(key);
+                    std::thread::spawn(move || unsafe {
+                        MessageBoxW(None, &windows::core::HSTRING::from(msg), windows::core::w!("DeskGlaze"), MB_OK | MB_ICONINFORMATION);
+                    });
+                }
+            }
+            Act::PickManager | Act::PickPlayer | Act::PickFont | Act::AddApps | Act::DockPick(_) => {
                 let (what, key) = match a {
                     Act::PickPlayer => ("idle-player", crate::helper::PLAYER),
                     Act::PickFont => ("font", crate::helper::FONT),
                     Act::AddApps => ("custom-apps", crate::helper::APPS),
+                    Act::DockPick(folder) => (if folder { "dock-folders" } else { "dock-apps" }, crate::helper::DOCK),
                     _ => ("task-manager", crate::helper::MANAGER),
                 };
                 let current = if key == crate::helper::FONT { self.cfg.custom_font.clone() } else { String::new() };
@@ -4645,6 +4689,9 @@ pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Ve
         if !multi { mi(t!("menu.bar.show"), Act::Toggle("bar")).check(cfg.bar) } else { mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on()) },
     ];
     if multi { v.push(mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on())); }
+    v.extend([sep(), mi(t!("set.apps.add"), Act::DockPick(false)), mi(t!("group.folders"), Act::DockPick(true)),
+        sep(), mi(t!("desk.organize"), Act::Organize(false))]);
+    if crate::desk::can_undo() { v.push(mi(t!("desk.undo"), Act::Organize(true))); }
     v.extend([sep(), mi(t!("menu.settings"), Act::Settings), sep(), mi(t!("menu.quit"), Act::Quit)]);
     v
 }
@@ -4880,6 +4927,9 @@ mod tests {
         assert!(matches!(dock[1].act, Act::Toggle("autohide")));
         assert!(dock.iter().any(|i| matches!(i.act, Act::Toggle("dock_lock"))));
         assert!(dock.iter().any(|i| matches!(i.act, Act::Toggle("show_running"))));
+        assert!(dock.iter().any(|i| matches!(i.act, Act::DockPick(false))));
+        assert!(dock.iter().any(|i| matches!(i.act, Act::DockPick(true))));
+        assert!(dock.iter().any(|i| matches!(i.act, Act::Organize(false))));
         assert!(dock.iter().any(|i| i.text == "显示顶栏" && matches!(i.act, Act::Toggle("bar"))));
 
         // 关闭 Dock 时，顶栏右键菜单不再显示多余的「自动隐藏 Dock」
@@ -5041,6 +5091,14 @@ mod tests {
         assert_eq!(pick_note_window(&wins, &flash, &mru, "Other.Uwp_8wekyb3d8bbwe!App", None, None), None);
         // 闪烁代记（路径直接作 aumid）也能按 exe 命中并避开 PWA
         assert_eq!(pick_note_window(&wins, &flash, &mru, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+        // 合成通知对应浏览器时，回退不得误激活 PWA；有精确 AUMID 窗口时仍优先匹配
+        let chrome_exe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+        let only_pwa = vec![win(21, chrome_exe, "Chrome._crx_mail", "Mail")];
+        assert_eq!(pick_note_window(&only_pwa, &flash, &[21], "NotifyIconGeneratedAumid_12345", Some(chrome_exe), None), None);
+        assert_eq!(pick_note_window(&wins, &flash, &[21, 20], "NotifyIconGeneratedAumid_12345", Some(chrome_exe), None), Some(20));
+        let mut with_exact = wins.clone();
+        with_exact.push(win(22, chrome_exe, "NotifyIconGeneratedAumid_12345", "Exact"));
+        assert_eq!(pick_note_window(&with_exact, &flash, &[21, 20, 22], "NotifyIconGeneratedAumid_12345", Some(chrome_exe), None), Some(22));
     }
     #[test]
     fn note_local_banner_does_not_require_system_banner_replacement() {

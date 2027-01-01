@@ -1853,6 +1853,7 @@ impl App {
             r.head(t!("set.actions"));
             r.switch(t!("set.dock.lock"), t!("set.dock.lock.sub"), self.cfg.dock_lock, Act::Toggle("dock_lock"));
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
+            r.switch(t!("set.stack.hover"), t!("set.stack.hover.sub"), self.cfg.stack_hover, Act::Toggle("stack_hover"));
             r.flip(t!("set.wheel"), "wheel");
             self.task_actions(r);
             return;
