@@ -46,7 +46,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 - **Move a window.** Drag a preview card across displays. Release to place the window at the outline, or press `Esc` to cancel. Resizable windows snap to halves on the left and right edges and quarters at the corners.
 - **Search apps.** Exact matches come first. Repeating a short query favors the app you picked last time. Alphanumeric words of four or more characters tolerate one insertion, deletion, replacement or adjacent swap.
 - **Switch windows.** With the experimental switcher enabled, hold `Alt` after opening the cards. Press `1` through `9` to pick directly, or type letters to filter titles, app names and Pinyin. Backspace edits the filter. Release `Alt` to switch or press `Esc` to cancel.
-- **Customize the bar.** Choose Floating islands in Layout or enable independent modules under **Top bar → Appearance**. When space runs out, plugins can switch to compact text, then icons, then the overflow menu. Right-click to give a plugin priority. Select a style in the system animation settings for a live preview. Natural adds a slight bounce, Lively gives the island a longer, springier transition, and Subtle fades panels in and out quickly.
+- **Customize the bar.** Choose Floating islands in Layout or enable independent modules under **Top bar → Appearance**. Plugins stay on the side you chose. When space runs out, click **More** on that side to see the hidden plugins. Drag to reorder them in the list, or drag one back onto the same side of the bar to give it priority. Drop a bar plugin on **More** or into its list to keep it there. If the button is missing, drag a plugin off the bar toward the desktop to create it. In **More**, left-click a plugin to open its panel or run its action, just as on the bar. Right-click to see its menu. For menu-only plugins, either button opens the menu. On very narrow bars, look for **…**. Right-click a plugin to give it priority. Select a style in the system animation settings for a live preview. Natural adds a slight bounce, Lively gives the island a longer, springier transition, and Subtle fades panels in and out quickly.
 - **Dock settings.** Adjust separator width in Appearance & layout. Turn off auto-hide and enable floating to set how much of the Dock stays visible (30–100%). Hover to raise it or click a partially visible icon directly. Right-click empty space to toggle unpinned running apps. Right-click a pinned icon to rename it or restore its original label.
 - **Network speed.** Update the app and plugin, then turn off **Use menu bar text size** to choose 8–22 px. Increase the bar height to fit larger text in two rows.
 - **Dock folders and plugins.** Folder previews hide the `.lnk` suffix and show an open-folder action only for empty or truncated listings. Right-click an empty Dock area and select **Lock Dock icons** to prevent accidental removal, reordering, or grouping by drag. Right-click a plugin to change or reset its icon. Live artwork takes priority. Click Album cover to return to the player or right-click for playback controls. Enable scrolling to skip tracks or restore the click menu in plugin settings. When playback stops, you can hide the cover or choose a local app to open when clicked.
@@ -59,8 +59,12 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | --- | --- |
 | Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
 | Dock → Appearance & layout → Dock indicator color | Select a preset or use **Choose color…** to set any RGB color. Select **A** and set opacity to 100% to restore the original look. Color controls are hidden when the indicator is set to None |
+| Dock → Appearance & layout | Set the screen edge distance to 0–100 px. Resetting the Dock or top bar tint restores the selected material’s default |
+| Chrome profiles in the Dock | Drag each profile’s .lnk shortcut to the Dock. Separate `--profile-directory` arguments identify separate profiles |
+| Appearance → Colors & font | Choose an installed custom font. DeskGlaze uses the system font if the selected family is missing. Icons keep their own font |
 | Appearance → Icons | Customize icon shapes, colors, built-in icons and Dock app icons, or open the icons folder |
-| Alerts & calendar → Calendar | Manage calendar preferences, events and subscriptions even with the top bar off |
+| Alerts & calendar → Calendar | Manage events and subscriptions even with the top bar off. Enable holiday badges and choose a Chinese holiday calendar. Explicit all-day entries such as “春节 假期” or “春节 补班” mark days off or make-up workdays. Badges are off by default |
+| App panel → Content | Use **Add apps or shortcuts…** or right-click an empty area in the app panel to add local `.exe` and `.lnk` files. Removing a manual entry keeps the original file |
 | Dock → Interaction | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
 | Pinned Dock app → Launch settings | Right-click a pinned desktop app to set arguments and a working directory. Extra arguments follow the shortcut’s own arguments. Changes apply on the next launch. Clicking an existing window still switches to it. Arguments are stored as plain text, so leave out passwords and tokens |
 | App context menu → New window placement | Right-click an app in the Dock or App panel to remember its size and position, center it on open, or follow the app (default). Restoring a minimized window keeps its position |
@@ -78,7 +82,8 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | App panel → File search in Spotlight | Off by default. Type two or more characters to look up local files and folders by name. Auto tries a running Everything instance first, then Windows Search. Select a result with the arrow keys and press Enter to open it |
 | Windows & hotkeys → Hotkeys → Win + number for Dock apps | Off by default. Win + 1 through Win + 0 select the first ten apps or groups on the pointer’s screen. Press again to cycle an app’s windows. The launcher, separators and plugins don’t count |
-| Windows & hotkeys → Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
+| Windows & hotkeys → Window switcher | Enable custom `Alt+Tab` and choose a layout and material. Off by default. You can keep the Windows switcher for full-screen apps |
+| Windows & hotkeys → Layouts | Select a preview to change layouts. Adjust the size, spacing and grid dimensions for Classic cards or choose which side to place the Sidebar on |
 | Appearance → Materials & panels | Adjust glass, opacity, shadow direction and distance. Liquid glass uses system blur, highlights and wallpaper refraction along the Dock edges. |
 | System → Animations & performance | Adjust animation speed, the Genie effect and window wobble. Turn on **Recording compatibility** to pause window effects and background preview capture, then turn it off after recording |
 | System → Displays | With multiple monitors connected, toggle the Dock and top bar per display and choose where the tray, island and alerts appear |
@@ -90,6 +95,17 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 **Control center** lets you manage Wi-Fi, Bluetooth, brightness, volume and audio output. Press `Esc` or click another window to close it. Open Resource monitor to sort apps by CPU or memory usage and end a task after confirmation.
 
 **Notification center** groups alerts by app. Reading Windows notifications requires permission in Windows privacy settings. When DeskGlaze shows its own banners, it temporarily disables the corresponding Windows banners and restores them when you turn the option off or quit.
+
+**Alt+Tab window switcher**
+
+With the display delay enabled, tap to switch immediately. Hold Alt or press Tab again to show the switcher. Release Alt to confirm or press Esc to cancel. Type letters to filter by title, app name or pinyin. Use Backspace to delete a letter or press 1–9 to activate the corresponding window.
+
+- **Classic cards** keeps the scrolling grid. **App icons** groups windows by app. Use Left and Right to change apps, Up and Down to choose a window in the same app. Tab and Shift+Tab always cycle through individual windows in recent order.
+- **Compact list** shows icons and titles. **Sidebar** arranges live previews along one edge of the screen.
+- **Stage** enlarges the selection next to a strip of previews on the left. **Overview** fits previews to the screen. **Activities** adds a search prompt and a clickable app bar. These three layouts cover the current display only while switching and leave the original windows in place.
+- In the six new layouts, scroll the mouse wheel to change the selection. Overview and Activities show up to 24 windows at a time and follow the selection across pages.
+
+To switch from elevated windows such as Task Manager, enable Admin Helper under System → General and update it to version 4. Windows asks for confirmation during installation or update. Ctrl+Alt+Tab always opens the Windows switcher.
 
 **Chat previews**
 

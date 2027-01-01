@@ -1402,7 +1402,7 @@ impl App {
                     crate::bar::mark(g, &c, c.dot(), (q.x, q.y), c.icon * 0.72, on, matches!(pos, 1 | 2), false, it.wins.len());
                 }
                 // 进度条
-                let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
+                let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.has_progress());
                 if let Some(p) = p {
                     let b = R::new(r.x + r.w * 0.12, r.y + r.h * 0.80, r.w * 0.76, 5.0);
                     g.fill(b, 2.5, rgba(0, 0.55));
@@ -1551,7 +1551,7 @@ impl App {
     }
 
     pub fn hover_preview(&mut self) {
-        if !self.cfg.previews || self.full || self.dock.drag.is_some() || self.bar.hold.is_some() || self.tray_drag.is_some() { return; }
+        if !self.cfg.previews || self.full || self.dock.drag.is_some() || self.bar.hold.is_some() || self.bar.plugin_drag.is_some() || self.tray_drag.is_some() { return; }
         let live = live_cursor();
         if live && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 } { return; }
         if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }

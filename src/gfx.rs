@@ -249,6 +249,38 @@ pub const RENDER_GPU: u8 = 1;
 pub const RENDER_CPU: u8 = 2;
 pub const RENDER_OLD: u8 = 3;
 
+type Layouts = RefCell<HashMap<u64, (IDWriteTextLayout, bool)>>;
+
+/// 排版跟随切换器窗口，短时间重开复用，切换布局或字体时丢弃旧尺寸。
+#[derive(Default)]
+pub(crate) struct SwitcherText {
+    key: std::cell::Cell<(u8, u8)>,
+    lines: Layouts,
+}
+
+impl SwitcherText {
+    pub(crate) fn paint<T>(&self, g: &Gfx, view: u8, draw: impl FnOnce() -> T) -> T {
+        #[cfg(all(test, not(feature = "shot")))]
+        if *switcher_handles::SHARED_TEXT { return draw(); }
+        let key = (view, g.font);
+        // 最大网格 8×6。留足常规、选中、页脚与翻页的空间，限制动态标题的累积。
+        if self.key.replace(key) != key || self.lines.borrow().len() > 192 {
+            self.lines.borrow_mut().clear();
+        }
+        // 只在绘制期间换入，避免每次画字都判断是哪种面板。展开栈时也要归还公共缓存。
+        struct Restore<'a>(&'a Layouts, &'a Layouts);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.swap(self.1); }
+        }
+        self.lines.swap(&g.lines);
+        let _restore = Restore(&self.lines, &g.lines);
+        draw()
+    }
+
+    #[cfg(all(test, not(feature = "shot")))]
+    pub(crate) fn len(&self) -> usize { self.lines.borrow().len() }
+}
+
 pub struct Gfx {
     dw: IDWriteFactory,
     /// 画到哪里都经过它：有显卡时是显卡上的画布，否则是软件画布
@@ -272,7 +304,7 @@ pub struct Gfx {
     /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列；值带二次机会标记避免瞬时全清
     widths: RefCell<HashMap<u64, (f32, bool)>>,
     /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
-    lines: RefCell<HashMap<u64, (IDWriteTextLayout, bool)>>,
+    lines: Layouts,
     /// 以原点为中心的充电闪电和它周围的镂空。抠一次要几毫秒，形状又不变，用时只平移
     charge: RefCell<Option<(ID2D1Geometry, ID2D1Geometry)>>,
     /// 当前生效的裁剪区，完全落在外面的不画
@@ -296,6 +328,8 @@ pub struct Gfx {
     /// 底板的画法，见 config::FINISHES
     pub finish: std::cell::Cell<u8>,
     pub font: u8,
+    pub font_name: String,
+    custom_family: Option<HSTRING>,
     /// (正文, 图标) 字体；Windows 10 没有 Win11 的新字体，用旧的
     fams: (PCWSTR, PCWSTR),
     old_icons: bool,
@@ -372,7 +406,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, last_brush: std::cell::Cell::new([u32::MAX; 4]), p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, last_brush: std::cell::Cell::new([u32::MAX; 4]), p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, font_name: String::new(), custom_family: None, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -1174,12 +1208,31 @@ impl Gfx {
         unsafe { match r { Some(r) => self.rt.PushAxisAlignedClip(&r.d2(), D2D1_ANTIALIAS_MODE_ALIASED), None => self.rt.PopAxisAlignedClip() } }
     }
 
-    pub fn set_font(&mut self, f: u8) { if self.font != f { self.font = f; self.fmts.borrow_mut().clear(); self.widths.borrow_mut().clear(); self.lines.borrow_mut().clear(); } }
+    pub fn set_font(&mut self, f: u8, name: &str) {
+        let name = if f == 5 { name } else { "" };
+        if self.font == f && self.font_name == name { return; }
+        self.font = f;
+        name.clone_into(&mut self.font_name);
+        self.custom_family = None;
+        if crate::config::valid_font(name) {
+            let family = HSTRING::from(name);
+            let (mut fonts, mut i, mut found) = (None, 0, Default::default());
+            unsafe {
+                let _ = self.dw.GetSystemFontCollection(&mut fonts, true);
+                if fonts.is_some_and(|fonts| fonts.FindFamilyName(&family, &mut i, &mut found).is_ok() && found.as_bool()) {
+                    self.custom_family = Some(family);
+                }
+            }
+        }
+        self.fmts.borrow_mut().clear();
+        self.widths.borrow_mut().clear();
+        self.lines.borrow_mut().clear();
+    }
     fn fmt(&self, size: f32, weight: u32, icon: bool, al: Al) -> Option<IDWriteTextFormat> {
         let k = ((size * 4.0) as u32, weight, icon, al);
         if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
         unsafe {
-            let fam = if icon { self.fams.1 } else { [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
+            let fam = if icon { self.fams.1 } else if let Some(name) = &self.custom_family { PCWSTR(name.as_ptr()) } else { [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
             let f = self.dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN")).ok()?;
             let _ = f.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::C => DWRITE_TEXT_ALIGNMENT_CENTER, Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING });
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1285,6 +1338,29 @@ impl Gfx {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
         };
         unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as _), w * 4, &p).ok() }
+    }
+
+    /// 概览一帧上传大量备用截图时，用短期动态纹理减少上传后留下的内存。
+    /// 和普通位图共用 BGRA 预乘格式、96 DPI 和同一图形设备。
+    pub(crate) fn switcher_bitmap(&self, w: u32, h: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+        let pitch = w.checked_mul(4)?;
+        if w == 0 || h == 0 || px.len() < pitch.checked_mul(h)? as usize { return None; }
+        let upload = |u: &Gpu| unsafe {
+            let _guard = graphics_lock();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Gpu::desc((w, h))
+            };
+            let src = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: pitch, SysMemSlicePitch: 0 };
+            let mut tex = None;
+            u.dev.CreateTexture2D(&desc, Some(&src), Some(&mut tex)).ok()?;
+            let surface = tex?.cast::<IDXGISurface>().ok()?;
+            Some(u.dc.CreateBitmapFromDxgiSurface(&surface, None).ok()?.into())
+        };
+        self.gpu.as_ref().filter(|_| self.kind == RENDER_GPU).and_then(upload)
+            .or_else(|| self.bitmap_wh(w, h, px))
     }
 
     fn grads(&self) -> Option<&(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)> {
@@ -2759,6 +2835,11 @@ impl Surface {
     pub fn to_logical(&self, x: i32, y: i32) -> (f32, f32) {
         let (dx, dy, k) = self.transform();
         ((x as f32 - dx) / (k * self.scale), (y as f32 - dy) / (k * self.scale))
+    }
+    /// 鼠标消息给的是客户区物理像素。合成动画只挪画面，分层窗口动画会挪动 HWND。
+    pub fn screen_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let at = if self.motion.get().is_some() { POINT { x: self.x, y: self.y } } else { self.pos() };
+        (at.x + x, at.y + y)
     }
     pub fn screen_rect(&self, margin: i32, height: i32) -> [i32; 4] {
         let (dx, dy, k) = self.transform();

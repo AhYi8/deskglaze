@@ -110,10 +110,20 @@ fn print_of(p: &(u32, Vec<u8>)) -> u64 {
 pub struct Task { pub progress: u32, pub state: u32, pub overlay: bool, /** 角标图是第几张，图在 PICS 里；0 是没有图 */ pub pic: u64 }
 
 impl Task {
+    /// 应用初始化或复位时可能只报一个 0。普通进度等有了实际数值再画，
+    /// 否则 span 的最小宽度会把空进度画成一截停住的绿条。
+    pub fn has_progress(&self) -> bool {
+        matches!(self.state, 1 | 4 | 8) || self.state == 2 && self.progress > 0
+    }
+    fn set_state(&mut self, state: u32) {
+        self.state = state;
+        // 结束或取消只清进度，保留同一个窗口的角标。下一次只报状态时不能沿用旧值。
+        if state == 0 { self.progress = 0; }
+    }
     /// 和之前比，要告诉界面什么。看不出变化就不用说：有的应用角标是动画，每秒要设几十次。
     /// real 是角标画应用给的图，这时换一帧也只补画角标，不重画整条 Dock
     fn news(self, was: Task, real: bool) -> Option<usize> {
-        let face = |t: Task| (t.progress, t.state, t.overlay, real && t.pic != 0);
+        let face = |t: Task| (t.has_progress().then_some((t.progress, t.state)), t.overlay, real && t.pic != 0);
         if face(self) != face(was) { return Some(crate::NOTE_TASKS); }
         (real && self.pic != was.pic).then_some(crate::NOTE_BADGE)
     }
@@ -1262,13 +1272,12 @@ impl Icon {
             || ["Intel Graphics Software", "Intel® Graphics Software", "Intel(R) Graphics Software"]
                 .iter().any(|name| self.tip.trim().eq_ignore_ascii_case(name))
     }
-    pub fn shadow_lock(&self) -> bool {
-        let name = self.exe.rsplit('\\').next().unwrap_or_default();
+    fn shadow_exe(exe: &str) -> bool {
+        let name = exe.rsplit('\\').next().unwrap_or_default();
         ["ShadowLock.exe", "Shadow Lock.exe", "影子锁屏.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
-            || self.tip.lines().next().is_some_and(|s| s.trim() == "影子锁屏")
     }
-    pub fn menu_owner(&self) -> Option<(u32, u64)> {
-        (self.seat.pid != 0 && self.seat.start != 0 && self.shadow_lock()).then_some((self.seat.pid, self.seat.start))
+    pub fn shadow_lock(&self) -> bool {
+        Self::shadow_exe(&self.exe) || self.tip.lines().next().is_some_and(|s| s.trim() == "影子锁屏")
     }
     // 这些应用只用一个托盘入口。旧协议本来就可以不声明版本，反复催登记可能制造新图标。
     fn single_tray(&self) -> bool { self.intel_graphics() || self.shadow_lock() }
@@ -1493,6 +1502,10 @@ fn record(d: &TrayData, confirm_modify: impl FnOnce() -> bool) -> bool {
         if pid == 0 { return false; }
         new.exe = crate::tasks::exe_of(pid).unwrap_or_default();
         new.aumid = crate::tasks::process_aumid(pid).unwrap_or_default();
+        // 也可能先收到只有图像的更新。这时对账会认出已有图标，不再走 adopt。
+        if missed && guid.is_none() && (n.flags & 1 == 0 || n.cbmsg == 0) {
+            new.cbmsg = shadow_callback(HWND(hwnd as _), pid, &new.exe, uid);
+        }
         new.promoted = promoted(&new.exe, uid);
         (new.seat.pid, new.seat.start) = (pid, crate::tasks::start_of(pid));
         new.since = Some(Instant::now());
@@ -1733,6 +1746,7 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     },
                     None => {
                         SetTimer(Some(h), 1, 2500, None);
+                        prune_tasks();
                         let (pruned, restored) = {
                             let mut icons = ICONS.lock().unwrap();
                             let pruned = prune_orphans(&mut icons);
@@ -1804,14 +1818,15 @@ pub fn heed(h: isize, what: u32, v: isize) -> Option<usize> {
     let mut all = TASKS.lock().unwrap();
     let t = all.entry(h).or_default();
     let was = *t;
-    match what { 64 => t.value(v as u32), 65 => t.state = v as u32, _ => (t.overlay, t.pic) = (v != 0, pic) }
-    let news = t.news(was, BADGES.load(Ordering::Relaxed));
-    if all.len() > 64 {
-        let live = |k: &isize| unsafe { IsWindow(Some(HWND(*k as _))) }.as_bool();
-        all.retain(|k, _| live(k));
-        PICS.lock().unwrap().retain(|k, _| live(k));
-    }
-    news
+    match what { 64 => t.value(v as u32), 65 => t.set_state(v as u32), _ => (t.overlay, t.pic) = (v != 0, pic) }
+    t.news(was, BADGES.load(Ordering::Relaxed))
+}
+
+/// 窗口可能在发来结束消息前就关闭。跟托盘图标一起清理，不等积到 64 个才检查。
+fn prune_tasks() {
+    let live = |k: &isize| unsafe { IsWindow(Some(HWND(*k as _))) }.as_bool();
+    TASKS.lock().unwrap().retain(|k, _| live(k));
+    PICS.lock().unwrap().retain(|k, _| live(k));
 }
 
 unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1834,7 +1849,7 @@ fn spot(k: (isize, u32)) -> Option<RECT> {
 }
 /// 应用问图标在哪：面板开着就答面板里的位置，其次是顶栏上的，收起来的答「更多」按钮
 fn place(spot: Option<RECT>, bar: RECT, more: Option<RECT>) -> Option<RECT> {
-    spot.or((bar.right > 0).then_some(bar)).or(more)
+    spot.or((bar.right > bar.left && bar.bottom > bar.top).then_some(bar)).or(more)
 }
 
 // ---------- 和 Explorer 对账 ----------
@@ -2130,11 +2145,22 @@ fn audit() {
     if again { audit_soon(2500); }
 }
 
-/// 应用请不动：照 Explorer 记下的样子补一个图标。画得出来，但不知道点击发给谁（见 bar.rs 的 tray_send）；
-/// 应用以后再来更新时会把缺的补上
+/// 影子锁屏 2.1.0 的 Wpf.Ui.Tray 4.3.0 忽略 TaskbarCreated。TrayManager.Register
+/// 用父窗口和完整图标编号给回调窗口命名，InternalNotifyIconManager 按旧协议接收 0x800。
+fn shadow_callback(h: HWND, pid: u32, exe: &str, uid: u32) -> u32 {
+    if uid == 0 || pid == 0 || !Icon::shadow_exe(exe) || crate::taskbar::pid_of(h) != pid { return 0; }
+    let Ok(owner) = (unsafe { GetWindow(h, GW_OWNER) }) else { return 0 };
+    let class = crate::tasks::class_of(h);
+    if crate::taskbar::pid_of(owner) == pid && class.starts_with("HwndWrapper[ShadowLock;;") && class.ends_with(']')
+        && crate::tasks::title_of(h) == format!("wpfui_th_{}_{uid}", owner.0 as isize) { 0x800 } else { 0 }
+}
+
+/// 从 Explorer 补录。只在确认了具体窗口、应用和图标时恢复已知回调，其他情况等应用自己补报。
 fn adopt(hwnd: isize, pid: u32, exe: &str, p: &Past) {
     let px = past_image(p).and_then(|b| crate::tasks::image_bytes(&b, 32)).or_else(|| crate::tasks::shell_icon(exe, 32));
-    take_in(Icon { hwnd, uid: p.uid.filter(|_| p.guid.is_none()).unwrap_or(0), guid: p.guid, tip: p.tip.clone(), ..Default::default() }, pid, exe, px);
+    let uid = p.uid.filter(|_| p.guid.is_none()).unwrap_or(0);
+    let cbmsg = shadow_callback(HWND(hwnd as _), pid, exe, uid);
+    take_in(Icon { hwnd, uid, guid: p.guid, cbmsg, tip: p.tip.clone(), ..Default::default() }, pid, exe, px);
 }
 /// 把补来的图标放进列表，x 里是已经知道的登记信息；没有图的不要
 fn take_in(x: Icon, pid: u32, exe: &str, px: Option<(u32, Vec<u8>)>) {
@@ -2158,6 +2184,38 @@ fn take_in(x: Icon, pid: u32, exe: &str, px: Option<(u32, Vec<u8>)>) {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase { Down, Up, Dbl }
+
+/// 从按下到松开，图标可能换位置、重新登记甚至被别的进程取代。
+#[derive(Clone, Copy, Debug)]
+pub struct MenuPress {
+    key: (isize, u32),
+    guid: Option<GUID>,
+    process: (u32, u64),
+    shadow: bool,
+    pub waiting: bool,
+}
+
+impl MenuPress {
+    pub fn new(i: &Icon) -> Self {
+        Self { key: (i.hwnd, i.uid), guid: i.guid, process: (i.seat.pid, i.seat.start), shadow: i.shadow_lock(), waiting: i.cbmsg == 0 }
+    }
+    pub fn matches(&self, i: &Icon) -> bool {
+        if self.process != (i.seat.pid, i.seat.start) { return false; }
+        if self.guid == i.guid && self.key == (i.hwnd, i.uid) { return true; }
+        // 只有能确认同一进程实例时才允许 GUID 图标换窗口、影子锁屏换编号。
+        self.process.0 != 0 && self.process.1 != 0
+            && (self.guid.is_some() && self.guid == i.guid || self.shadow && i.shadow_lock())
+    }
+}
+
+/// 从 Explorer 补来的图标可能还没有点击回调。仅在用户按下右键时向原窗口补问一次，
+/// 复用登记时的进程限频，不重启应用，也不给已有回调的程序发送任务栏重建消息。
+pub fn request_callback(i: &Icon) {
+    if i.cbmsg == 0 && i.seat.pid != 0 && !i.explorer() && i.seat.pid != std::process::id()
+        && crate::taskbar::pid_of(HWND(i.hwnd as _)) == i.seat.pid {
+        ask(i.hwnd, i.seat);
+    }
+}
 const NIN_SELECT: u32 = WM_USER;
 /// 一次动作对应的消息。按下和松开必须跟着真实鼠标分开发：
 /// 提前发「松开」，应用的菜单会在按键还没抬起时弹出，随后真正的松开又把它关掉
@@ -2179,7 +2237,7 @@ pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
     let pid = crate::taskbar::pid_of(HWND(i.hwnd as _));
     unsafe { let _ = AllowSetForegroundWindow(pid); }
     // 有的应用按下就弹，有的松开才弹
-    if btn < 2 { crate::flyout::watch(pid, (btn == 1).then_some((x, y))); }
+    if btn < 2 { crate::flyout::watch(pid, (btn == 1).then_some((x, y)), p == Phase::Up); }
     tell(i, &msgs(btn, p, i.callback_version()), x, y);
 }
 /// 鼠标在图标上：移动、停留、离开。新消息浮窗靠它弹出和收起
@@ -2303,6 +2361,33 @@ pub mod tests {
         check_reregistration("影子锁屏", "ShadowLock.exe");
         assert!(Icon { exe: r"C:\Apps\SHADOWLOCK.EXE".into(), ..Default::default() }.shadow_lock());
         assert!(!Icon { exe: r"C:\Apps\OtherShadowLock.exe".into(), ..Default::default() }.shadow_lock());
+    }
+    #[test]
+    fn shadow_lock_recovers_only_the_verified_wpf_receiver() {
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+        unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let class = w!("HwndWrapper[ShadowLock;;fd7641d1-8e3e-45b4-987b-93fadf4518c5]");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let owner = CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP,
+                0, 0, 0, 0, None, None, Some(hi), None).unwrap();
+            let name = windows::core::HSTRING::from(format!("wpfui_th_{}_1", owner.0 as isize));
+            let h = CreateWindowExW(WS_EX_NOACTIVATE, class, &name, WS_POPUP, 0, 0, 190, 52, Some(owner), None, Some(hi), None).unwrap();
+            let (pid, exe) = (std::process::id(), r"C:\Apps\ShadowLock.exe");
+            let cbmsg = shadow_callback(h, pid, exe, 1);
+            assert_eq!(cbmsg, 0x800);
+            let icon = Icon { hwnd: h.0 as isize, uid: 1, cbmsg, ..Default::default() };
+            tell(&icon, &msgs(1, Phase::Down, icon.callback_version()), 47, 20);
+            assert_eq!(queued(h, cbmsg).unwrap().lParam.0, WM_MOUSEMOVE as isize);
+            let down = queued(h, cbmsg).unwrap();
+            assert_eq!((down.wParam.0, down.lParam.0), (1, WM_RBUTTONDOWN as isize));
+            assert_eq!(shadow_callback(h, pid + 1, exe, 1), 0);
+            assert_eq!(shadow_callback(h, pid, "Other.exe", 1), 0);
+            assert_eq!(shadow_callback(h, pid, exe, 65537), 0);
+            SetWindowTextW(h, w!("wpfui_th_0_1")).unwrap();
+            assert_eq!(shadow_callback(h, pid, exe, 1), 0);
+            DestroyWindow(owner).unwrap();
+        }
     }
     fn check_reregistration(tip: &str, exe: &str) {
         let _one = ONE.lock().unwrap();
@@ -2766,6 +2851,53 @@ pub mod tests {
         assert_eq!(msgs(0, Phase::Dbl, 4), [WM_LBUTTONDBLCLK]);
     }
     #[test]
+    fn menu_press_does_not_follow_an_unrelated_icon() {
+        let mut i = Icon { hwnd: 71, uid: 32, seat: Seat { pid: 1, start: 42, ..Default::default() }, ..Default::default() };
+        let first = MenuPress::new(&i);
+        i.cbmsg = WM_APP + 5; // 只能画图的占位补齐了回调
+        assert!(first.matches(&i));
+        i.uid += 1;
+        assert!(!first.matches(&i));
+        i.guid = Some(GUID::from_u128(1));
+        let by_guid = MenuPress::new(&i);
+        i.hwnd += 1;
+        assert!(by_guid.matches(&i));
+        i.guid = Some(GUID::from_u128(2));
+        assert!(!by_guid.matches(&i));
+        i.tip = "影子锁屏".into();
+        let shadow = MenuPress::new(&i);
+        i.uid += 1;
+        i.hwnd += 1;
+        i.guid = None;
+        assert!(shadow.matches(&i));
+        i.seat.start += 1;
+        assert!(!shadow.matches(&i));
+    }
+    #[test]
+    fn right_button_callbacks_keep_the_clicked_screen_point() {
+        let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP,
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
+        let mut i = Icon { hwnd: h.0 as isize, uid: 0x1234abcd, cbmsg: WM_APP + 33, ..Default::default() };
+        for version in [0, 3, 4] {
+            i.version = version;
+            for (phase, x, y) in [(Phase::Down, -328, -42), (Phase::Up, -327, -41)] {
+                let events = msgs(1, phase, version);
+                tell(&i, &events, x, y);
+                for event in events {
+                    let m = queued(h, i.cbmsg).unwrap();
+                    if version == 4 {
+                        assert_eq!((m.wParam.0 as i16 as i32, (m.wParam.0 >> 16) as i16 as i32), (x, y));
+                        assert_eq!(m.lParam.0 as u32, event | 0xabcd0000);
+                    } else {
+                        assert_eq!((m.wParam.0, m.lParam.0), (i.uid as usize, event as isize));
+                    }
+                }
+                assert!(queued(h, i.cbmsg).is_none());
+            }
+        }
+        unsafe { let _ = DestroyWindow(h); }
+    }
+    #[test]
     fn spots_autohide_questions() {
         let ask = |m: u32| { let mut b = [0u8; 64]; b[40..44].copy_from_slice(&m.to_le_bytes()); asks_autohide(&b) };
         assert!(ask(7) && ask(11));
@@ -2794,6 +2926,8 @@ pub mod tests {
         // 面板开着答面板里的；否则答顶栏上的；收起来的答「更多」按钮；都没有才去问 Explorer
         assert_eq!(place(Some(r(5)), r(100), Some(r(200))), Some(r(5)));
         assert_eq!(place(None, r(100), Some(r(200))), Some(r(100)));
+        assert_eq!(place(None, r(-300), Some(r(-200))), Some(r(-300)));
+        assert_eq!(place(None, r(-30), None), Some(r(-30)));
         assert_eq!(place(None, RECT::default(), Some(r(200))), Some(r(200)));
         assert_eq!(place(None, RECT::default(), None), None);
         // 面板窗口不在了，记着的位置不作数
@@ -3126,6 +3260,61 @@ pub mod tests {
 #[cfg(test)]
 mod task_tests {
     use super::*;
+
+    #[test]
+    fn empty_progress_does_not_leave_a_bar_or_mask_another_download() {
+        let mut t = Task { overlay: true, pic: 7, ..Default::default() };
+        let idle = t;
+        // Chrome 在第一批数据到达前连续报 0，下载结束后重复报 NOPROGRESS。
+        for _ in 0..3 {
+            t.value(0);
+            assert!(!t.has_progress());
+            assert_eq!(t.news(idle, true), None);
+        }
+        t.value(7864);
+        assert_eq!(t.news(idle, true), Some(crate::NOTE_TASKS));
+        let downloading = t;
+        for v in [17039, 24903, 33422, 41286, 49805, 57669] {
+            t.value(v);
+            assert!(t.has_progress());
+        }
+        t.set_state(0);
+        assert_eq!(t, idle);
+        assert_eq!(t.news(downloading, true), Some(crate::NOTE_TASKS));
+        t.set_state(0);
+        t.set_state(2);
+        assert!(!t.has_progress());
+        assert_eq!([t, downloading].into_iter().find(Task::has_progress), Some(downloading));
+        t.value(1);
+        assert!(t.has_progress());
+        t.value(0);
+        assert!(!t.has_progress());
+    }
+
+    #[test]
+    fn busy_paused_and_error_do_not_require_a_positive_value() {
+        for state in [1, 4, 8] {
+            let mut t = Task::default();
+            t.set_state(state);
+            assert!(t.has_progress());
+            t.value(0);
+            assert_eq!(t.has_progress(), state != 1);
+            t.set_state(0);
+            assert!(!t.has_progress());
+        }
+    }
+
+    #[test]
+    fn progress_dies_with_the_window_even_with_a_small_cache() {
+        let h = unsafe { CreateWindowExW(Default::default(), w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let id = h.0 as isize;
+        assert_eq!(heed(id, 64, 32767), Some(crate::NOTE_TASKS));
+        prune_tasks();
+        assert!(TASKS.lock().unwrap()[&id].has_progress());
+        unsafe { DestroyWindow(h).unwrap(); }
+        prune_tasks();
+        assert!(!TASKS.lock().unwrap().contains_key(&id));
+    }
 
     #[test]
     fn unknown_progress_moves_inside_the_track() {

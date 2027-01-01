@@ -110,6 +110,7 @@ pub const T_TRAY_LAYOUT: usize = 53;
 pub const T_WORDS: usize = 50;
 /// 剪贴板图片悬停 180ms 后弹出岛下大图预览
 pub const T_ISLE_PREVIEW: usize = 54;
+pub const T_PLUGIN_DRAG: usize = 55;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -924,7 +925,7 @@ pub(crate) fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) 
     crate::wall::set_power(c.lens_power);
     crate::lens::set_power(c.lens_power);
     g.finish.set(c.finish);
-    g.set_font(c.font);
+    g.set_font(c.font, &c.custom_font);
     fx::SPEED.store((c.rate() * 100.0) as u32, SeqCst);
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
@@ -1347,6 +1348,7 @@ impl App {
             self.switcher_cancel_any(0);
         }
         crate::winkey::set_alt_tab_skip_full(self.cfg.alt_tab_skip_full);
+        admin::switcher(self.alt_tab_reg && !cfg!(feature = "shot"), self.cfg.alt_tab_skip_full);
     }
 
     fn hotkeys(&mut self) {
@@ -1699,6 +1701,7 @@ impl App {
         }
         if n.alt_tab_skip_full != old.alt_tab_skip_full {
             crate::winkey::set_alt_tab_skip_full(n.alt_tab_skip_full);
+            admin::switcher(self.alt_tab_reg && !cfg!(feature = "shot"), n.alt_tab_skip_full);
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
@@ -1726,7 +1729,7 @@ impl App {
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
         );
-        if layer_look(&n) != layer_look(old) { self.layer_redraw(); }
+        if layer_look(&n) != layer_look(old) || n.custom_font != old.custom_font { self.layer_redraw(); }
         if glass != self.g.has_glass() {
             self.tray_drag_cancel();
             self.toast = None;
@@ -2146,7 +2149,7 @@ impl App {
     }
     /// 菜单、面板还开着，或正按着/拖动图标时先不收起顶栏
     pub fn bar_busy(&self) -> bool {
-        self.dock.panel_game != 0 || !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || (!self.away() && self.tray_drag.is_some()))
+        self.dock.panel_game != 0 || !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || self.bar.plugin_drag.is_some() || (!self.away() && self.tray_drag.is_some()))
     }
     /// 切换模式或重新启用顶栏时，首次布局就要用当前窗口判断占位，避免误触发桌面整理。
     fn prepare_layout(&mut self, old: &Config) {
@@ -2547,7 +2550,7 @@ impl App {
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
             || self.rest.iter().any(|v| {
                 let c = self.cfg.view_bar_opts(&v.id);
-                let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
+                let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some() || v.bar.plugin_drag.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
         self.fanning || self.relay || self.relay_dock || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.due(&self.cfg) || self.rest.iter().any(|v| v.dock.due(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
@@ -2605,7 +2608,7 @@ impl App {
                 Some(i) => {
                     let v = &self.rest[i];
                     let c = self.cfg.view_bar_opts(&v.id);
-                    let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
+                    let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some() || v.bar.plugin_drag.is_some());
                     v.bar.dirty || v.bar.moving(&c, busy)
                 }
                 None => self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy()),
@@ -2883,6 +2886,7 @@ impl App {
             Ev::Timer(T_FIT) => self.fit_views(),
             Ev::Timer(crate::capture_offer::TIMER) => self.offer_tick(),
             Ev::Timer(crate::haul::TIMER) => self.on_pop(|a| a.haul_poll(false)),
+            Ev::Timer(T_PLUGIN_DRAG) => self.each(|a| a.poll_plugin_drag()),
             Ev::Timer(T_SPRING) => { let to = self.mouse_view(); self.at_view(to, |a| a.spring_go()); }
             Ev::Timer(T_DRAG) => self.win_drag_late(),
             Ev::Timer(T_START) => self.start_check(),
@@ -2895,7 +2899,7 @@ impl App {
                 self.untimer(T_DESK_VISIBILITY);
                 if self.icon_retries != 0 { self.resume_desktop_icons(); }
             }
-            Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
+            Ev::Timer(T_TRAY_MENU) => self.on_pop(|a| a.tray_menu_tick()),
             Ev::Timer(T_DOCK_WAKE) => self.dock_wake_due(),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }
@@ -3038,7 +3042,7 @@ impl App {
             }
             Ev::AltTabUp(sid) => self.switcher_commit_any(sid),
             Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
-            Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
+            Ev::Display => { self.tray_drag_cancel(); self.each(|a| a.cancel_plugin_drag()); self.timer(T_DISPLAY, 600); }
             Ev::DisplayOff(off) => self.display_changed(off),
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
@@ -3052,6 +3056,8 @@ impl App {
                 self.timer(T_NET_RECHECK, 1200);
                 self.layer_changed(false);
                 self.anim();
+                // 省电时等待动画的定时器已停，恢复供电时应用未必会再报进度。
+                self.busy_tick();
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
                 self.plugins.tell("power",None,"{}");
                 // 睡醒了：睡着时到点的马上补上
@@ -3078,6 +3084,10 @@ impl App {
                 if h == self.bar.surf.hwnd.0 as isize { self.bar_down(0, x, y, true); } else if self.on_title(x, y) { self.run(Act::Win(2)); } else { self.on_down(h, 0, x, y); }
             }
             Ev::Wheel(h, d) => {
+                if self.bar.plugin_drag.is_some() {
+                    if self.bar.plugin_drag.as_ref().is_some_and(|drag| drag.menu_line().is_some()) { self.pop_wheel(d); }
+                    return;
+                }
                 if h == self.bar.surf.hwnd.0 as isize {
                     match self.cfg.bar_wheel {
                         0 => self.wheel_volume(d),
@@ -3090,6 +3100,7 @@ impl App {
                 else if self.is_pop(h) { self.pop_wheel(d); }
             }
             Ev::Key(h, k) => {
+                if VIRTUAL_KEY(k) == VK_ESCAPE && self.bar.plugin_drag.is_some() { self.cancel_plugin_drag(); return; }
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.tray_drag.is_some() { self.tray_drag_cancel(); return; }
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.apps_drag_cancel(true) { return; }
                 if self.is_pop(h) { self.pop_key(k) }
@@ -3098,6 +3109,7 @@ impl App {
             Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { let _ = self.finish_prefs(); }
             Ev::Blur(h) if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) && self.is_pop(h) => self.switcher_cancel(),
             Ev::Blur(h) => if self.is_pop(h) {
+                if self.bar.plugin_drag.is_some() { return; }
                 // 焦点跟随鼠标时，从面板移到顶栏的途中可能短暂激活后面的游戏。
                 // 出界点击由 quiet 的鼠标监听处理，真正切到别的应用仍然收起。
                 if self.dock.panel_game != 0 && unsafe { GetForegroundWindow() }.0 as isize == self.dock.panel_game { return; }
@@ -3107,6 +3119,10 @@ impl App {
                 self.closed_at = Some((k, Instant::now()));
             },
             Ev::Cancel(h) => {
+                if self.is_pop(h) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) {
+                    if let Some(m) = &mut self.tray_menu { m.press = None; }
+                }
+                if self.bar.plugin_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.cancel_plugin_drag(); return; }
                 if self.haul.as_ref().is_some_and(|d| d.owner == h) { self.haul_cancel(); self.close_pop_ex(false); return; }
                 if self.is_pop(h) && self.pop.as_mut().is_some_and(Popup::cancel_selection_drag) { return; }
                 if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
@@ -3687,6 +3703,7 @@ impl App {
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_HELPER => {
                 admin::keys_again();
+                admin::switcher(self.alt_tab_reg && !cfg!(feature = "shot"), self.cfg.alt_tab_skip_full);
                 fx::helper_back();
                 self.draw_prefs();
             }
@@ -3695,6 +3712,18 @@ impl App {
                 for (k, f) in v {
                     if k == crate::settings::DOT_PICKER {
                         if let Ok(color) = f.parse::<u32>() { self.setting(Act::DotColor(Some(color))); }
+                    } else if k == crate::helper::FONT && crate::config::valid_font(&f) {
+                        let old = self.cfg.clone();
+                        self.cfg.custom_font = f;
+                        self.cfg.font = 5;
+                        self.apply(&old);
+                    } else if k == crate::helper::APPS {
+                        let old = self.cfg.clone();
+                        for path in f.lines() {
+                            self.cfg.add_custom_app(path);
+                            self.cfg.hidden.retain(|t| !t.eq_ignore_ascii_case(path));
+                        }
+                        self.apply(&old);
                     } else if k == crate::helper::MANAGER || k == crate::helper::PLAYER {
                         if crate::config::local_exe_path(&f) {
                             if k == crate::helper::PLAYER { self.cfg.idle_player = f; self.dirty_docks(); }
@@ -3854,7 +3883,7 @@ mod tests {
     #[test]
     fn isle_preview_timer_id_is_distinct_from_ui_boost_and_flash_timers() {
         use super::{T_FLASH, T_ISLE, T_ISLE_PREVIEW, T_TRAY_LAYOUT, T_UI_BOOST};
-        let ids = [T_ISLE_PREVIEW, T_TRAY_LAYOUT, T_UI_BOOST, T_ISLE, T_FLASH, crate::capture_offer::TIMER];
+        let ids = [T_ISLE_PREVIEW, T_TRAY_LAYOUT, T_UI_BOOST, T_ISLE, T_FLASH, crate::capture_offer::TIMER, super::T_PLUGIN_DRAG];
         for i in 0..ids.len() {
             for j in (i + 1)..ids.len() {
                 assert_ne!(ids[i], ids[j], "timer ID collision between slots {i} and {j}");

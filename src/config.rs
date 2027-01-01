@@ -151,7 +151,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, cal_badges = false, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
     }
@@ -160,7 +160,7 @@ opts! {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
         divider_width = 13.0, 4.0, 64.0; dock_visible = 100.0, 30.0, 100.0;
         bar_reveal_ms = 200.0, 0.0, 1000.0;
-        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
+        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 100.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
@@ -172,8 +172,9 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
-        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
+        switcher_style = 0, 5; switcher_view = 0, 7; switcher_side = 0, 2;
+        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 6;
         lang = 0, crate::lang::OPTIONS.len() as u8; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3; isle_shot_secs = 0, 6;
@@ -280,6 +281,9 @@ pub struct Config {
     /// 设置列表里插件的先后，没启用的也在内：开关时不换位置。启用的以 plugins 为准，见 line
     pub plug_order: Vec<String>,
     pub bar_keep: Vec<String>,
+    /// 手动收进“更多”的插件。自动溢出的插件只记排序，不强制隐藏。
+    pub bar_more: Vec<String>,
+    pub bar_more_order: Vec<String>,
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
@@ -309,6 +313,9 @@ pub struct Config {
     pub task_manager: String,
     /// 专辑封面在没有播放时打开的本地程序。由用户选择，不接受插件脚本指定的路径。
     pub idle_player: String,
+    pub custom_font: String,
+    pub custom_apps: Vec<String>,
+    pub badge_source: String,
     /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
     pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
@@ -387,19 +394,30 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], bar_more: vec![], bar_more_order: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), custom_font: String::new(), custom_apps: vec![], badge_source: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
-pub fn local_exe_path(path: &str) -> bool {
+pub fn valid_font(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control) && name.encode_utf16().count() < 32
+}
+
+pub fn local_exe_path(path: &str) -> bool { local_program(path, &["exe"]) }
+
+fn local_program(path: &str, extensions: &[&str]) -> bool {
     let p = std::path::Path::new(path);
     matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
-        && p.is_absolute() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && p.is_absolute() && p.extension().is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
         && !path.contains(['"', '\n', '\r', '\0'])
 }
 
 impl Config {
+    pub fn add_custom_app(&mut self, path: &str) {
+        if local_program(path, &["exe", "lnk"]) && !self.custom_apps.iter().any(|t| t.eq_ignore_ascii_case(path)) {
+            self.custom_apps.push(path.into());
+        }
+    }
     pub fn bin_visible(&self) -> bool { self.show_bin || self.pins.iter().any(|p| p.target == crate::drop::BIN) }
 
     pub fn task_manager_target(&self) -> &str {
@@ -480,6 +498,8 @@ impl Config {
                 "glass" => solid = v == "0",
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
                 "bar_keep" => if !v.is_empty() && !c.bar_keep.iter().any(|p| p == v) { c.bar_keep.push(v.into()) },
+                "bar_more" => if !v.is_empty() && !c.bar_more.iter().any(|p| p == v) { c.bar_more.push(v.into()) },
+                "bar_more_order" => if !v.is_empty() && !c.bar_more_order.iter().any(|p| p == v) { c.bar_more_order.push(v.into()) },
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
@@ -513,6 +533,9 @@ impl Config {
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
                 "task_manager" if local_exe_path(v) => c.task_manager = v.into(),
+                "custom_font" if valid_font(v) => c.custom_font = v.into(),
+                "custom_app" => { c.add_custom_app(v); }
+                "badge_source" if !v.chars().any(char::is_control) => c.badge_source = v.into(),
                 "idle_player" if local_exe_path(v) => c.idle_player = v.into(),
                 "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
@@ -554,6 +577,8 @@ impl Config {
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
         for p in &self.bar_keep { s += &format!("bar_keep={p}\n"); }
+        for p in &self.bar_more { s += &format!("bar_more={p}\n"); }
+        for p in &self.bar_more_order { s += &format!("bar_more_order={p}\n"); }
         for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for (key, rule) in &self.placement { s += &format!("placement={}|{key}\n", rule.encode()); }
@@ -575,6 +600,9 @@ impl Config {
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
         if !self.task_manager.is_empty() { s += &format!("task_manager={}\n", self.task_manager); }
+        if !self.custom_font.is_empty() { s += &format!("custom_font={}\n", self.custom_font); }
+        if !self.badge_source.is_empty() { s += &format!("badge_source={}\n", self.badge_source); }
+        for path in &self.custom_apps { s += &format!("custom_app={path}\n"); }
         if !self.idle_player.is_empty() { s += &format!("idle_player={}\n", self.idle_player); }
         if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
@@ -696,6 +724,29 @@ impl Config {
         while a != b { let n = if b > a { a + 1 } else { a - 1 }; l.swap(v[a], v[n]); a = n; }
         self.plugins = l.iter().filter(|p| self.plugins.contains(p)).cloned().collect();
         self.plug_order = l;
+    }
+    /// 只调换目标组里启用的插件，保留其它组、未启用项和独立模块的位置。
+    pub fn bar_insert(&mut self, id: &str, peers: &[String], at: usize, from_more: bool) {
+        if from_more {
+            self.bar_more.retain(|s| s != id);
+            self.bar_keep.retain(|s| s != id);
+            self.bar_keep.push(id.into());
+        }
+        let row: Vec<_> = self.plugins.iter().filter(|s| *s == id || peers.contains(s)).cloned().collect();
+        if let Some(to) = row.get(at.min(row.len().saturating_sub(1))).filter(|to| *to != id) {
+            self.plug_move(id, to, &row);
+        }
+    }
+    /// 列表内部排序不改变常驻偏好，也不影响宽屏上的顶栏先后。
+    pub fn more_insert(&mut self, id: &str, peers: &[String], at: usize, from_bar: bool) {
+        if from_bar {
+            self.bar_keep.retain(|s| s != id);
+            if !self.bar_more.iter().any(|s| s == id) { self.bar_more.push(id.into()); }
+        }
+        let mut order = peers.to_vec();
+        order.insert(at.min(peers.len()), id.into());
+        self.bar_more_order.retain(|s| !order.contains(s));
+        self.bar_more_order.extend(order);
     }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
@@ -921,6 +972,16 @@ mod tests {
         assert!(!look_ok("preview_feishu", "1") && !look_ok("preview_dingtalk", "1"));
     }
     #[test]
+    fn custom_apps_font_and_calendar_round_trip() {
+        let c = Config::parse("custom_app=C:\\Games\\App.exe\ncustom_app=c:\\games\\app.EXE\ncustom_app=D:\\工具.lnk\ncustom_app=C:\\x.bat\ncustom_app=relative.exe\nfont=5\ncustom_font=Test 字体\ncal_badges=1\nbadge_source=holidays");
+        let saved = Config::parse(&c.text());
+        assert_eq!(saved.custom_apps, [r"C:\Games\App.exe", r"D:\工具.lnk"]);
+        assert_eq!(saved.font, 5);
+        assert_eq!(saved.custom_font, "Test 字体");
+        assert!(saved.cal_badges && !Config::default().cal_badges);
+        assert_eq!(saved.badge_source, "holidays");
+    }
+    #[test]
     fn genie_and_tray_options_round_trip() {
         let mut c = Config::parse("genie=1");
         assert!(c.genie_enabled() && c.genie_min && c.genie_open && c.genie_close && c.genie_tray && !c.tray_blink);
@@ -1081,6 +1142,14 @@ mod tests {
         assert!(!look_ok("switcher_here", "1"));
         assert_eq!((d.switcher_w, d.switcher_cols, d.switcher_rows, d.switcher_gap), (208.0, 5.0, 3.0, 10.0));
         assert_eq!((d.switcher_style, d.switcher_alpha, d.switcher_radius), (0, 0.80, 0.0));
+        assert_eq!((d.switcher_view, d.switcher_side), (0, 0));
+        for i in 0..7 {
+            let cfg = Config::parse(&format!("switcher_view={i}\nswitcher_side=1\nswitcher_style=2\n"));
+            let cfg = Config::parse(&cfg.text());
+            assert_eq!((cfg.switcher_view, cfg.switcher_side, cfg.switcher_style), (i, 1, 2));
+        }
+        let invalid = Config::parse("switcher_view=7\nswitcher_side=2");
+        assert_eq!((invalid.switcher_view, invalid.switcher_side), (0, 0));
         // 旧配置中残留的 switcher_h 会被自动忽略，不影响解析
         let c = Config::parse("alt_tab=1\nalt_tab_skip_full=1\nswitcher_delay_on=0\nswitcher_delay=240\nswitcher_here=1\nswitcher_w=260\nswitcher_h=180\nswitcher_cols=6\nswitcher_rows=4\nswitcher_gap=14\nswitcher_style=2\nswitcher_alpha=0.65\nswitcher_radius=18\n");
         let rt = Config::parse(&c.text());
@@ -1167,6 +1236,26 @@ mod tests {
         c.set_secs(false);
         c.set_clock_lunar(false);
         assert_eq!(c.clock, t!("clock.1"));
+    }
+    #[test]
+    fn plugin_drag_preserves_manual_choices_and_other_groups() {
+        let mut c = Config::parse("plugin=a\nplugin=isle\nplugin=b\nplugin=c\nbar_keep=b\nbar_more_order=other");
+        c.more_insert("b", &["c".into()], 1, true);
+        assert!(c.bar_keep.is_empty());
+        let mut c = Config::parse(&c.text());
+        assert_eq!(c.bar_more, ["b"]);
+        assert_eq!(c.bar_more_order, ["other", "c", "b"]);
+        c.more_insert("c", &["b".into()], 1, false);
+        assert_eq!(c.bar_more_order, ["other", "b", "c"]);
+        assert_eq!(c.bar_more, ["b"]);
+        assert_eq!(c.plugins, ["a", "isle", "b", "c"]);
+        c.bar_insert("b", &["a".into()], 0, true);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        assert!(c.bar_more.is_empty());
+        assert_eq!(c.bar_keep, ["b"]);
+        c.bar_insert("b", &["a".into()], 1, false);
+        assert_eq!(c.plugins, ["a", "isle", "b", "c"]);
+        assert_eq!(c.bar_keep, ["b"]);
     }
     #[test]
     fn plugin_order() {

@@ -37,7 +37,7 @@ impl App {
     }
 
     pub fn tray_hover(&mut self, from: TrayFrom, now: Option<Key>) {
-        let now = now.filter(|_| self.tray_drag.is_none() && self.bar.hold.is_none() && self.tray_menu.is_none());
+        let now = now.filter(|_| self.tray_drag.is_none() && self.bar.hold.is_none() && self.bar.plugin_drag.is_none() && self.tray_menu.is_none());
         let old = self.bar.on_tray.as_ref().map(|h| (h.from, h.key));
         // 窗口切换时，原窗口的离开消息可能比新窗口的移入更晚。
         if now.is_none() && old.is_none_or(|(src, _)| src != from) { return; }

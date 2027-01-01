@@ -809,6 +809,27 @@ impl Plugin {
         let mut memo = [None; 64];
         self.field_shown_memo(f, &mut val, &mut memo, 0, 0)
     }
+    /// 按依赖关系展示设置，保留清单顺序用于旧版兼容、脚本和配置读写。
+    /// 多个条件取第一个有效父项定位，可见性仍由所有条件共同决定。
+    pub fn field_rows(&self) -> Vec<(usize, Option<usize>)> {
+        let n = self.fields.len().min(64);
+        let mut parents = [None; 64];
+        for (i, f) in self.fields.iter().take(n).enumerate() {
+            parents[i] = f.when.iter().find_map(|(key, _)| self.fields[..n].iter().position(|p| p.key == *key && p.key != f.key));
+        }
+        fn append(out: &mut Vec<(usize, Option<usize>)>, parents: &[Option<usize>], i: usize, root: Option<usize>) {
+            out.push((i, root));
+            for (j, p) in parents.iter().enumerate() {
+                if *p == Some(i) { append(out, parents, j, root.or(Some(i))); }
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        // 每项只有一个展示父项，循环依赖没有根，和 fields_shown 一样隐藏。
+        for i in 0..n {
+            if parents[i].is_none() { append(&mut out, &parents[..n], i, None); }
+        }
+        out
+    }
     /// 批量计算所有字段可见性，整页共享同一份 64 槽栈上备忘录（无堆分配），避免多层共享依赖重复递归
     pub fn fields_shown<'a>(&self, mut val: impl FnMut(&str) -> Option<&'a str>) -> [bool; 64] {
         let mut memo = [None; 64];
@@ -2577,6 +2598,22 @@ mod tests {
         n.field_opts.insert("cmd".into(), vec![("Auto".into(), String::new())]);
         n.reset();
         assert!(n.field_opts.is_empty());
+    }
+
+    #[test]
+    fn field_rows_keep_nested_options_together() {
+        let src = "name=Test
+set=detail | Detail | switch 1
+set=other | Other | switch 1
+set=child | Child | switch 1
+set=parent | Parent | switch 1
+set=last | Last | switch 1
+when=detail:child=1
+when=child,last:parent=1";
+        let p = Plugin::parse_in("zh", "w", PathBuf::new(), src.into(), &[]);
+        assert_eq!(p.field_rows(), [(1,None), (3,None), (2,Some(3)), (0,Some(3)), (4,Some(3))]);
+        let shown = p.fields_shown(|k| (k == "parent").then_some("0"));
+        assert_eq!(&shown[..5], &[false, true, false, true, false]);
     }
 
     #[test]

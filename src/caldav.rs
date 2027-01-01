@@ -31,6 +31,9 @@ pub struct Event {
     /// 事件所属日历的稳定身份（CalDAV 用日历的 target 地址，ICS 用来源名）
     #[serde(default)]
     pub calendar_id: String,
+    /// 合并启用来源时补齐，缓存仍按来源分别存储。
+    #[serde(skip)]
+    pub source_id: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -325,7 +328,12 @@ fn save_cache(id: &str, events: &[Event]) -> Result<(), String> {
     std::fs::write(cache(id), protect(&plain, true)?).map_err(|e| e.to_string())
 }
 fn rebuild(by: &HashMap<String, Vec<Event>>, enabled: &[Source]) -> Vec<Event> {
-    let mut v: Vec<Event> = enabled.iter().filter_map(|s| by.get(&s.id)).flat_map(|e| e.iter().cloned()).collect();
+    let mut v: Vec<Event> = enabled.iter().flat_map(|s| {
+        by.get(&s.id).into_iter().flatten().cloned().map(move |mut e| {
+            e.source_id.clone_from(&s.id);
+            e
+        })
+    }).collect();
     v.sort_by_key(|e| (e.start, e.end, e.title.clone()));
     v
 }
@@ -1111,7 +1119,7 @@ fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> 
     };
     let title = unescape(&field(block, "SUMMARY").unwrap_or_else(|| "（无标题）".into()));
     let uid = field(block, "UID").unwrap_or_default();
-    Some(Event { title, calendar: calendar.into(), start, end, all_day, uid, tz, zone, calendar_id: calendar_id.into() })
+    Some(Event { title, calendar: calendar.into(), start, end, all_day, uid, tz, zone, calendar_id: calendar_id.into(), source_id: String::new() })
 }
 /// 解析时间字段，同时返回 (UTC 时刻, 该时刻的本地偏移, 事件自己的时区)：
 /// 时区是 "Z"（UTC）、空（浮动时间）或 TZID；重复规则按本地日期递推时要用
@@ -1452,12 +1460,12 @@ mod tests {
         let e = parse_events(ics, "工作").unwrap();
         assert_eq!(e.len(), 4);
         assert_eq!(e[3].start - e[0].start, 3 * 7 * 86400);
-        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }];
+        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
         let merged = merge_events(old, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4, "刷新窗口内的旧数据应由新结果替换");
         let merged = merge_events(merged, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4);
-        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }];
+        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
         let merged = merge_events(old, e.clone(), 100_000, 200_000);
         assert_eq!(merged.len(), 5, "刷新窗口外的历史必须保留");
     }
@@ -1467,8 +1475,8 @@ mod tests {
         let now = 1_000_000i64;
         let day = 86400i64;
         let old = vec![
-            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() },
-            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() },
+            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
+            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
         ];
         let merged = merge_events(old, vec![], now - 565 * day, now + 565 * day);
         assert_eq!(merged.len(), 1, "窗口外的旧历史应保留，窗口内由新结果替换");
