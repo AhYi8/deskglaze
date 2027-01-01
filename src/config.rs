@@ -280,6 +280,9 @@ pub struct Config {
     /// 设置列表里插件的先后，没启用的也在内：开关时不换位置。启用的以 plugins 为准，见 line
     pub plug_order: Vec<String>,
     pub bar_keep: Vec<String>,
+    /// 手动收进“更多”的插件。自动溢出的插件只记排序，不强制隐藏。
+    pub bar_more: Vec<String>,
+    pub bar_more_order: Vec<String>,
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
@@ -390,7 +393,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), custom_font: String::new(), custom_apps: vec![], badge_source: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], bar_more: vec![], bar_more_order: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), custom_font: String::new(), custom_apps: vec![], badge_source: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -494,6 +497,8 @@ impl Config {
                 "glass" => solid = v == "0",
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
                 "bar_keep" => if !v.is_empty() && !c.bar_keep.iter().any(|p| p == v) { c.bar_keep.push(v.into()) },
+                "bar_more" => if !v.is_empty() && !c.bar_more.iter().any(|p| p == v) { c.bar_more.push(v.into()) },
+                "bar_more_order" => if !v.is_empty() && !c.bar_more_order.iter().any(|p| p == v) { c.bar_more_order.push(v.into()) },
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
@@ -571,6 +576,8 @@ impl Config {
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
         for p in &self.bar_keep { s += &format!("bar_keep={p}\n"); }
+        for p in &self.bar_more { s += &format!("bar_more={p}\n"); }
+        for p in &self.bar_more_order { s += &format!("bar_more_order={p}\n"); }
         for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for (key, rule) in &self.placement { s += &format!("placement={}|{key}\n", rule.encode()); }
@@ -716,6 +723,29 @@ impl Config {
         while a != b { let n = if b > a { a + 1 } else { a - 1 }; l.swap(v[a], v[n]); a = n; }
         self.plugins = l.iter().filter(|p| self.plugins.contains(p)).cloned().collect();
         self.plug_order = l;
+    }
+    /// 只调换目标组里启用的插件，保留其它组、未启用项和独立模块的位置。
+    pub fn bar_insert(&mut self, id: &str, peers: &[String], at: usize, from_more: bool) {
+        if from_more {
+            self.bar_more.retain(|s| s != id);
+            self.bar_keep.retain(|s| s != id);
+            self.bar_keep.push(id.into());
+        }
+        let row: Vec<_> = self.plugins.iter().filter(|s| *s == id || peers.contains(s)).cloned().collect();
+        if let Some(to) = row.get(at.min(row.len().saturating_sub(1))).filter(|to| *to != id) {
+            self.plug_move(id, to, &row);
+        }
+    }
+    /// 列表内部排序不改变常驻偏好，也不影响宽屏上的顶栏先后。
+    pub fn more_insert(&mut self, id: &str, peers: &[String], at: usize, from_bar: bool) {
+        if from_bar {
+            self.bar_keep.retain(|s| s != id);
+            if !self.bar_more.iter().any(|s| s == id) { self.bar_more.push(id.into()); }
+        }
+        let mut order = peers.to_vec();
+        order.insert(at.min(peers.len()), id.into());
+        self.bar_more_order.retain(|s| !order.contains(s));
+        self.bar_more_order.extend(order);
     }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
@@ -1197,6 +1227,26 @@ mod tests {
         c.set_secs(false);
         c.set_clock_lunar(false);
         assert_eq!(c.clock, t!("clock.1"));
+    }
+    #[test]
+    fn plugin_drag_preserves_manual_choices_and_other_groups() {
+        let mut c = Config::parse("plugin=a\nplugin=isle\nplugin=b\nplugin=c\nbar_keep=b\nbar_more_order=other");
+        c.more_insert("b", &["c".into()], 1, true);
+        assert!(c.bar_keep.is_empty());
+        let mut c = Config::parse(&c.text());
+        assert_eq!(c.bar_more, ["b"]);
+        assert_eq!(c.bar_more_order, ["other", "c", "b"]);
+        c.more_insert("c", &["b".into()], 1, false);
+        assert_eq!(c.bar_more_order, ["other", "b", "c"]);
+        assert_eq!(c.bar_more, ["b"]);
+        assert_eq!(c.plugins, ["a", "isle", "b", "c"]);
+        c.bar_insert("b", &["a".into()], 0, true);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        assert!(c.bar_more.is_empty());
+        assert_eq!(c.bar_keep, ["b"]);
+        c.bar_insert("b", &["a".into()], 1, false);
+        assert_eq!(c.plugins, ["a", "isle", "b", "c"]);
+        assert_eq!(c.bar_keep, ["b"]);
     }
     #[test]
     fn plugin_order() {

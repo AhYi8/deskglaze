@@ -2,6 +2,7 @@
 mod adaptive;
 pub(crate) mod edge;
 mod floating;
+mod plugin_drag;
 mod tray_tip;
 use crate::app::App;
 use crate::dock::K;
@@ -95,6 +96,8 @@ pub struct Bar {
     pub hits: Vec<(R, Hit)>,
     /// 各区按原顺序收起的插件。
     overflow: [Vec<usize>; 3],
+    plugin_zones: [Vec<usize>; 3],
+    pub(crate) plugin_drag: Option<plugin_drag::PluginDrag>,
     pub hover: Option<Hit>,
     /// 音乐动画的位置
     pub eq: Option<R>,
@@ -151,7 +154,7 @@ impl Bar {
         Ok(Bar {
             edge: None,
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: Default::default(), hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
+            surf, sensor, hits: vec![], overflow: Default::default(), plugin_zones: Default::default(), plugin_drag: None, hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -700,20 +703,30 @@ impl App {
             });
         }
         if c.float_islands { self.expand_module(&mut zones, available, space); }
-        let (compact, overflow) = adaptive::fit(&mut zones, available, space, |i| {
+        for (ids, row) in self.bar.plugin_zones.iter_mut().zip(&zones) {
+            ids.clear();
+            ids.extend(row.iter().filter_map(|p| if let Hit::Plug(i) = p.hit { Some(i) } else { None }));
+        }
+        let (compact, mut overflow) = adaptive::fit(&mut zones, available, space, |i| self.cfg.bar_more.contains(&self.plugins.list[i].id), |i| {
             let p = &self.plugins.list[i];
             let line = &p.bar;
             let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
             let short = if line.compact.is_empty() || line.box_w > 0.0 { 0.0 } else {
                 self.g.width(&line.compact, c.bar_font, c.bar_bold).ceil() + if icon == 0.0 { 14.0 } else { icon + 5.0 }
             };
-            let priority = if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
+            let priority = if self.cfg.bar_keep.last() == Some(&p.id) { 102 }
+                else if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
             adaptive::Options { priority, short, icon }
         }, |z| {
             let label = t!("bar.plugin.more");
             Piece { w: self.g.width(label, c.bar_font, c.bar_bold).ceil() + 28.0,
                 hit: Hit::PluginOverflow(z), d: D::Text(label.into(), c.bar_bold, Al::C) }
         });
+        if !self.cfg.bar_more_order.is_empty() {
+            for ids in &mut overflow {
+                ids.sort_by_key(|&i| self.cfg.bar_more_order.iter().position(|id| id == &self.plugins.list[i].id).unwrap_or(usize::MAX));
+            }
+        }
         self.bar.overflow = overflow;
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
@@ -730,7 +743,6 @@ impl App {
 
         let mut hits: Vec<(R, Hit)> = vec![];
         // 单独放的不参加拖动排序
-        let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
         // 任务按钮增减：别的滑过去让位。其他时候位置变了（时间、网速变宽）照旧直接就位
         let now: Vec<String> = zones.iter().flatten().filter(|p| matches!(p.hit, Hit::Task(_) | Hit::Win(_))).map(|p| name(&p.hit)).collect();
         self.bar.go.still.set(!self.fx_ok());
@@ -783,7 +795,7 @@ impl App {
             row: pos.iter().enumerate().flat_map(|(z, &(x, from, to))| zones[z][from..to].iter().scan(x, |x, p| { let at = *x; *x += p.w; Some((p.hit.clone(), at, p.w, mark_of(p))) })).collect(),
         };
         let rest = !appearing && !b.dirty && !b.flow && b.carry.is_none() && b.hide == 0.0 && !b.go.moving() && b.departures.borrow().is_empty()
-            && drag.is_none() && !c.float_islands && !b.surf.lifted();
+            && drag.is_none() && b.plugin_drag.is_none() && !c.float_islands && !b.surf.lifted();
         let span = part.filter(|_| rest).and_then(|p| b.laid.as_ref()?.touched(&laid, p));
         // 正好切在两块之间：多留一点会切到旁边胶囊的圆角，边上的抗锯齿就和整条画的不一样
         let part = span.map(|(l, r)| R::new(l, 0.0, r - l, b.surf.h as f32 / s));
@@ -814,7 +826,7 @@ impl App {
             if let Some(k) = &b.carry {
                 let kind = |i: usize| std::mem::discriminant(&row[i].0.hit);
                 held = row.iter().position(|p| name(&p.0.hit) == k.key);
-                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h)) && !matches!(row[*i].0.hit, Hit::Plug(p) if alone.contains(&p))).collect();
+                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h))).collect();
                 for &i in &same {
                     let (p, x, _) = row[i];
                     row[i].2 = if held == Some(i) {
@@ -1049,6 +1061,9 @@ impl App {
                     }
                 }
             }
+            if let Some(lx) = b.plugin_drag.as_ref().and_then(|d| d.bar_line()) {
+                g.fill(R::new(lx - 1.5, y + 4., 3., bh - 8.), 1.5, g.accent);
+            }
             if let Some(d) = drag {
                 if let TrayDrop::Bar(idx, lx) = d.drop {
                     if d.from == TrayFrom::Pop || drag_bar_idx != Some(idx) {
@@ -1117,7 +1132,12 @@ impl App {
             }
         }
         // 插件只有左键能拖，右键照旧按下就出菜单
-        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_))) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_))) {
+        if b == 0 {
+            if let Some(Hit::Plug(i)) = hit {
+                return self.start_plugin_drag(i, false, x, y);
+            }
+        }
+        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..))) = hit {
             if matches!(h, Hit::Task(_) | Hit::Win(_)) {
                 if self.pop.is_some() { self.take_front(); }
                 self.untimer(crate::app::T_HOVER);
@@ -1135,6 +1155,7 @@ impl App {
         self.bar_click(if dbl { 3 } else { b }, x, y);
     }
     pub fn bar_up(&mut self, b: u8, x: i32, y: i32) {
+        if self.plugin_drag_up(self.bar.surf.hwnd.0 as isize, b, x, y) { return; }
         let Some(d) = self.bar.hold.take() else { return };
         if !self.bar.cursor_over() { self.bar.mouse = false; }
         self.bar.dirty = true;
@@ -1142,7 +1163,6 @@ impl App {
         if d.on {
             if let Some(c) = &mut self.bar.carry { c.release(); }
             if matches!(d.hit, Hit::Task(_)) { self.save_pins(); self.cfg.save(); self.sync_dock(); }
-            if matches!(d.hit, Hit::Plug(_)) { self.cfg.save(); self.home(|a| a.draw_prefs()); }
             self.bar.hover = self.bar_hit(x, y);
             return self.draw_bar();
         }
@@ -1158,14 +1178,12 @@ impl App {
     }
     /// 拖到一半鼠标被抢走（弹出了系统对话框、锁屏）：就地放下，不会一直粘在鼠标上
     pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } }
-    /// 按住任务按钮或插件拖动：越过哪个就排到哪里。返回是否正在按住
+    /// 按住任务按钮拖动：越过哪个就排到哪里。返回是否正在按住
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
-        // 单独放的插件在设置里换位置，这里只能点
-        let fixed = matches!(self.bar.hold.as_ref().map(|d| &d.hit), Some(Hit::Plug(i)) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
         let Some(d) = &mut self.bar.hold else { return false };
         // 顶栏的合并任务按钮和 Dock 共用固定顺序。
-        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) || self.cfg.dock_lock && matches!(d.hit, Hit::Task(_)) { return true; }
+        if d.b != 0 || matches!(d.hit, Hit::Tray(..)) || self.cfg.dock_lock && matches!(d.hit, Hit::Task(_)) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;
@@ -1177,11 +1195,10 @@ impl App {
             // 先按原来的先后画一次，记下各自从哪里出发
             self.draw_bar();
         }
-        let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
         let (Some(hit), Some(c)) = (self.bar.hold.as_ref().map(|d| d.hit.clone()), &mut self.bar.carry) else { return true };
         c.nudge((lx, 0.0));
         // 只在同类之间排
-        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit) && !matches!(h.1, Hit::Plug(i) if alone.contains(&i))).cloned().unzip();
+        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit)).cloned().unzip();
         let Some(from) = hs.iter().position(|h| *h == hit) else { return true };
         let to = slot(&rs, from, c.want(rs[from]).0);
         if to == from { return true; }
@@ -1194,11 +1211,6 @@ impl App {
             (Hit::Win(a), Hit::Win(b)) => {
                 let at = |h: &isize| self.win_order.iter().position(|x| x == h);
                 if let (Some(i), Some(j)) = (at(a), at(b)) { let h = self.win_order.remove(i); self.win_order.insert(j, h); self.draw_bars(); }
-            }
-            (Hit::Plug(a), Hit::Plug(b)) => {
-                // 拖动途中插件可能被重新载入，序号不一定还有效
-                let id = |k: &usize| self.plugins.list.get(*k).map(|p| p.id.clone());
-                if let (Some(a), Some(b)) = (id(a), id(b)) { self.plug_move(&a, &b); self.draw_bars(); }
             }
             _ => {}
         }
@@ -1269,8 +1281,7 @@ impl App {
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::PluginOverflow(z) => {
-                let menu = self.bar.overflow[z].iter().filter_map(|&i| self.plugins.list.get(i))
-                    .map(|p| bar_plugin_item(p, r)).collect();
+                let menu = self.plugin_overflow_menu(z, r);
                 self.toggle(Kind::Menu(menu),At::Mid(r.x+r.w/2.));
             }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
@@ -1390,7 +1401,7 @@ impl App {
         unsafe { SetCapture(cap); }
     }
 
-    fn tray_drag_screen(&self, h: isize, x: i32, y: i32) -> Option<(i32, i32)> {
+    fn drag_screen(&self, h: isize, x: i32, y: i32) -> Option<(i32, i32)> {
         if h == self.bar.surf.hwnd.0 as isize { Some((self.bar.surf.x + x, self.bar.surf.y + y)) }
         else { self.pop.as_ref().filter(|p| p.surf.hwnd.0 as isize == h).map(|p| (p.surf.x + x, p.surf.y + y)) }
     }
@@ -1473,7 +1484,7 @@ impl App {
 
     pub fn tray_drag_move(&mut self, h: isize, x: i32, y: i32) -> bool {
         if self.tray_drag.as_ref().is_none_or(|d| d.cap.0 as isize != h) { return false; }
-        let Some((sx, sy)) = self.tray_drag_screen(h, x, y) else { return true };
+        let Some((sx, sy)) = self.drag_screen(h, x, y) else { return true };
         let mut started = false;
         if let Some(d) = &mut self.tray_drag {
             if !d.on {
@@ -1525,7 +1536,7 @@ impl App {
     pub fn tray_drag_up(&mut self, h: isize, b: u8, x: i32, y: i32) -> bool {
         if self.tray_drag.as_ref().is_none_or(|d| d.cap.0 as isize != h) { return false; }
         if b != 0 { return true; }
-        let pt = self.tray_drag_screen(h, x, y);
+        let pt = self.drag_screen(h, x, y);
         let Some(d) = self.tray_drag.take() else { return false };
         if !self.bar.cursor_over() { self.bar.mouse = false; }
         self.bar.dirty = true;

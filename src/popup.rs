@@ -1112,7 +1112,7 @@ impl App {
                 crate::switcher::OpenOutcome::Failed => { self.switcher_handle_draw_failed(); return; }
             }
         }
-        if !quiet && !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
+        if !quiet && !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() && self.bar.plugin_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
         self.apps_focus();
         self.dock.dirty = true;
     }
@@ -1157,6 +1157,7 @@ impl App {
         self.cancel_menu_sub();
         self.pop_fx();
         let Some(p) = self.pop.take() else { return };
+        if self.bar.plugin_drag.as_ref().is_some_and(|d| d.cap == p.surf.hwnd) { self.cancel_plugin_drag(); }
         if self.haul.as_ref().is_some_and(|d| d.owner == p.surf.hwnd.0 as isize) { self.haul_cancel(); }
         self.hold_chrome(0);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
@@ -1951,6 +1952,9 @@ impl App {
                     }
                     y += i.height();
                 }
+                if let Some(line) = self.bar.plugin_drag.as_ref().and_then(|d| d.menu_line()) {
+                    g.fill(R::new(M + 7., line - 1., w - 20., 2.), 1., g.accent);
+                }
                 if let Some(rail) = rail {
                     g.clip(None);
                     rail.draw(g, p, hits, g.fg2());
@@ -2483,6 +2487,7 @@ impl App {
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
         if self.haul.as_ref().is_some_and(|d| d.owner == h) { return; }
+        if self.plugin_drag_move(h, x, y) { return; }
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { crate::fx::warm(); return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
@@ -2668,7 +2673,7 @@ impl App {
             self.timer(T_LEAVE, 220);
         } else if h == self.bar.surf.hwnd.0 as isize {
             // 拖着的时候鼠标在外面也算
-            if self.bar.hold.as_ref().is_some_and(|d| d.on) { return; }
+            if self.bar.plugin_drag.is_some() || self.bar.hold.as_ref().is_some_and(|d| d.on) { return; }
             if !self.bar.cursor_over() {
                 self.bar.mouse = false;
                 self.bar.dirty = true;
@@ -2778,6 +2783,10 @@ impl App {
                 }
             }
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
+                if let (0, Act::PlugBar(id, _)) = (b, &a) {
+                    if let Some(i) = self.bar_menu_plugin(id) { self.start_plugin_drag(i, true, x, y); }
+                    return;
+                }
                 if b == 0 && text_focus(&a) {
                     let m = p.mouse;
                     let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0
@@ -2865,6 +2874,7 @@ impl App {
         if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }
+        if self.plugin_drag_up(h, b, x, y) { return; }
         if self.is_isle(h) { return self.island_up(b, x, y); }
         let toast = self.is_toast(h);
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
@@ -2945,6 +2955,7 @@ impl App {
             if own { self.timer(T_TOAST, 300); } else { self.untimer(T_TOAST); }
         }
         match (b, a) {
+            (0, Act::PlugBar(..)) => {} // 仅由对应的左键按下、松开触发，取消拖动后不误点。
             (0, a) => self.run(a),
             (1, a @ Act::PlugBar(..)) => { self.cascade_current(&a, false); }
             (2, Act::SwitchPick(i) | Act::SwitchClose(i)) => self.switcher_close_at(i),
@@ -3486,8 +3497,8 @@ impl App {
             }
             Act::KeepOnBar(id) => {
                 if self.cfg.bar_keep.contains(id) { self.cfg.bar_keep.retain(|p| p != id); }
-                else { self.cfg.bar_keep.push(id.clone()); }
-                self.cfg.save();
+                else { self.cfg.bar_more.retain(|p| p != id); self.cfg.bar_keep.push(id.clone()); }
+                self.save_cfg();
                 self.close_pop();
                 self.each(|a| a.bar.dirty = true);
                 return;
