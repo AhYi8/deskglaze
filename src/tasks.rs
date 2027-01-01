@@ -213,9 +213,41 @@ fn prop_string(ps: &IPropertyStore, k: &PROPERTYKEY) -> Option<String> {
     }
 }
 
-fn window_aumid(h: HWND) -> Option<String> {
-    let ps: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(h) }.ok()?;
-    prop_string(&ps, &PKEY_AppUserModel_ID)
+fn chrome(exe: &str) -> bool {
+    exe.rsplit(['\\', '/']).next().is_some_and(|s| s.eq_ignore_ascii_case("chrome.exe"))
+}
+
+// Chrome 多个用户可共用一个进程。只从窗口的重启属性、快捷方式或窗口 AUMID 认目录，
+// 不保存重启命令中的网址或其它参数。普通 Default 沿用原键，PWA 仍按各自的 ID。
+fn chrome_profile(exe: &str, id: &str, argv: &[String]) -> Option<Prog> {
+    if !chrome(exe) || id.contains('!') || id.contains("_crx_") || id.contains("-pwa") { return None; }
+    let arg = argv.iter().rev().find_map(|s| s.strip_prefix("--profile-directory="));
+    let name = if let Some(p) = arg {
+        if p.eq_ignore_ascii_case("Default") || p.is_empty() || p == "." || p == ".."
+            || p.contains(['/', '\\', ':', '"', '|']) || p.chars().any(char::is_control) { return None; }
+        p.to_owned()
+    } else {
+        let lower = id.to_ascii_lowercase();
+        let (_, n) = lower.rsplit_once(".userdata.profile")?;
+        if n.is_empty() || !n.bytes().all(|d| d.is_ascii_digit()) { return None; }
+        format!("Profile {n}")
+    };
+    Some(Prog {
+        key: format!("{}|profile:{}", steady(exe).to_lowercase(), name.to_lowercase()),
+        args: format!("--profile-directory=\"{name}\""),
+    })
+}
+
+fn window_identity(h: HWND, pid: u32, exe: &str) -> (String, Option<(Prog, String)>) {
+    let ps: Option<IPropertyStore> = unsafe { SHGetPropertyStoreForWindow(h) }.ok();
+    let id = ps.as_ref().and_then(|ps| prop_string(ps, &PKEY_AppUserModel_ID))
+        .or_else(|| process_aumid(pid)).unwrap_or_default();
+    let prog = if chrome(exe) {
+        let cmd = ps.as_ref().and_then(|ps| prop_string(ps, &PKEY_AppUserModel_RelaunchCommand));
+        let args = cmd.as_deref().map(split_cmd).unwrap_or_default();
+        chrome_profile(exe, &id, &args).map(|p| (p, exe.to_owned()))
+    } else { prog_of(pid, exe) };
+    (id, prog)
 }
 
 pub fn title_of(h: HWND) -> String {
@@ -402,10 +434,9 @@ impl Tasks {
             let fresh = self.cache.get(&id).is_none_or(|c| c.0 != pid);
             if fresh {
                 let exe = exe_of(pid).unwrap_or_default();
-                let aumid = window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default();
+                let (aumid, prog) = window_identity(h, pid, &exe);
                 // UWP 宿主窗口可能尚未写入 AUMID，下次再认
                 if exe.to_lowercase().ends_with("applicationframehost.exe") && aumid.is_empty() { continue; }
-                let prog = prog_of(pid, &exe);
                 self.cache.insert(id, (pid, exe, aumid, prog));
             }
             let (_, exe, aumid, prog) = self.cache[&id].clone();
@@ -1047,17 +1078,22 @@ pub fn pin_key(t: &str, args: &str) -> String {
 
 /// 归组键及开始菜单或快捷方式声明的应用 ID。Java / Python 还要根据参数识别程序。
 pub fn pin_identity(t: &str, args: &str) -> (String, String) {
-    prog(t, &split_args(args)).map(|p| (p.key, String::new())).unwrap_or_else(|| target_identity(t))
+    let argv = split_args(args);
+    prog(t, &argv).or_else(|| chrome_profile(t, "", &argv))
+        .map(|p| (p.key, String::new())).unwrap_or_else(|| target_identity_with_args(t, &argv))
 }
 
 /// 固定项目标 → 归组键
-pub fn target_key(t: &str) -> String { target_identity(t).0 }
+pub fn target_key(t: &str) -> String { target_identity_with_args(t, &[]).0 }
 
-fn target_identity(t: &str) -> (String, String) {
+fn target_identity_with_args(t: &str, extra: &[String]) -> (String, String) {
     if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
         // AppsFolder 里的桌面应用会以 {已知文件夹GUID}\路径 或自定义 AUMID 表示
         if a.contains('!') { return (a.to_lowercase(), a.into()); }
-        if let Some(p) = appsfolder_exe(t) { return (steady(&p).to_lowercase(), a.into()); }
+        if let Some(p) = appsfolder_exe(t) {
+            let key = chrome_profile(&p, a, extra).map_or_else(|| steady(&p).to_lowercase(), |p| p.key);
+            return (key, a.into());
+        }
         return (a.to_lowercase(), a.into());
     }
     if t.to_lowercase().ends_with(".lnk") {
@@ -1065,7 +1101,10 @@ fn target_identity(t: &str) -> (String, String) {
             if exe.is_empty() && t.to_lowercase().ends_with("file explorer.lnk") {
                 return (format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase(), id);
             }
-            let key = prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
+            let mut argv = split_args(&args);
+            if chrome(&exe) { argv.extend_from_slice(extra); }
+            let key = prog(&exe, &argv).or_else(|| chrome_profile(&exe, &id, &argv))
+                .map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
             return (key, id);
         }
     }
@@ -3836,6 +3875,35 @@ mod tests {
     }
 
     #[test]
+    fn chrome_links_keep_their_own_profile_directory() {
+        let dir = std::env::temp_dir();
+        let target = dir.join("chrome.exe");
+        let exe = target.to_str().unwrap();
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut keys = vec![];
+            for number in [1, 2] {
+                let f = dir.join(format!("deskglaze-profile-{}-{number}.lnk", std::process::id()));
+                let path = f.to_str().unwrap();
+                let args = format!("--profile-directory=\"Profile {number}\"");
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(&HSTRING::from(exe)).unwrap();
+                link.SetArguments(&HSTRING::from(&args)).unwrap();
+                link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path), true).unwrap();
+                drop(link);
+                let key = target_key(path);
+                let resolved = read_link(path).unwrap();
+                let _ = std::fs::remove_file(&f);
+                assert_eq!(resolved.args, args);
+                assert_eq!(key, pin_key(exe, &args));
+                keys.push(key);
+            }
+            if com.is_ok() { CoUninitialize(); }
+            assert_ne!(keys[0], keys[1]);
+        }
+    }
+
+    #[test]
     fn pin_command_adds_to_shortcut_without_changing_it() {
         let dir = std::env::temp_dir();
         let file = dir.join(format!("DeskGlaze 参数 {}.lnk", std::process::id()));
@@ -4510,6 +4578,22 @@ mod prog_tests {
     fn live_hosted_windows() {
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
         for w in Tasks::new().list().iter().filter(|w| host(&w.exe).is_some()) { println!("{} | {} | {:?}", w.title, w.key, w.open); }
+    }
+
+    #[test]
+    fn chrome_profiles_match_shortcuts_and_shared_process_windows() {
+        let exe = r"C:\Google\Chrome\Application\chrome.exe";
+        let pin = pin_key(exe, r#"--profile-directory="Profile 1" --source-shortcut-location=taskbar"#);
+        let two = pin_key(exe, r#"--profile-directory="Profile 2""#);
+        assert_ne!(pin, two);
+        assert_eq!(chrome_profile(exe, "Chrome.UserData.Profile1", &[]).unwrap().key, pin);
+        let window = chrome_profile(exe, "Chrome", &split_cmd(r#"chrome.exe --profile-directory="Profile 2" https://example.org"#)).unwrap();
+        assert_eq!(window.key, two);
+        assert_eq!(window.args, r#"--profile-directory="Profile 2""#);
+        assert_eq!(pin_key(exe, "--profile-directory=Default"), target_key(exe));
+        assert_eq!(pin_key(exe, "--profile-directory=../escape"), target_key(exe));
+        assert!(chrome_profile(exe, "Chrome._crx_chat", &split_args(&window.args)).is_none());
+        assert!(chrome_profile("editor.exe", "Chrome", &split_args(&window.args)).is_none());
     }
 
     #[test]

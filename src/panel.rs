@@ -748,7 +748,7 @@ pub fn wrap_kept(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> std::rc::Rc
     use std::hash::{Hash, Hasher};
     thread_local! { static KEPT: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<String>>>> = Default::default(); }
     let mut k = std::hash::DefaultHasher::new();
-    (s, size.to_bits(), w.to_bits(), max, g.font).hash(&mut k);
+    (s, size.to_bits(), w.to_bits(), max, g.font, &g.font_name).hash(&mut k);
     let k = k.finish();
     KEPT.with(|m| {
         if let Some(v) = m.borrow().get(&k) { return v.clone(); }

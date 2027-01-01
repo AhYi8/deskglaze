@@ -538,7 +538,8 @@ fn main() {
                 Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"),
                 Some("task-manager") => helper::pick_file(Some(t!("set.manager.choose"))),
                 Some("idle-player") => helper::pick_file(Some(t!("set.player.choose"))),
-                Some(k) => helper::pick_many(k == "folder"),
+                Some("font") => helper::pick_font(args.get(2).map(String::as_str).unwrap_or("")),
+                Some(k) => helper::pick_many(k == "folder", k == "custom-apps"),
                 None => helper::pick_file(None),
             }
             return;

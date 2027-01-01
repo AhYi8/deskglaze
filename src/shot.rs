@@ -3206,6 +3206,170 @@ pub fn run() {
                 }
                 with(|a| say(format!("控制中心 {v}：找到={} 内容={:?}", q.is_some(), a.plugins.list.iter().find(|p| p.id == id).and_then(|p| p.ctl.as_ref()).map(|c| (c.text.clone(), c.value.clone(), c.on)))));
             }
+            // 真实窗口间坐标、滚动后的插入位置，以及取消时不触发点击。
+            "barplugdrag" => {
+                with(|a| {
+                    use bar::Hit;
+                    use popup::Act;
+                    let z = v.parse::<usize>().unwrap();
+                    let visible = |a: &app::App| a.bar.hits.iter().filter_map(|(r, h)| match h {
+                        Hit::Plug(i) => Some((a.plugins.list[*i].id.clone(), *r)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let rows = |a: &app::App| a.pop.as_ref().unwrap().hits.iter().filter_map(|(r, act)| match act {
+                        Act::PlugBar(id, _) => Some((id.clone(), *r)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let drag = |a: &mut app::App, from_menu: bool, from: gfx::R, to_menu: bool, to: gfx::R, cancel: bool| {
+                        let surf = |menu| if menu { &a.pop.as_ref().unwrap().surf } else { &a.bar.surf };
+                        let s = surf(from_menu);
+                        let h = s.hwnd.0 as isize;
+                        let (x, y) = (((from.x + from.w / 2.) * a.scale) as i32, ((from.y + from.h / 2.) * a.scale) as i32);
+                        let tx = surf(to_menu).x - s.x + (to.x * a.scale) as i32;
+                        let ty = surf(to_menu).y - s.y + (to.y * a.scale) as i32;
+                        a.on_down(h, 0, x, y);
+                        a.on_move(h, tx, ty);
+                        assert!(a.bar.plugin_drag.is_some());
+                        if cancel { a.handle(Ev::Cancel(h)); }
+                        a.on_up(h, 0, tx, ty);
+                        assert!(a.bar.plugin_drag.is_none());
+                    };
+                    let spot = |r: gfx::R, u, v| gfx::R::new(r.x + u * r.w, r.y + v * r.h, 0., 0.);
+                    a.draw_bar();
+                    let top = visible(a);
+                    let r = a.bar.rect(&Hit::PluginOverflow(z));
+                    if r.w == 0. {
+                        let mut to = spot(top[0].1, 0.5, 0.5);
+                        to.y += if a.cfg.low() { -55. } else { 55. };
+                        drag(a, false, top[0].1, false, to, false);
+                        assert_eq!(a.cfg.bar_more, [top[0].0.clone()]);
+                        let r = a.bar.rect(&Hit::PluginOverflow(z));
+                        assert!(r.w > 0.);
+                        a.bar_click(0, ((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                        drag(a, true, rows(a)[0].1, false, spot(r, 0.5, 0.5), false);
+                        assert!(a.cfg.bar_more.is_empty() && a.pop.is_none());
+                        assert!(visible(a).iter().any(|p| p.0 == top[0].0));
+                        return;
+                    }
+                    a.bar_click(0, ((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    let before = rows(a);
+                    assert!(before.len() >= 3 && top.len() >= 2);
+                    let mut wrong = spot(r, 0.5, 0.5);
+                    wrong.x = a.bar.surf.w as f32 / a.scale * if z == 0 { 0.75 } else { 0.25 };
+                    drag(a, true, before[0].1, false, wrong, false);
+                    assert_eq!(rows(a), before);
+                    assert!(a.cfg.bar_keep.is_empty());
+                    let to = spot(before[2].1, 0.5, 0.8);
+                    drag(a, true, before[0].1, true, to, true);
+                    assert_eq!(rows(a), before);
+                    assert!(a.cfg.bar_more_order.is_empty());
+                    drag(a, true, before[0].1, true, to, false);
+                    assert_eq!(rows(a)[2].0, before[0].0);
+                    assert!(a.cfg.bar_more.is_empty());
+                    drag(a, true, rows(a)[2].1, false, spot(top[0].1, 0.1, 0.5), false);
+                    assert_eq!(visible(a)[0].0, before[0].0);
+                    assert!(!rows(a).iter().any(|p| p.0 == before[0].0));
+                    assert!(a.cfg.bar_keep.contains(&before[0].0));
+                    drag(a, false, visible(a)[0].1, true, spot(rows(a)[1].1, 0.5, 0.2), false);
+                    assert_eq!(rows(a)[1].0, before[0].0);
+                    assert!(!visible(a).iter().any(|p| p.0 == before[0].0));
+                    let top = visible(a);
+                    drag(a, false, top[1].1, false, spot(top[0].1, 0.1, 0.5), false);
+                    assert_eq!(visible(a)[0].0, top[1].0);
+                    a.close_pop();
+                    let r = a.bar.rect(&Hit::PluginOverflow(z));
+                    drag(a, false, visible(a)[0].1, false, spot(r, 0.5, 0.5), false);
+                    assert!(a.cfg.bar_more.contains(&top[1].0));
+                    assert!(a.pop.is_none());
+                    let r = a.bar.rect(&Hit::PluginOverflow(z));
+                    a.bar_click(0, ((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    if a.pop.as_ref().unwrap().max > 0. {
+                        let p = a.pop.as_mut().unwrap();
+                        p.scroll = p.max;
+                        a.draw_pop();
+                        let list = rows(a);
+                        let last = list.last().unwrap();
+                        drag(a, true, last.1, true, spot(list[1].1, 0.5, 0.2), false);
+                        assert_eq!(rows(a)[1].0, last.0);
+                    }
+                    let disk = config::Config::load();
+                    assert_eq!(disk.plugins, a.cfg.plugins);
+                    assert_eq!(disk.bar_more, a.cfg.bar_more);
+                    assert_eq!(disk.bar_more_order, a.cfg.bar_more_order);
+                });
+                pump(150);
+                say(format!("barplugdrag {v} ok"));
+            }
+            // 插件收起后，按实际点击区域检查“更多”及其子菜单。
+            "barmore" => {
+                with(|a| {
+                    a.draw_bar();
+                    let (count, side) = v.split_once('/').unwrap_or((v, "0"));
+                    let z = side.parse::<usize>().unwrap();
+                    let hit = bar::Hit::PluginOverflow(z);
+                    let r = a.bar.rect(&hit);
+                    let expected = count.parse::<usize>().unwrap();
+                    let mid = (a.screen.right - a.screen.left) as f32 / a.scale / 2.;
+                    let mut visible = vec![];
+                    for (rect, target) in &a.bar.hits {
+                        match target {
+                            bar::Hit::Plug(i) => visible.push(&a.plugins.list[*i].id),
+                            bar::Hit::PluginOverflow(s) => assert_eq!(*s, z),
+                            _ => continue,
+                        }
+                        if z == 0 { assert!(rect.x + rect.w <= mid + 0.5); }
+                        if z == 2 { assert!(rect.x >= mid - 0.5); }
+                    }
+                    if expected == 0 { assert_eq!(r.w, 0.); return; }
+                    assert!(r.w > 0.);
+                    assert!(a.cfg.bar_more.iter().all(|id| !visible.contains(&id)));
+                    let mut missing: Vec<_> = a.cfg.plugins.iter().filter(|id| !visible.contains(id)).cloned().collect();
+                    missing.sort_by_key(|id| a.cfg.bar_more_order.iter().position(|k| k == id).unwrap_or(usize::MAX));
+                    assert_eq!(visible.len() + missing.len(), expected);
+                    say(format!("顶栏可见 {}，收起 {}", visible.len(), missing.len()));
+                    let (x, y) = (((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    assert_eq!(a.bar_hit(x, y), Some(hit));
+                    a.bar_down(0, x, y, false);
+                    let popup::Kind::Menu(items) = &a.pop.as_ref().unwrap().kind else { panic!("missing plugin menu") };
+                    assert_eq!(items.len(), missing.len());
+                    for (item, id) in items.iter().zip(&missing) {
+                        assert!(matches!(&item.act, popup::Act::PlugBar(k, at) if k == id && *at == r));
+                    }
+                    let id = &missing[0];
+                    let p = a.pop.as_ref().unwrap();
+                    let row = p.hits.iter().find(|(_, act)| matches!(act, popup::Act::PlugBar(k, _) if k == id)).unwrap().0;
+                    let h = p.surf.hwnd.0 as isize;
+                    let x = ((row.x + row.w / 2.) * a.scale) as i32;
+                    let y = ((row.y + row.h / 2.) * a.scale) as i32;
+                    a.on_move(h, x, y);
+                    a.menu_sub_fire();
+                    assert!(a.pop.as_ref().unwrap().child.is_none());
+                    a.on_down(h, 1, x, y);
+                    a.on_up(h, 1, x, y);
+                    let menu = &a.pop.as_ref().unwrap().child.as_ref().unwrap().kind;
+                    assert!(matches!(menu, popup::Kind::Menu(sub) if sub.iter().any(|m| matches!(&m.act, popup::Act::KeepOnBar(k) if k == id))));
+                    a.pop_key(VK_LEFT.0);
+                    a.pop_key(VK_DOWN.0);
+                    a.pop_key(VK_RIGHT.0);
+                    assert!(a.pop.as_ref().unwrap().child.is_some());
+                    a.pop_key(VK_LEFT.0);
+                    let plugin = a.plugins.list.iter().find(|p| p.id == *id).unwrap();
+                    let panel = plugin.panel.clone();
+                    let direct = !plugin.bar.act.is_empty() && !plugin.js.is_empty();
+                    if panel == "custom" || panel == "monitor" || direct || plugin.bar.open.is_empty() {
+                        a.on_down(h, 0, x, y);
+                        a.on_up(h, 0, x, y);
+                        match panel.as_str() {
+                            "custom" => assert_eq!(a.panel_id().as_ref(), Some(id)),
+                            "monitor" => assert!(matches!(a.pop.as_ref().unwrap().kind, popup::Kind::Monitor)),
+                            _ if direct => assert!(a.pop.is_none()),
+                            _ => assert!(a.pop.as_ref().unwrap().child.is_some()),
+                        }
+                    }
+                });
+                pump(300);
+                say(format!("barmore {v} ok"));
+            }
             // 点顶栏上的插件
             "barplug" => {
                 let mut q = None;

@@ -1493,7 +1493,7 @@ impl App {
     }
 
     pub fn hover_preview(&mut self) {
-        if !self.cfg.previews || self.full || self.dock.drag.is_some() || self.bar.hold.is_some() || self.tray_drag.is_some() { return; }
+        if !self.cfg.previews || self.full || self.dock.drag.is_some() || self.bar.hold.is_some() || self.bar.plugin_drag.is_some() || self.tray_drag.is_some() { return; }
         let live = live_cursor();
         if live && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 } { return; }
         if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
