@@ -1020,6 +1020,12 @@ fn run_worker(
                 let need_shape = last_ver.get(&slot.id).copied() != Some(slot.shape_ver);
                 let mut copied_new = false;
                 let strip_ok = mc.strip.as_ref().is_some_and(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd));
+                if !strip_ok && mc.pending_present {
+                    // 条带已不覆盖当前 Dock 位置：取消旧帧重试，允许立即获取覆盖新位置的捕获帧
+                    mc.pending_present = false;
+                    mc.pending_ts = None;
+                    mc.busy_retries = 0;
+                }
                 // 限帧窗口内不提前 TryGetNextFrame，保留最新帧在 WGC 队列中待间隔到期后再取并提交，避免壁纸静止后停留在旧画面
                 if (!strip_ok || mc.last_draw.elapsed() >= gap) && !mc.pending_present {
                     if let Ok(frame) = cap.pool.TryGetNextFrame() {

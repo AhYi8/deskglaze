@@ -592,18 +592,67 @@ struct DirectEntry {
     line: String,
 }
 fn merge_layer_line(old: &str, new: &str) -> Option<String> {
+    fn valid_num(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Number(n) => n.as_f64().is_some_and(|x| (x as f32).is_finite()),
+            serde_json::Value::String(s) => s.parse::<f32>().ok().is_some_and(f32::is_finite),
+            _ => false,
+        }
+    }
+    fn valid_unit(v: &serde_json::Value) -> bool {
+        v.is_null() || v.as_f64().is_some_and(f64::is_finite)
+    }
+    fn valid_mat(v: &serde_json::Value) -> bool {
+        v.is_null() || v.as_str().is_some_and(|s| matches!(s, "follow" | "frost" | "liquid" | "clear" | "solid"))
+    }
+    fn valid_text(v: &serde_json::Value) -> bool {
+        v.is_string() || v.is_number() || v.is_boolean()
+    }
+    fn motion_of(m: &serde_json::Map<String, serde_json::Value>) -> Option<(f64, f64)> {
+        let x = m.get("mx")?.as_f64()?;
+        let y = m.get("my")?.as_f64()?;
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+
     let mut o: serde_json::Value = serde_json::from_str(old.trim_end()).ok()?;
     let n: serde_json::Value = serde_json::from_str(new.trim_end()).ok()?;
     let (Some(om), Some(nm)) = (o.as_object_mut(), n.as_object()) else { return None };
+    let id = om.get("id")?.as_str()?.to_owned();
+    let name = om.get("name")?.as_str()?.to_owned();
+    let old_motion = motion_of(om);
+    let new_motion = motion_of(nm);
     let (Some(ov), Some(nv)) = (om.get_mut("v").and_then(|v| v.as_object_mut()), nm.get("v").and_then(|v| v.as_object())) else {
         return None;
     };
-    for (k, v) in nv { ov.insert(k.clone(), v.clone()); }
-    for key in ["mx", "my"] {
-        if let Some(v) = nm.get(key) { om.insert(key.to_string(), v.clone()); }
+    let new_moves = nv.get("x").is_some_and(valid_num) || nv.get("y").is_some_and(valid_num);
+    for (k, v) in nv {
+        let apply = match k.as_str() {
+            "x" | "y" | "w" | "h" | "opacity" | "scale" | "rotate" => valid_num(v),
+            "alpha" | "blur" => valid_unit(v),
+            "material" => valid_mat(v),
+            "hit" | "level" => valid_text(v),
+            "draw" => v.is_array() || v.is_string() || v.is_null(),
+            _ => true,
+        };
+        if apply {
+            ov.insert(k.clone(), v.clone());
+        }
     }
-    let mut out = serde_json::to_string(&o).ok()?;
-    out.push('\n');
+    // 语义对齐 Put::join：新补丁有效更新 x/y 时用新补丁的 motion（没有则丢弃旧样本），否则保留旧样本
+    let motion = if new_moves { new_motion } else { new_motion.or(old_motion) };
+    // 显式拼出固定信封前缀 {"t":"layer",...}，避免 serde_json 键排序破坏直连读取端前缀校验
+    let mut out = String::with_capacity(old.len().max(new.len()) + 32);
+    out.push_str(r#"{"t":"layer","id":"#);
+    out.push_str(&serde_json::to_string(&id).ok()?);
+    out.push_str(r#","name":"#);
+    out.push_str(&serde_json::to_string(&name).ok()?);
+    out.push_str(r#","v":"#);
+    out.push_str(&serde_json::to_string(&ov).ok()?);
+    if let Some((mx, my)) = motion {
+        use std::fmt::Write as _;
+        let _ = write!(out, ",\"mx\":{mx},\"my\":{my}");
+    }
+    out.push_str("}\n");
     Some(out)
 }
 struct DirectPipe {
@@ -2039,7 +2088,29 @@ mod tests {
         }
         assert_eq!(dp2.send_owned("l0", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"l0\",\"v\":{\"y\":99}}\n".into(), false), Fed::Over);
         let first = dp2.q.lock().unwrap().0.front().unwrap().line.clone();
+        assert!(first.starts_with(r#"{"t":"layer","#), "{first}");
         assert!(first.contains("\"x\":0") && first.contains("\"y\":99"), "{first}");
+        assert!(crate::live::parse(&first).is_some());
+        // 无效字段不覆盖有效状态、显式 null 仍可清除 alpha/blur、新补丁更新 x/y 时丢弃旧 mx/my
+        let m1 = merge_layer_line(
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":10,\"alpha\":0.25,\"blur\":0.5},\"mx\":5,\"my\":6}\n",
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":null,\"y\":20,\"alpha\":false,\"blur\":null}}\n",
+        ).unwrap();
+        assert!(m1.starts_with(r#"{"t":"layer","#), "{m1}");
+        match crate::live::parse(&m1).unwrap().what {
+            crate::live::What::Layer(p) => {
+                assert_eq!((p.x, p.y, p.alpha, p.blur, p.motion), (Some(10.0), Some(20.0), Some(Some(0.25)), Some(None), None));
+            }
+            _ => panic!("expected layer"),
+        }
+        let m2 = merge_layer_line(
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":10},\"mx\":5,\"my\":6}\n",
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"y\":null,\"opacity\":0.5}}\n",
+        ).unwrap();
+        match crate::live::parse(&m2).unwrap().what {
+            crate::live::What::Layer(p) => assert_eq!((p.x, p.opacity, p.motion), (Some(10.0), Some(0.5), Some((5.0, 6.0)))),
+            _ => panic!("expected layer"),
+        }
     }
     #[test]
     fn api11_storage_animation_and_schedule() {

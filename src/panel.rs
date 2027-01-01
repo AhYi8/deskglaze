@@ -68,34 +68,38 @@ pub(crate) fn pic_file(id: &str, dir: &std::path::Path, name: &str) -> Option<st
     }) {
         return hit;
     }
-    let found = [crate::plugin::data_dir(id), dir.to_path_buf()].into_iter().map(|d| d.join(name)).find(|f| f.is_file());
+    // 仅缓存最高优先级 data_dir 命中：避免未命中或插件目录低优先级命中在静态面板中遮蔽随后新建的覆盖图。
+    let data_p = crate::plugin::data_dir(id).join(name);
+    if data_p.is_file() {
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 256 {
+                c.retain(|_, v| {
+                    v.retain(|(_, _, t, _)| now.saturating_duration_since(*t).as_millis() < 1000);
+                    !v.is_empty()
+                });
+                if c.len() > 256 { c.clear(); }
+            }
+            let v = c.entry(name.to_owned()).or_default();
+            if let Some(e) = v.iter_mut().find(|(cid, cdir, _, _)| cid == id && cdir == dir) {
+                e.2 = now;
+                e.3 = Some(data_p.clone());
+            } else {
+                if v.len() >= 16 { v.remove(0); }
+                v.push((id.to_owned(), dir.to_path_buf(), now, Some(data_p.clone())));
+            }
+        });
+        return Some(data_p);
+    }
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if found.is_none() {
-            // 不缓存未命中结果，确保图片稍后创建后即使在无定时器静态面板中也能立即可见
-            if let Some(v) = c.get_mut(name) {
-                v.retain(|(cid, cdir, _, _)| !(cid == id && cdir == dir));
-                if v.is_empty() { c.remove(name); }
-            }
-            return;
-        }
-        if c.len() > 256 {
-            c.retain(|_, v| {
-                v.retain(|(_, _, t, _)| now.saturating_duration_since(*t).as_millis() < 1000);
-                !v.is_empty()
-            });
-            if c.len() > 256 { c.clear(); }
-        }
-        let v = c.entry(name.to_owned()).or_default();
-        if let Some(e) = v.iter_mut().find(|(cid, cdir, _, _)| cid == id && cdir == dir) {
-            e.2 = now;
-            e.3 = found.clone();
-        } else {
-            if v.len() >= 16 { v.remove(0); }
-            v.push((id.to_owned(), dir.to_path_buf(), now, found.clone()));
+        if let Some(v) = c.get_mut(name) {
+            v.retain(|(cid, cdir, _, _)| !(cid == id && cdir == dir));
+            if v.is_empty() { c.remove(name); }
         }
     });
-    found
+    let dir_p = dir.join(name);
+    dir_p.is_file().then_some(dir_p)
 }
 
 pub fn el(s: &str) -> Option<El> {

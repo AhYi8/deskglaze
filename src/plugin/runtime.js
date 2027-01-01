@@ -315,11 +315,13 @@ if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,i
 let preScaled=false;
 return {
   event(name, json, pre, scaled) {
+    const list = on.get(name);
+    let listeners = list;
     if (scaled && name === 'spectrum.detail') {
-      const list = on.get(name);
       if (!list || list.length === 0) return true;
       // 普通 desk.on('spectrum.detail', fn) 期望原始整数单位；仅当唯一监听器为平台层 onSpecEvent 时走预缩放快路
       if (list.length !== 1 || list[0] !== scaledSpecFn) return false;
+      listeners = [list[0]];
     }
     const d = pre !== undefined ? pre : parse(json);
     if (name==="response") {
@@ -341,7 +343,7 @@ return {
     const prevScaled = preScaled;
     preScaled = !!scaled;
     try {
-      for (const f of on.get(name) ?? []) try { back.push(f(d)); } catch (e) { n.fail(e); }
+      for (const f of listeners ?? []) try { back.push(f(d)); } catch (e) { n.fail(e); }
     } finally {
       preScaled = prevScaled;
     }
