@@ -83,7 +83,7 @@ class Counters:
             check(pdh.PdhAddEnglishCounterW(self.query, path, 0, c.byref(self.gpu[key])))
         check(pdh.PdhCollectQueryData(self.query))
 
-    def snapshot(self):
+    def snapshot(self, *, simple_panels=False):
         rows = []
         for h in self.handles:
             m = Memory(c.sizeof(Memory))
@@ -98,6 +98,7 @@ class Counters:
             rows.append(dict(ws=m.ws, private_ws=m.private_ws, private=m.private,
                              ticks=t[2] + t[3], cycles=cycles.value, **dict.fromkeys(self.gpu, 0)))
         check(pdh.PdhCollectQueryData(self.query))
+        observed = []
         for key, counter in self.gpu.items():
             seen = set()
             size, count = DWORD(), DWORD()
@@ -114,8 +115,17 @@ class Counters:
                     pid = int(match[1])
                     seen.add(pid)
                     rows[self.pids.index(pid)][key] += item.large.value
-            if not {self.pids[0], self.pids[-1]} <= seen:
-                raise RuntimeError(f"Missing {key} counter for main or renderer, found {seen}")
+            observed.append(seen)
+        # Windows does not create a GPU process instance until the first device.
+        # Record absence explicitly. Never accept a partial sample or a missing
+        # main/complex renderer, even when measuring a simple panel.
+        for pid, row in zip(self.pids, rows):
+            hits = sum(pid in seen for seen in observed)
+            if hits not in (0, len(observed)):
+                raise RuntimeError(f"Incomplete GPU counters for {pid}: {observed}")
+            row["gpu_instance"] = bool(hits)
+        if not rows[0]["gpu_instance"] or not (simple_panels or rows[-1]["gpu_instance"]):
+            raise RuntimeError(f"Missing GPU instance for main or renderer: {observed}")
         return rows
 
 
@@ -126,7 +136,7 @@ def sample(args, pids):
         samples = []
         for sec in range(1, args.seconds):
             time.sleep(max(0, start + sec - time.perf_counter()))
-            rows = counters.snapshot()
+            rows = counters.snapshot(simple_panels=len(pids) == 6 and not args.mixed_panel)
             samples.append(dict(elapsed=time.perf_counter() - start, processes=rows))
     idle = samples[args.warmup - 1:]
     interval = idle[-1]["elapsed"] - idle[0]["elapsed"]

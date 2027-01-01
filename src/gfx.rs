@@ -61,6 +61,7 @@ struct Gpu {
     ctx: ID3D11DeviceContext,
     dc: ID2D1DeviceContext,
     canvases: [Canvas; 5],
+    last_panel: std::cell::Cell<Option<(u64, u32, u32)>>,
     /// 最近一次完整绘制的 Dock。只记窗口标识、物理尺寸及是否保留读回纹理。
     dock_size: std::cell::Cell<(isize, u32, u32, bool)>,
     warm_dock: std::cell::Cell<bool>,
@@ -105,6 +106,29 @@ impl Readback<'_> {
 }
 impl Drop for Readback<'_> {
     fn drop(&mut self) { unsafe { self.ctx.Unmap(self.back, 0); } }
+}
+
+/// 简单面板延迟创建设备时只记录最近的画布尺寸。D2D 的抗锯齿会受目标纹理
+/// 尺寸影响，切换到复杂内容时沿用同一档位，不额外创建、持有纹理。
+#[derive(Default)]
+pub(crate) struct PanelSize {
+    recent: Option<std::time::Instant>,
+    room: Room,
+}
+impl PanelSize {
+    pub(crate) fn note(&mut self, w: u32, h: u32) {
+        if Room::strip(w, h) || Room::strip(h, w) { return; }
+        if self.expired() { self.room = Room::default(); }
+        self.room.need(w, h);
+        self.recent = Some(std::time::Instant::now());
+    }
+    fn expired(&self) -> bool {
+        self.recent.is_none_or(|t| t.elapsed().as_secs() >= 5)
+    }
+    pub(crate) fn resume(self, g: &Gfx) {
+        if self.expired() || Room::area(self.room.at) > 1024 * 1024 { return; }
+        if let Some(u) = g.gpu.as_ref() { u.canvases[0].room.set(self.room); }
+    }
 }
 
 /// 公共画布和交换链保留的完整画面都能直接作为 D2D 的绘制目标。
@@ -246,7 +270,7 @@ impl Gpu {
     unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
         let dev = Self::device(d2d, warp)?;
         let dc = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), dock_size: Default::default(), warm_dock: Default::default(), grew: Default::default(), quiet_since: Default::default() })
+        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), last_panel: Default::default(), dock_size: Default::default(), warm_dock: Default::default(), grew: Default::default(), quiet_since: Default::default() })
     }
     unsafe fn tex(&self, d: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
         let mut t = None;
@@ -295,16 +319,23 @@ impl Gpu {
         Ok(t)
     }
     /// 在有界的复制期间共享设备，离开后才可写入插件管道。
-    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
+    fn readback<D, T>(&self, pad: &Pad, w: u32, h: u32, prepare: impl FnOnce() -> D, copy: impl FnOnce(&Readback<'_>, D) -> T) -> Result<T> {
         unsafe {
+            self.last_panel.set(None);
             let back = self.back(w, h)?;
             let _guard = graphics_lock();
             self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-            let data = Readback { ctx: &self.ctx, back: &back, data: m, row_bytes: w as usize * 4, rows: h as usize };
-            Ok(copy(&data))
+            let dest = prepare();
+            self.mapped(&back, w, h, 0, |data| copy(data, dest))
         }
+    }
+
+    // 调用者持有设备锁，且已确认读回纹理内的有效矩形。
+    unsafe fn mapped<T>(&self, back: &ID3D11Texture2D, w: u32, h: u32, flags: u32, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx.Map(back, 0, D3D11_MAP_READ, flags, Some(&mut m))?;
+        let data = Readback { ctx: &self.ctx, back, data: m, row_bytes: w as usize * 4, rows: h as usize };
+        Ok(copy(&data))
     }
     /// 近来用不着这么大的就放掉；返回过会儿还要不要再看
     fn slim(&self) -> bool {
@@ -425,8 +456,8 @@ pub struct Gfx {
     grads: std::cell::OnceCell<Option<(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>>,
     /// 圆头圆角描边样式（与渲染目标无关，首次使用时创建）
     round_stroke: std::cell::OnceCell<Option<ID2D1StrokeStyle>>,
-    /// 通用画布线性渐变画刷缓存（按色标哈希复用，revive 时清空）
-    lin_grads: RefCell<Vec<(u64, ID2D1LinearGradientBrush)>>,
+    /// 起终点每次按当前几何更新。画刷只在同一绘图上下文内复用。
+    lin_grads: RefCell<HashMap<GradientStops, (ID2D1LinearGradientBrush, bool)>>,
     /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
     /// 边缘折射位图，尺寸位置不变时复用
@@ -439,6 +470,22 @@ pub struct Gfx {
     pub look: std::cell::Cell<u8>,
     /// 正在画的窗口暂时没有玻璃（见 Surface::lift），底色要不透明
     flat: std::cell::Cell<bool>,
+}
+
+const GRADIENT_LIMIT: usize = 96;
+/// 按完整的浮点位模式比较，透明度和色标位置都参与匹配。
+#[derive(PartialEq, Eq, Hash)]
+struct GradientStops { len: u8, bits: [[u32; 5]; 4] }
+impl GradientStops {
+    fn key(stops: &[D2D1_GRADIENT_STOP]) -> Option<Self> {
+        if !(2..=4).contains(&stops.len()) { return None; }
+        let mut bits = [[0; 5]; 4];
+        for (dst, s) in bits.iter_mut().zip(stops) {
+            let c = s.color;
+            *dst = [s.position, c.r, c.g, c.b, c.a].map(f32::to_bits);
+        }
+        Some(Self { len: stops.len() as u8, bits })
+    }
 }
 
 const LAYOUT_LIMIT: usize = 900;
@@ -527,7 +574,7 @@ impl Gfx {
             self.brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
             (self.rt, self.soft, self.gpu, self.kind) = (rt, soft, gpu, kind);
             self.grads = Default::default();
-            self.lin_grads.borrow_mut().clear();
+            self.lin_grads.take();
             *self.lens.borrow_mut() = None;
             self.clips.borrow_mut().clear();
         }
@@ -715,9 +762,9 @@ impl Gfx {
         if !self.lit() { self.fill(r, rad, rgba(0x000000, 0.05)); }
         let x = r.x - w + (r.w + 2.0 * w) * t;
         unsafe {
-            let s: Vec<_> = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } }).collect();
+            let s = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } });
             let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: x - w / 2.0, Y: r.y }, endPoint: Vector2 { X: x + w / 2.0, Y: r.y + r.h * 0.35 } };
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+            if let Some(b) = self.gradient_brush(p, &s) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
             }
         }
@@ -744,32 +791,35 @@ impl Gfx {
         let proj = (r.w * 0.5 * ux.abs() + r.h * 0.5 * uy.abs()).max(0.5);
         let p0 = Vector2 { X: cx - ux * proj, Y: cy - uy * proj };
         let p1 = Vector2 { X: cx + ux * proj, Y: cy + uy * proj };
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mix = |h: &mut u64, v: u32| { *h = (*h ^ v as u64).wrapping_mul(0x100_0000_01b3); };
-        mix(&mut h, stops.len() as u32);
-        for &(pos, c) in stops {
-            mix(&mut h, pos.to_bits());
-            mix(&mut h, c.r.to_bits());
-            mix(&mut h, c.g.to_bits());
-            mix(&mut h, c.b.to_bits());
-            mix(&mut h, c.a.to_bits());
+        let mut ds = [D2D1_GRADIENT_STOP::default(); 4];
+        for (dst, &(position, color)) in ds.iter_mut().zip(stops) {
+            *dst = D2D1_GRADIENT_STOP { position, color };
         }
+        self.gradient_brush(D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: p0, endPoint: p1 }, &ds[..stops.len()])
+    }
+    fn gradient_brush(&self, p: D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, stops: &[D2D1_GRADIENT_STOP]) -> Option<ID2D1LinearGradientBrush> {
+        let key = GradientStops::key(stops);
+        let mut cache = self.lin_grads.borrow_mut();
         unsafe {
-            let mut cache = self.lin_grads.borrow_mut();
-            if let Some((_, br)) = cache.iter().find(|(k, _)| *k == h) {
-                br.SetStartPoint(p0);
-                br.SetEndPoint(p1);
+            if let Some((br, used)) = key.as_ref().and_then(|k| cache.get_mut(k)) {
+                *used = true;
+                br.SetStartPoint(p.startPoint);
+                br.SetEndPoint(p.endPoint);
                 return Some(br.clone());
             }
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: p0, endPoint: p1 };
-            let mut ds = [D2D1_GRADIENT_STOP::default(); 4];
-            for (i, &(position, color)) in stops.iter().enumerate() {
-                ds[i] = D2D1_GRADIENT_STOP { position, color };
+            let col = self.rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let br = self.rt.CreateLinearGradientBrush(&p, None, &col).ok()?;
+            if let Some(key) = key {
+                // 动画每帧的透明度可能都不同。优先淘汰只创建过、没复用过的一小批。
+                if cache.len() >= GRADIENT_LIMIT {
+                    cache.extract_if(|_, (_, used)| !*used).take(12).for_each(drop);
+                    if cache.len() >= GRADIENT_LIMIT {
+                        cache.extract_if(|_, _| true).take(1).for_each(drop);
+                    }
+                    for (_, used) in cache.values_mut() { *used = false; }
+                }
+                cache.insert(key, (br.clone(), false));
             }
-            let col = self.rt.CreateGradientStopCollection(&ds[..stops.len()], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
-            let br = self.rt.CreateLinearGradientBrush(&props, None, &col).ok()?;
-            if cache.len() >= 96 { cache.clear(); }
-            cache.push((h, br.clone()));
             Some(br)
         }
     }
@@ -1129,12 +1179,20 @@ impl Gfx {
     }
     /// 从左上角到指定终点的线性渐变。
     pub fn gradient(&self, r: R, rad: f32, c: &[C], end: (f32, f32)) {
-        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        if c.is_empty() || self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         let n = (c.len() - 1).max(1) as f32;
-        let s: Vec<_> = c.iter().enumerate().map(|(i, &color)| D2D1_GRADIENT_STOP { position: i as f32 / n, color }).collect();
+        let mut small = [D2D1_GRADIENT_STOP::default(); 4];
+        let mut large;
+        let s = if c.len() <= small.len() { &mut small[..c.len()] } else {
+            large = vec![D2D1_GRADIENT_STOP::default(); c.len()];
+            &mut large[..]
+        };
+        for (i, &color) in c.iter().enumerate() {
+            s[i] = D2D1_GRADIENT_STOP { position: i as f32 / n, color };
+        }
         let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: end.0, Y: end.1 } };
         unsafe {
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+            if let Some(b) = self.gradient_brush(p, s) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
             }
         }
@@ -1173,6 +1231,7 @@ impl Gfx {
     pub(crate) fn panel_reply(&self, ticket: u64, w: u32, h: u32, scale: f32, rows: bool, draw: impl FnOnce(&Gfx)) -> Option<crate::live::render::Reply> {
         crate::raster::bytes(w, h)?;
         let u = self.gpu.as_ref()?;
+        u.last_panel.set(None);
         let render = || -> Result<crate::live::render::Reply> {
             let pad = unsafe { u.pad(w, h)? };
             unsafe {
@@ -1188,11 +1247,28 @@ impl Gfx {
                 u.dc.SetTarget(None);
                 result?;
             }
-            u.readback(&pad, w, h, |data| {
+            u.readback(&pad, w, h, || (), |data, ()| {
+                if rows { u.last_panel.set(Some((ticket, w, h))); }
                 crate::live::render::Reply::capture(ticket, w, h, rows, data.contiguous(), |y| data.row(y))
             })
         };
         render().inspect_err(|e| self.lost(e)).ok()
+    }
+    // 空闲时只读取最后一次成功回包的现有纹理，不再分配或向 GPU 提交绘制。
+    pub(crate) fn idle_reply(&self, q: &crate::raster::Request) -> Option<crate::live::render::Reply> {
+        let u = self.gpu.as_ref()?;
+        let (w, h, _) = q.extent()?;
+        if u.last_panel.take() != Some((q.ticket, w, h)) || Room::strip(w, h) || Room::strip(h, w) { return None; }
+        let c = &u.canvases[0];
+        let (cw, ch) = c.back_room.get().at;
+        if cw < w || ch < h { return None; }
+        let back = c.back.borrow();
+        let _guard = graphics_lock();
+        unsafe {
+            u.mapped(back.as_ref()?, w, h, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, |data| {
+                crate::live::render::Reply::capture(q.ticket, w, h, true, data.contiguous(), |y| data.row(y))
+            }).ok()
+        }
     }
     #[cfg(test)]
     fn panel_pixels(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&Gfx)) -> Option<Vec<u8>> {
@@ -1212,9 +1288,9 @@ impl Gfx {
     /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
     pub(crate) fn release_idle_canvases(&self) {
-        let Some(u) = &self.gpu else { return };
         // 面板退出后不再持有最多 96 个不同色标的设备画刷。保留字体和共享设备。
-        self.lin_grads.borrow_mut().clear();
+        self.lin_grads.take();
+        let Some(u) = &self.gpu else { return };
         u.dock_size.set((0, 0, 0, false));
         u.warm_dock.set(false);
         for c in &u.canvases {
@@ -1229,6 +1305,12 @@ impl Gfx {
     pub fn slim(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.slim()) }
     /// 闲下来了：驱动攒着的内存退回去
     pub fn relax(&self) {
+        // 主界面保留近期重复使用的画刷，退出设置页后丢弃一次性渐变。
+        {
+            let mut cache = self.lin_grads.borrow_mut();
+            cache.retain(|_, (_, used)| std::mem::take(used));
+            if cache.capacity() > 16 && cache.len() * 4 < cache.capacity() { cache.shrink_to(8); }
+        }
         TEXT_HITS.with(|hits| {
             hits.idle(&mut self.lines.borrow_mut(), LAYOUT_LIMIT);
             hits.idle(&mut self.widths.borrow_mut(), WIDTH_LIMIT);
@@ -1237,7 +1319,10 @@ impl Gfx {
             // 设备由几个插件共用时，要等整个进程都不画了才能调用，见 worker.rs 的 quiet
             if PLUGIN_DEVICES.get().is_none() { u.quiet_since.set(Some(std::time::Instant::now())); }
             let _guard = graphics_lock();
-            unsafe { u.ctx.Flush(); }
+            unsafe {
+                if PLUGIN_DEVICES.get().is_some() { u.dev.d2d.ClearResources(0); }
+                u.ctx.Flush();
+            }
             relax(&u.dev);
         }
     }
@@ -1421,7 +1506,7 @@ impl Gfx {
         let s = [(0.0, C { a: 0.50 * k, ..a }), (0.5, C { a: 0.26 * k, ..b }), (1.0, C { a: 0.50 * k, ..b })].map(|(position, color)| D2D1_GRADIENT_STOP { position, color });
         let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x + r.w, Y: r.y + r.h } };
         unsafe {
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+            if let Some(b) = self.gradient_brush(p, &s) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
             }
         }
@@ -1712,6 +1797,8 @@ pub struct Surface {
     stock: HGDIOBJ,
     /// 调整尺寸时可能还握着旧位图，不能只看句柄判断新画布已就绪。
     dib_failed: bool,
+    /// 只在大屏 Dock 空闲回收位图后，下一次整帧读回前预触新位图。
+    cold_dib: std::cell::Cell<bool>,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -2235,7 +2322,7 @@ impl Surface {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), stock: HGDIOBJ::default(), dib_failed: false, x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), stock: HGDIOBJ::default(), dib_failed: false, cold_dib: Default::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -2264,6 +2351,7 @@ impl Surface {
             // 直接上屏的窗口用不着位图；自检要从里面取画面
             let direct = cfg!(not(feature = "shot")) && self.swap.borrow().is_some();
             if !direct && ((w, h) != (self.w, self.h) || self.bmp.is_invalid() || self.dib_failed) {
+                if (w, h) != (self.w, self.h) { self.cold_dib.set(false); }
                 self.dib_failed = true;
                 let bi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
@@ -2300,6 +2388,7 @@ impl Surface {
             }
         }
         self.bmp = HBITMAP::default();
+        self.cold_dib.set(true);
         true
     }
 
@@ -2497,7 +2586,7 @@ impl Surface {
             let mut swap = self.swap.take();
             if swap.as_mut().is_some_and(|s| s.onto(hwnd).is_err()) { let _ = DestroyWindow(hwnd); return None; }
             let g = Surface {
-                hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), stock: std::mem::take(&mut self.stock), dib_failed: self.dib_failed, x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
+                hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), stock: std::mem::take(&mut self.stock), dib_failed: self.dib_failed, cold_dib: std::mem::take(&mut self.cold_dib), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
                 shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(),
@@ -2622,7 +2711,7 @@ impl Surface {
             if let Some(u) = &g.gpu {
                 u.dc.SetTarget(None);
                 if let Err(e) = &done { g.lost(e); return false; }
-                let Some(p) = pad else {
+                if pad.is_none() {
                     let result = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| {
                         let _guard = graphics_lock();
                         if let DrawMode::Overlay(busy) = mode {
@@ -2637,21 +2726,44 @@ impl Surface {
                     #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
                     if reveal && !self.shown.get() { self.show(true); }
                     return true;
-                };
-                // 读回这一块，写进窗口的位图
-                let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
-                let ok = u.readback(&p, pw, ph, |data| self.bits(|to, _| {
-                    for y in 0..ph as usize {
-                        to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
-                    }
-                }));
-                if !ok.inspect_err(|e| g.lost(e)).unwrap_or(false) { return false; }
+                }
             } else if let Err(e) = &done {
                 g.lost(e);
                 return false;
             }
-            #[cfg(feature = "shot")] let lap = crate::shot::lap(8, lap);
-            if !self.bits(|px, size| then(t, px, size)) { return false; }
+            // 位图只取一次。读回完成并放开设备锁、画布借用后，才把它交给像素回调。
+            #[cfg(feature = "shot")] let mut lap = lap;
+            let mut ready = false;
+            self.bits(|to, size| {
+                if let (Some(u), Some(p)) = (&g.gpu, pad) {
+                    let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
+                    let cold = self.cold_dib.take() && part.is_none() && to.len() >= 1 << 20;
+                    let dest = &mut *to;
+                    let result = u.readback(&p, pw, ph, move || {
+                        if cold {
+                            // 先提交复制，让新 DIB 的首次缺页与 GPU 工作重叠。随后整帧覆盖。
+                            u.ctx.Flush();
+                            for byte in dest.iter_mut().step_by(4096) { std::ptr::write_volatile(byte, 0); }
+                        }
+                        dest
+                    }, |data, dest| {
+                        if x0 == 0 && pw as usize == w {
+                            if let Some(src) = data.contiguous() {
+                                dest[y0 * n..][..src.len()].copy_from_slice(src);
+                                return;
+                            }
+                        }
+                        for y in 0..ph as usize {
+                            dest[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
+                        }
+                    });
+                    if let Err(e) = result { g.lost(&e); return; }
+                }
+                #[cfg(feature = "shot")] { lap = crate::shot::lap(8, lap); }
+                then(t, to, size);
+                ready = true;
+            });
+            if !ready { return false; }
             #[cfg(feature = "shot")] let lap = crate::shot::lap(2, lap);
             // 也只把这一块交给系统
             let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
@@ -3393,6 +3505,37 @@ mod tests {
         assert_eq!(shared.slim_strip(), Slim::Keep);
         assert_eq!(shared.at, (3840, 320));
         assert_eq!(shared.slim_strip(), Slim::Drop);
+    }
+    #[test]
+    fn gradient_reuse_matches_exact_stops_and_moves_both_endpoints() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let colors = [rgba(0xff0000, 1.), rgba(0x0000ff, 1.)];
+        let r = R::new(0., 0., 24., 12.);
+        let brush = |pos, a| g.linear_brush(r, 0., &[(0., colors[0]), (pos, C { a, ..colors[1] })]).unwrap();
+        let hot = brush(1., 1.);
+        assert_ne!(hot.as_raw(), brush(0.75, 1.).as_raw());
+        assert_ne!(hot.as_raw(), brush(1., f32::from_bits(1f32.to_bits() - 1)).as_raw());
+        for i in 0..2 * GRADIENT_LIMIT {
+            assert_eq!(hot.as_raw(), brush(1., 1.).as_raw());
+            drop(brush(1., i as f32 / 256.));
+        }
+        assert!(g.lin_grads.borrow().len() <= GRADIENT_LIMIT);
+        assert_eq!(hot.as_raw(), brush(1., 1.).as_raw());
+        g.relax();
+        assert_eq!(g.lin_grads.borrow().len(), 1);
+        let mut s = Surface::bare(w!("STATIC"), false, 1.5).unwrap();
+        s.place(-24000, -24000, 72, 18);
+        assert!(s.draw_hidden(&g, 255, |g| {
+            for x in [0., 24.] {
+                g.gradient(R { x, ..r }, 0., &colors, (x + r.w, r.h));
+            }
+        }));
+        assert_eq!(g.lin_grads.borrow().len(), 1);
+        for row in s.pixels().unwrap().chunks_exact(72 * 4) {
+            let (left, right) = row.split_at(36 * 4);
+            assert!(left[2] > left[0] && left[35 * 4] > left[35 * 4 + 2]);
+            assert!(left.iter().zip(right).all(|(a, b)| a.abs_diff(*b) <= 1));
+        }
     }
     #[test]
     fn high_dpi_canvas_sharing_and_plugin_release() {

@@ -131,6 +131,7 @@ impl Renderer {
         self.mail.wake();
     }
     pub fn submit(&mut self, mut p: Put) {
+        if p.gone && self.start.is_some() { return; }
         {
             let mut q = self.mail.pending.lock().unwrap();
             if q.patches
@@ -166,6 +167,7 @@ impl Renderer {
         }
     }
     pub fn paint(&mut self, q: crate::raster::Request) {
+        if q.extent().is_none() { return; }
         let mut mail = self.mail.pending.lock().unwrap();
         if mail.canvases.len() < 12 {
             mail.canvases.push(q);
@@ -177,7 +179,7 @@ impl Renderer {
         {
             let mut q = self.mail.pending.lock().unwrap();
             if name == "@layout" {
-                q.layout = serde_json::from_str(data).ok();
+                if let Ok(layout) = serde_json::from_str(data) { q.layout = Some(layout); }
             } else if name == "@cover" {
                 // 封面可在渲染线程懒启动前到达，单独保留最新一份以免丢失
                 q.cover_cmd = Some(data.into());
@@ -509,6 +511,10 @@ fn give_back(g: &Gfx) {
         if let Some(v) = v.as_mut() { v.1 = true; }
     }
     g.relax();
+    trim_process();
+}
+
+fn trim_process() {
     use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
     unsafe {
         if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); }
@@ -551,7 +557,56 @@ fn frame_rate(game_first: bool, hz: u32) -> u32 {
     if game_first { 20 } else { hz.clamp(60, 240) }
 }
 
+// 简单面板在自己的回复线程上直接生成行包。后续若需要图层或完整画布，
+// 仍由同一线程创建窗口，STA 通知、管道顺序和挂起的布局/封面都保持不变。
+fn needs_scene(bridge: &Bridge, mail: &Mail) -> Option<PanelSize> {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    // 还没有完整场景时也沿用 15 秒的一次性堆清理。开始硬件绘制后，
+    // 由真正的绘制线程统一回收，不抢占其共享设备的清理时机。
+    static LAST_SIMPLE: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut trim = None;
+    let mut size = PanelSize::default();
+    while bridge.1 {
+        let mut pending = mail.pending.lock().unwrap();
+        if pending.stop { return None; }
+        if !pending.patches.is_empty() || !pending.commands.is_empty() { break; }
+        if pending.canvases.is_empty() {
+            drop(pending);
+            let wait = wait_ms(Instant::now(), [trim, None, None], false, false);
+            match unsafe { WaitForSingleObject(HANDLE(mail.event as _), wait) } {
+                WAIT_FAILED => break,
+                WAIT_TIMEOUT => {
+                    trim = None;
+                    let mut last = LAST_SIMPLE.lock().unwrap();
+                    if last.is_some_and(|t| t.elapsed() >= QUIET) {
+                        *last = None;
+                        drop(last);
+                        if DRAWN.lock().unwrap().is_none() { trim_process(); }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let req = pending.canvases.remove(0);
+        drop(pending);
+        let Some(reply) = crate::live::render::Reply::bands(&req) else {
+            mail.pending.lock().unwrap().canvases.insert(0, req);
+            break;
+        };
+        if let Some((w, h, _)) = req.extent() { size.note(w, h); }
+        (bridge.0)(Output::Pixels(reply));
+        if DRAWN.lock().unwrap().is_none() {
+            let now = Instant::now();
+            *LAST_SIMPLE.lock().unwrap() = Some(now);
+            trim = Some(now + QUIET);
+        }
+    }
+    Some(size)
+}
+
 unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
+    let Some(size) = needs_scene(&init.bridge, &mail) else { return Ok(()) };
     OleInitialize(None)?;
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
     RegisterClassW(&WNDCLASSW {
@@ -598,9 +653,11 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         cover_bmp: None,
         paths: Default::default(),
     };
+    size.resume(&scene.g);
     scene.layout(initial, ctl);
     let mut windows = vec![];
     let mut surface = None;
+    let mut replay = crate::live::render::PanelReplay::default();
     let mut canvases = std::collections::VecDeque::new();
     let mut more = false;
     let mut next = Instant::now();
@@ -625,6 +682,9 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         let pending = std::mem::take(&mut *mail.pending.lock().unwrap());
         if pending.stop {
             break;
+        }
+        if pending.layout.is_some() || !pending.patches.is_empty() || scene.g.lost.get() {
+            replay = Default::default();
         }
         if let Some(layout) = pending.layout {
             scene.layout(layout, ctl);
@@ -695,8 +755,12 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         let untried = canvases.len() > 3;
         for _ in 0..canvases.len().min(3) {
             let q = canvases.pop_front().unwrap();
-            if !scene.paint(&mut surface, &q) {
+            if let Some(frame) = replay.recall(&q) {
+                (scene.bridge.0)(Output::Pixels(frame));
+            } else if !scene.paint(&mut surface, &q) {
                 canvases.push_back(q);
+            } else if scene.bridge.1 && scene.layers.is_empty() {
+                replay.remember(q);
             }
         }
         let now = Instant::now();
@@ -708,6 +772,12 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if trim.is_some_and(|t| now >= t) {
             if canvases.is_empty() && last_canvas.is_some_and(|t| now.saturating_duration_since(t) >= TRIM_AFTER) {
                 surface = None;
+                let busy = DRAWN.lock().unwrap().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
+                if !busy && scene.layers.is_empty() && !worked {
+                    replay.idle(&scene.g);
+                } else {
+                    replay = Default::default();
+                }
                 last_canvas = None;
             }
             let idle = !worked && scene.layers.is_empty() && last_canvas.is_none();
@@ -780,6 +850,33 @@ mod tests {
         assert_eq!(frame_rate(playing.game_first, 240), 20);
         assert_eq!(frame_rate(playing.game_first, 60), 20);
         assert_eq!(frame_rate(old.game_first, 360), 240);
+    }
+
+    #[test]
+    fn direct_panels_keep_the_complex_request_and_layout_for_the_same_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut renderer = Renderer::new("p".into(), Default::default(), true, false, test_layout(), true,
+            move |msg| { assert!(matches!(msg, Output::Pixels(_))); tx.send(()).unwrap(); }).unwrap();
+        let request = |ticket, cmd| crate::raster::Request {
+            ticket, size: [32., 32.], scale: 2., zoom: 1., ink: 0, ops: canvas::parse(cmd),
+        };
+        let mut invalid = request(0, "");
+        invalid.size[0] = 0.;
+        renderer.paint(invalid);
+        renderer.submit(Put { gone: true, ..Default::default() });
+        renderer.command("@layout", "bad");
+        renderer.command("@cover", "current");
+        let init = renderer.start.take().unwrap();
+        let simple = "rect 0 0 32 32 0 #123456";
+        renderer.mail.pending.lock().unwrap().canvases = vec![
+            request(1, simple), request(2, "circle 16 16 8 fg"), request(3, simple),
+        ];
+        assert!(needs_scene(&init.bridge, &renderer.mail).is_some());
+        assert_eq!(rx.try_iter().count(), 1);
+        let pending = renderer.mail.pending.lock().unwrap();
+        assert!(pending.layout.is_some() && pending.patches.is_empty());
+        assert_eq!(pending.cover_cmd.as_deref(), Some("current"));
+        assert_eq!(pending.canvases.iter().map(|q| q.ticket).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]

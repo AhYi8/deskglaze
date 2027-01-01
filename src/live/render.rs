@@ -23,6 +23,10 @@ static SERVER: Mutex<Weak<Server>> = Mutex::new(Weak::new());
 #[path = "render_pipe_tests.rs"]
 mod tests;
 
+mod bands;
+mod replay;
+pub(crate) use replay::PanelReplay;
+
 fn pipe() -> io::Result<(File, File)> {
     let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
     unsafe {
