@@ -75,6 +75,8 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 
 #[derive(Clone, Debug)]
 pub enum Act {
+    /// “更多”里的顶栏插件。保留入口位置，插件重载后按 ID 查找。
+    PlugBar(String, R),
     EditLaunch(Box<Pin>), RenamePin(Box<Pin>), LaunchField(launch::Field), LaunchSave, LaunchReset, LaunchCancel,
     LaunchPin(String, String, String),
     Guide(crate::settings::onboarding::Action),
@@ -2930,6 +2932,7 @@ impl App {
         }
         match (b, a) {
             (0, a) => self.run(a),
+            (1, a @ Act::PlugBar(..)) => { self.cascade_current(&a, false); }
             (2, Act::SwitchPick(i) | Act::SwitchClose(i)) => self.switcher_close_at(i),
             (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
             (1, Act::Kid(k)) => self.kid_menu(&k, x, y),
@@ -3418,6 +3421,11 @@ impl App {
             // 自己的更新横幅，不在系统的通知列表里
             Act::NoteOpen(i, ..) if crate::update::own_note(*i) => return self.update_open(*i),
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
+            Act::PlugBar(id, r) => {
+                let Some(i) = self.bar_menu_plugin(id) else { return self.close_pop() };
+                if !self.activate_bar_plugin(i, *r) { self.cascade_current(&a, false); }
+                return;
+            }
             Act::PlugSub(_) => { self.cascade_current(&a, false); return; }
             Act::PlugPanel(id, at) => {
                 if matches!(&self.pop, Some(Popup { kind: Kind::Control, .. })) { self.step_out(); }
@@ -4188,11 +4196,16 @@ impl App {
         matches!(a, Act::Group(crate::launcher::Do::SortMenu(_) | crate::launcher::Do::To(_)) | Act::KindMenu(_) | Act::WindowRule(_) | Act::Sub(..) | Act::PlugSub(_))
     }
 
+    fn bar_menu_plugin(&self, id: &str) -> Option<usize> {
+        self.plugins.list.iter().position(|p| p.id == id && p.place == plugin::Place::Bar && p.visible())
+    }
+
     /// 构造某菜单项对应的级联二级菜单条目；返回 None 表示不是二级菜单项
     fn menu_child_items(&self, a: &Act, hover: bool) -> Option<Vec<Mi>> {
         use crate::launcher::{Do, Sort};
         match a {
             Act::PlugSub(v) => (!v.is_empty()).then(|| v.clone()),
+            Act::PlugBar(id, _) if !hover => self.bar_menu_plugin(id).map(|i| self.plugin_menu(i)),
             Act::WindowRule(key) => {
                 let mode = self.cfg.placement.get(key).map_or(0, crate::placement::Rule::mode);
                 Some([t!("window.follow"), t!("window.remember"), t!("window.center")].into_iter()

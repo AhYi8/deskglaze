@@ -1272,13 +1272,7 @@ impl App {
                 let menu = self.bar.overflow[z].iter().filter_map(|&i| {
                     let p = self.plugins.list.get(i)?;
                     let label = if p.bar.text.is_empty() { p.name.clone() } else { format!("{}   {}", p.name, p.bar.text) };
-                    let mut menu = self.plugin_menu(i);
-                    let action = if matches!(p.panel.as_str(), "custom" | "monitor") { Some(Act::PlugOpen(p.id.clone())) }
-                        else if !p.bar.act.is_empty() { Some(Act::PlugAct(p.id.clone(), p.bar.act.clone())) }
-                        else if !p.bar.open.is_empty() { Some(Act::Launch(p.bar.open.clone(), p.bar.args.clone())) }
-                        else { None };
-                    if let Some(a) = action { menu.insert(1, mi(t!("menu.open"), a)); }
-                    Some(mi(&label, Act::PlugSub(menu)).hint("›"))
+                    Some(mi(&label, Act::PlugBar(p.id.clone(), r)))
                 }).collect();
                 self.toggle(Kind::Menu(menu),At::Mid(r.x+r.w/2.));
             }
@@ -1296,21 +1290,34 @@ impl App {
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
             Hit::Bell => self.open_notes(),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => {
-                let (id, at) = (self.plugins.list[i].id.clone(), if self.plugins.list[i].panel_float { At::Spot } else { At::Mid(r.x + r.w / 2.0) });
-                self.open_panel(&id, at)
+            Hit::Plug(i) => {
+                if btn == 1 || !self.activate_bar_plugin(i, r) {
+                    let m = self.plugin_menu(i);
+                    self.toggle(Kind::Menu(m), At::Below(r.x));
+                }
             }
-            // 新写法里点一下可以直接做事；以前的插件照旧出菜单
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| (!p.js.is_empty() || !p.replaces.is_empty()) && !(p.bar.act.is_empty() && p.bar.open.is_empty())) => {
-                let p = &self.plugins.list[i];
+            Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
+        }
+    }
+
+    /// 顶栏和“更多”共用左键动作。没有主动作时，由调用处在对应位置打开菜单。
+    pub(crate) fn activate_bar_plugin(&mut self, i: usize, r: R) -> bool {
+        let Some(p) = self.plugins.list.get(i) else { return false };
+        match p.panel.as_str() {
+            "monitor" => self.open_monitor(At::BelowRight(r.x + r.w)),
+            "custom" => {
+                let at = if p.panel_float { At::Spot } else { At::Mid(r.x + r.w / 2.) };
+                let id = p.id.clone();
+                self.open_panel(&id, at);
+            }
+            _ if (!p.js.is_empty() || !p.replaces.is_empty()) && !(p.bar.act.is_empty() && p.bar.open.is_empty()) => {
                 let (id, l) = (p.id.clone(), p.bar.clone());
                 self.close_pop();
                 if l.act.is_empty() { self.command(&l.open, &l.args) } else { self.plugins.act(self.ctl, &id, &l.act, "") }
             }
-            Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
-            Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
+            _ => return false,
         }
+        true
     }
 
     /// 从开始按钮打开应用面板的位置：按钮靠左时贴着它，否则在屏幕中间

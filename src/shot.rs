@@ -3236,13 +3236,40 @@ pub fn run() {
                     a.bar_down(0, x, y, false);
                     let popup::Kind::Menu(items) = &a.pop.as_ref().unwrap().kind else { panic!("missing plugin menu") };
                     assert_eq!(items.len(), missing.len());
-                    for (item, id) in items.iter().zip(missing) {
-                        let popup::Act::PlugSub(sub) = &item.act else { panic!("missing submenu") };
-                        assert!(sub.iter().any(|m| matches!(&m.act, popup::Act::KeepOnBar(k) if *k == id)));
+                    for (item, id) in items.iter().zip(&missing) {
+                        assert!(matches!(&item.act, popup::Act::PlugBar(k, at) if k == id && *at == r));
                     }
+                    let id = &missing[0];
+                    let p = a.pop.as_ref().unwrap();
+                    let row = p.hits.iter().find(|(_, act)| matches!(act, popup::Act::PlugBar(k, _) if k == id)).unwrap().0;
+                    let h = p.surf.hwnd.0 as isize;
+                    let x = ((row.x + row.w / 2.) * a.scale) as i32;
+                    let y = ((row.y + row.h / 2.) * a.scale) as i32;
+                    a.on_move(h, x, y);
+                    a.menu_sub_fire();
+                    assert!(a.pop.as_ref().unwrap().child.is_none());
+                    a.on_down(h, 1, x, y);
+                    a.on_up(h, 1, x, y);
+                    let menu = &a.pop.as_ref().unwrap().child.as_ref().unwrap().kind;
+                    assert!(matches!(menu, popup::Kind::Menu(sub) if sub.iter().any(|m| matches!(&m.act, popup::Act::KeepOnBar(k) if k == id))));
+                    a.pop_key(VK_LEFT.0);
                     a.pop_key(VK_DOWN.0);
                     a.pop_key(VK_RIGHT.0);
                     assert!(a.pop.as_ref().unwrap().child.is_some());
+                    a.pop_key(VK_LEFT.0);
+                    let plugin = a.plugins.list.iter().find(|p| p.id == *id).unwrap();
+                    let panel = plugin.panel.clone();
+                    let direct = !plugin.bar.act.is_empty() && !plugin.js.is_empty();
+                    if panel == "custom" || panel == "monitor" || direct || plugin.bar.open.is_empty() {
+                        a.on_down(h, 0, x, y);
+                        a.on_up(h, 0, x, y);
+                        match panel.as_str() {
+                            "custom" => assert_eq!(a.panel_id().as_ref(), Some(id)),
+                            "monitor" => assert!(matches!(a.pop.as_ref().unwrap().kind, popup::Kind::Monitor)),
+                            _ if direct => assert!(a.pop.is_none()),
+                            _ => assert!(a.pop.as_ref().unwrap().child.is_some()),
+                        }
+                    }
                 });
                 pump(300);
                 say(format!("barmore {v} ok"));
