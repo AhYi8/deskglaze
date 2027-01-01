@@ -595,7 +595,27 @@ pub(crate) fn read_in(p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     Ok(b)
 }
 pub(crate) fn crc32(b: &[u8]) -> u32 { !crc_on(!0, b) }
-fn crc_on(c: u32, b: &[u8]) -> u32 { b.iter().fold(c, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+fn crc_on(mut c: u32, b: &[u8]) -> u32 {
+    for &x in b {
+        c = CRC_TABLE[((c ^ x as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c
+}
 
 // 下面几个从文件一项一项地读，内容不整个进内存；规则和 members_in 一样
 
@@ -700,9 +720,11 @@ impl<S: Iterator<Item = u8>> Bits<S> {
         Some(v as usize)
     }
 }
-/// 规范哈夫曼码：各长度的个数、按码排序的符号
-struct Tree { count: [u16; 16], sym: Vec<u16> }
+/// 规范哈夫曼码：9 位主查表（一次命中绝大多数符号）+ 各长度的个数/按码排序的符号回退
+#[derive(Clone)]
+struct Tree { count: [u16; 16], sym: Vec<u16>, fast: [u16; 512] }
 impl Tree {
+    const FAST_BITS: u32 = 9;
     fn new(len: &[u8]) -> Option<Tree> {
         let mut count = [0u16; 16];
         for l in len { count[*l as usize] += 1; }
@@ -711,9 +733,48 @@ impl Tree {
         count[1..].iter().try_fold(1i32, |left, c| Some(left * 2 - *c as i32).filter(|l| *l >= 0))?;
         let mut sym: Vec<u16> = (0..len.len() as u16).filter(|i| len[*i as usize] > 0).collect();
         sym.sort_by_key(|i| len[*i as usize]);
-        Some(Tree { count, sym })
+        let mut fast = [0u16; 512];
+        let mut next_code = [0usize; 16];
+        let mut code = 0usize;
+        for bits in 1..16 {
+            code = (code + count[bits - 1] as usize) << 1;
+            next_code[bits] = code;
+        }
+        for (s, &l) in len.iter().enumerate() {
+            let bl = l as usize;
+            if bl == 0 || bl > Self::FAST_BITS as usize { continue; }
+            let c = next_code[bl];
+            next_code[bl] += 1;
+            let mut rev = 0usize;
+            for i in 0..bl {
+                rev = (rev << 1) | ((c >> i) & 1);
+            }
+            let entry = ((s as u16) << 4) | (l as u16);
+            let step = 1usize << bl;
+            let mut idx = rev;
+            while idx < 512 {
+                fast[idx] = entry;
+                idx += step;
+            }
+        }
+        Some(Tree { count, sym, fast })
     }
+    #[inline]
     fn next(&self, b: &mut Bits<impl Iterator<Item = u8>>) -> Option<usize> {
+        while b.n < Self::FAST_BITS {
+            let Some(byte) = b.s.next() else { break };
+            b.b |= (byte as u32) << b.n;
+            b.n += 8;
+        }
+        if b.n > 0 {
+            let e = self.fast[(b.b & 511) as usize];
+            let l = (e & 15) as u32;
+            if l != 0 && l <= b.n {
+                b.b >>= l;
+                b.n -= l;
+                return Some((e >> 4) as usize);
+            }
+        }
         let (mut code, mut first, mut at) = (0usize, 0usize, 0usize);
         for n in 1..16 {
             code |= b.get(1)?;
@@ -744,7 +805,14 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
                 if last { break; }
                 continue;
             }
-            1 => { let l: Vec<u8> = (0..288).map(|i| match i { 0..144 => 8, 144..256 => 9, 256..280 => 7, _ => 8 }).collect(); (Tree::new(&l)?, Tree::new(&[5; 30])?) }
+            1 => {
+                static FIXED: std::sync::OnceLock<(Tree, Tree)> = std::sync::OnceLock::new();
+                let (l, d) = FIXED.get_or_init(|| {
+                    let lens: Vec<u8> = (0..288).map(|i| match i { 0..144 => 8, 144..256 => 9, 256..280 => 7, _ => 8 }).collect();
+                    (Tree::new(&lens).unwrap(), Tree::new(&[5; 30]).unwrap())
+                });
+                (std::borrow::Cow::Borrowed(l), std::borrow::Cow::Borrowed(d))
+            }
             2 => {
                 let (nl, nd, nc) = (b.get(5)? + 257, b.get(5)? + 1, b.get(4)? + 4);
                 if nl > 286 || nd > 30 { return None; }
@@ -756,7 +824,7 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
                     l.extend(std::iter::repeat_n(v, n));
                 }
                 if l.len() != nl + nd || l[256] == 0 { return None; }
-                (Tree::new(&l[..nl])?, Tree::new(&l[nl..])?)
+                (std::borrow::Cow::Owned(Tree::new(&l[..nl])?), std::borrow::Cow::Owned(Tree::new(&l[nl..])?))
             }
             _ => return None,
         };
@@ -771,7 +839,14 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
                 let d = dist.next(&mut b)?;
                 let far = *D.get(d)? as usize + b.get((d as u32 / 2).saturating_sub(1))?;
                 if o.len + n > size { return None; }
-                for _ in 0..n { o.push(o.back(far)?)?; }
+                let start = o.buf.len().checked_sub(far)?;
+                if far >= n {
+                    o.buf.extend_from_within(start..start + n);
+                    o.len += n;
+                    if o.buf.len() >= Sink::<std::io::Sink>::BACK * 4 { o.out(Sink::<std::io::Sink>::BACK)?; }
+                } else {
+                    for _ in 0..n { o.push(o.back(far)?)?; }
+                }
             }
             if o.len > size { return None; }
         }

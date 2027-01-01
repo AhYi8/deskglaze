@@ -96,14 +96,15 @@ pub fn raised() -> bool { elevation() == Some(TokenElevationTypeFull) }
 /// 只有「管理员账户 + 未提权」才需要助手：已提权时用不上，标准账户提权后是另一个用户
 pub fn useful() -> bool { elevation() == Some(TokenElevationTypeLimited) }
 fn elevation() -> Option<TOKEN_ELEVATION_TYPE> {
-    unsafe {
+    static ELEV: std::sync::OnceLock<Option<TOKEN_ELEVATION_TYPE>> = std::sync::OnceLock::new();
+    *ELEV.get_or_init(|| unsafe {
         let mut t = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
         let (mut k, mut n) = (TOKEN_ELEVATION_TYPE::default(), 0);
         let r = GetTokenInformation(t, TokenElevationType, Some(&mut k as *mut _ as _), size_of_val(&k) as u32, &mut n);
         let _ = CloseHandle(t);
         r.ok().map(|_| k)
-    }
+    })
 }
 
 /// 启动助手，没装过就先请求安装。安装被拒绝或失败时通知界面关掉开关，不会每次启动都弹 UAC
@@ -188,7 +189,8 @@ fn schtasks(args: &[&str]) -> bool {
 }
 
 pub fn user_sid() -> Option<String> {
-    unsafe {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| unsafe {
         let mut t = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
         // TOKEN_USER 需要按指针对齐
@@ -201,7 +203,7 @@ pub fn user_sid() -> Option<String> {
         let v = s.to_string().ok();
         let _ = LocalFree(Some(HLOCAL(s.0 as _)));
         v
-    }
+    }).clone()
 }
 /// 每个用户一个任务
 fn task_name() -> Option<String> { user_sid().map(|s| format!("{TASK}{s}")) }

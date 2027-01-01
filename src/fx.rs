@@ -1424,7 +1424,8 @@ pub fn tend(wins: &[isize]) {
     let mut c = CALMED.lock().unwrap();
     let (old, seen) = std::mem::take(&mut *c);
     let was_empty = old.is_empty();
-    let flying = |h: isize| STAND.lock().unwrap().iter().any(|s| s.win == h);
+    let flying_wins: Vec<isize> = if was_empty { Vec::new() } else { STAND.lock().unwrap().iter().map(|s| s.win).collect() };
+    let flying = |h: isize| flying_wins.contains(&h);
     // 刚最小化的多留一轮：一下收起很多窗口时，通知还排着队，这时放开就漏掉动画了
     static LEFT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
     let mut left = LEFT.lock().unwrap();

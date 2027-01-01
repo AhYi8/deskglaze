@@ -661,7 +661,23 @@ impl App {
         });
         self.bar.overflow = overflow;
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
-        let tk = { let m = tray::TASKS.lock().unwrap(); if m.is_empty() { HashMap::new() } else { m.clone() } };
+        struct ReuseTk(HashMap<isize, tray::Task>);
+        impl Drop for ReuseTk {
+            fn drop(&mut self) {
+                self.0.clear();
+                let m = std::mem::take(&mut self.0);
+                TK_BUF.with(|b| { *b.borrow_mut() = m; });
+            }
+        }
+        thread_local! { static TK_BUF: std::cell::RefCell<HashMap<isize, tray::Task>> = Default::default(); }
+        let tk_guard = {
+            let mut buf = TK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+            buf.clear();
+            let m = tray::TASKS.lock().unwrap();
+            if !m.is_empty() { buf.clone_from(&m); }
+            ReuseTk(buf)
+        };
+        let tk = &tk_guard.0;
         let mut eq = None;
         let mut slot_right: Option<i32> = None;
         let away = self.away();
@@ -717,7 +733,10 @@ impl App {
                 D::Ime => self.ime_key().map(|k| k.0).hash(&mut m),
                 D::Glyph(k) => k.hash(&mut m),
                 D::Tray(i) => (tray[*i].rev, self.tray_blink.opacity(&tray[*i]).to_bits()).hash(&mut m),
-                D::Task(i) => self.dock.items[*i].wins.iter().map(win).collect::<Vec<_>>().hash(&mut m),
+                D::Task(i) => {
+                    self.dock.items[*i].wins.len().hash(&mut m);
+                    for h in &self.dock.items[*i].wins { win(h).hash(&mut m); }
+                }
                 D::Win(_, h) => (win(h), self.wins.iter().find(|w| w.hwnd == *h).map(|w| &w.title)).hash(&mut m),
                 D::Plug(i) => { let l = &plugins[*i].bar; (&l.text, &l.compact, l.icon, l.color, l.box_w.to_bits(), plugins[*i].anim).hash(&mut m) }
                 D::Logo | D::User | D::Start | D::Line | D::TraySpace | D::Gap | D::Slot => {}

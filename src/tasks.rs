@@ -609,14 +609,25 @@ fn bring_back(h: HWND) {
         // 下面几步都要等窗口自己处理，没响应的不碰
         if IsHungAppWindow(h).as_bool() { return; }
         // 正在还原的窗口有一瞬间已经不算最小化、坐标却还停在屏幕外，大小也还是最小化时的一小条。
-        // 这时照着搬，窗口就被改成那么小。还原后的位置在屏幕里的，过一会儿再看一眼是不是真丢了
+        // 这时照着搬，窗口就被改成那么小。改为后台延时复核，避免同步 sleep 阻塞 UI 线程 120ms
         if !IsIconic(h).as_bool() {
             let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             if GetWindowPlacement(h, &mut p).is_ok() && !MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL).is_invalid() {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                if !lost(h) { return; }
+                let raw = h.0 as isize;
+                let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let h = hw(raw);
+                    if IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() && !IsHungAppWindow(h).as_bool() && lost(h) {
+                        bring_back_now(h);
+                    }
+                });
+                return;
             }
         }
+        bring_back_now(h);
+    }
+}
+unsafe fn bring_back_now(h: HWND) {
         let Some(normal) = place_of(h) else { return };
         let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
         if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
@@ -635,7 +646,6 @@ fn bring_back(h: HWND) {
         }
         if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
         let _ = SetWindowPos(h, None, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
 }
 /// 用 WM_SYSCOMMAND 让应用自己处理；管理员窗口会被系统拒绝，转交助手
 fn command(h: isize, c: u32, op: Op) {

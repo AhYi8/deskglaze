@@ -304,7 +304,7 @@ impl App {
         let (yr, mo) = (k.div_euclid(12), k.rem_euclid(12) + 1);
         let x0 = M + 14.0;
         let mut y = M + 16.0;
-        let ev = if self.cfg.cal_show { crate::caldav::events() } else { vec![] };
+        let ev = if self.cfg.cal_show { crate::caldav::events() } else { std::sync::Arc::new(vec![]) };
         let today = day_num(t.wYear as i32, t.wMonth as i32, t.wDay as i32);
         let spans: Vec<(i64, i64)> = ev.iter().map(event_days).collect();
         // 选中的日期：只要还在当前网格里（含前后月份补位的格子）就保留；
@@ -372,7 +372,9 @@ impl App {
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
                 else { (d, if is_selected { rgba(0xFFFFFF, 1.0) } else if is_today { rgba(0xFF3B30, 1.0) } else if matches!((c as usize + ws) % 7, 0 | 6) { g.fg2() } else { g.fg() }) };
             let has_event = spans.iter().any(|(from, to)| *from <= day && day <= *to);
-            g.text(&s.to_string(), R::new(r.x, r.y + 2.0, r.w, 18.0), 13.0, is_selected || is_today, Al::C, col);
+            const DAY_STR: [&str; 32] = ["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30","31"];
+            let day_label = DAY_STR.get(s as usize).copied().unwrap_or("");
+            g.text(day_label, R::new(r.x, r.y + 2.0, r.w, 18.0), 13.0, is_selected || is_today, Al::C, col);
             if lunar {
                 let k = k + if d < 1 { -1 } else if d > n { 1 } else { 0 };
                 let (lt, fest) = crate::lunar::cell(k.div_euclid(12), k.rem_euclid(12) + 1, s);

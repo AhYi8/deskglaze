@@ -1044,21 +1044,33 @@ impl Scene {
                 l.dirty = false;
                 continue;
             }
-            // 同一张精灵图可能出现多次，查缓存、等解码和实际绘制共享一次路径解析；纯矢量图层跳过分配与遍历。
+            // 同一张精灵图可能出现多次，只遍历一次 canvas::pics 并复用路径与图标查询结果；纯矢量图层跳过遍历与分配。
             let has_pics = l.draw.iter().any(|o| matches!(o, Op::Img(a, _) if a[2] > 0.0 && a[3] > 0.0) || matches!(o, Op::Sprite(..)));
-            let mut files: Option<std::collections::HashMap<&str, Option<String>>> = None;
+            let mut pic_hits: Vec<(&str, i32, Option<String>, AppIcon)> = Vec::new();
             if has_pics {
-                let map = files.insert(std::collections::HashMap::new());
-                for (f, _) in canvas::pics(&l.draw, 1.0, s) {
-                    map.entry(f).or_insert_with(|| self.pic_path(f));
+                for (f, n) in canvas::pics(&l.draw, 1.0, s) {
+                    let path = if let Some(prev) = pic_hits.iter().find(|x| x.0 == f) {
+                        prev.2.clone()
+                    } else {
+                        self.pic_path(f)
+                    };
+                    let icon = if let Some(prev) = pic_hits.iter().find(|x| x.0 == f && x.1 == n) {
+                        match &prev.3 {
+                            AppIcon::Ready(b) => AppIcon::Ready(b.clone()),
+                            AppIcon::Wait => AppIcon::Wait,
+                            AppIcon::Missing => AppIcon::Missing,
+                        }
+                    } else {
+                        path.as_deref().map_or(AppIcon::Missing, |p| self.icons.picture(p, n, true))
+                    };
+                    pic_hits.push((f, n, path, icon));
                 }
             }
-            let file = |f: &str| files.as_ref().and_then(|m| m.get(f)).and_then(Option::as_deref);
-            let pic = |f: &str, n: i32| file(f).map_or(AppIcon::Missing, |path| self.icons.picture(path, n, true));
             let (x, y) = pos(q, s, l.follow.display.unwrap_or(l.at));
             let size = ((l.size.0 * s).ceil() as i32, l.high(s, tall));
             let was_shown = l.surf.shown.get();
-            let reel = (has_pics && !l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| file(f).map_or(0, |path| self.icons.pic_stamp(path).0)).collect::<Vec<_>>());
+            let reel = (has_pics && !l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size))
+                .then(|| pic_hits.iter().map(|(_, _, path, _)| path.as_deref().map_or(0, |p| self.icons.pic_stamp(p).0)).collect::<Vec<_>>());
             if let Some(px) = reel.as_ref().and_then(|t| l.reel.get(&l.draw, t, size)) {
                 l.surf.place(x, y, size.0, size.1);
                 l.surf.poke(|to, _, _| if to.len() == px.len() { to.copy_from_slice(px) });
@@ -1068,13 +1080,11 @@ impl Scene {
             // 只为仍在加载的图保留上一帧。缺图时画其余内容，不把残缺帧放进缓存。
             let mut wait = false;
             let mut complete = true;
-            if has_pics {
-                for (f, n) in canvas::pics(&l.draw, 1.0, s) {
-                    match pic(f, n) {
-                        AppIcon::Ready(_) => {}
-                        AppIcon::Wait => wait = true,
-                        AppIcon::Missing => complete = false,
-                    }
+            for (_, _, _, icon) in &pic_hits {
+                match icon {
+                    AppIcon::Ready(_) => {}
+                    AppIcon::Wait => wait = true,
+                    AppIcon::Missing => complete = false,
                 }
             }
             // 完全透明的装饰层可以预取图片，但无需分配画布、读回或向桌面提交空帧。
@@ -1124,7 +1134,7 @@ impl Scene {
                     else { g.plate(full, r, look); }
                 }
                 g.ink.set(ink);
-                g.transformed(full,l.zoom,l.rotation,||canvas::draw_with_cover(g, full, 1.0, s, &l.draw, |f, n| match pic(f, n) { AppIcon::Ready(b) => Some(b), _ => None }, cover));
+                g.transformed(full,l.zoom,l.rotation,||canvas::draw_with_cover(g, full, 1.0, s, &l.draw, |f, n| pic_hits.iter().find(|x| x.0 == f && x.1 == n).and_then(|x| match &x.3 { AppIcon::Ready(b) => Some(b.clone()), _ => None }), cover));
                 g.ink.set(0);
                 if pick {
                     let r = glass.unwrap_or(12.0);
@@ -1152,7 +1162,10 @@ impl Scene {
         let mut known = self.paths.borrow_mut();
         if let Some((_, p)) = known.get(f).filter(|v| v.0.elapsed().as_millis() < 1000) { return Some(p.clone()); }
         let p = crate::panel::pic_file(&self.id, &self.dir, f).map(|p| p.to_string_lossy().into_owned());
-        if known.len() > 256 { known.clear(); }
+        if known.len() > 256 {
+            known.retain(|_, v| v.0.elapsed().as_millis() < 1000);
+            if known.len() > 256 { known.clear(); }
+        }
         match &p { Some(p) => { known.insert(f.into(), (Instant::now(), p.clone())); } None => { known.remove(f); } }
         p
     }
@@ -1163,12 +1176,13 @@ impl Scene {
         for k in 0..self.layers.len() {
             let p = self.spot_or(&self.layers[k].screen);
             let m = in_rect(c, p.rect).then(|| p.local(c));
-            let more = if self.layers[k].near > 0.0 || self.layers[k].met.is_some() { self.layer_over(&self.layers[k].plug, &p, c) } else { continue };
-            let l = &mut self.layers[k];
+            if self.layers[k].near <= 0.0 && self.layers[k].met.is_none() { continue; }
             // 拖着的时候不说 far，松手后再看
-            if l.down { continue; }
-            let now = m.filter(|m| l.near > 0.0 && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
-            if now == l.met { continue; }
+            if self.layers[k].down { continue; }
+            let now = m.filter(|m| self.layers[k].near > 0.0 && self.layers[k].surf.shown.get() && gap(*m, self.layers[k].at, self.layers[k].size) <= self.layers[k].near);
+            if now == self.layers[k].met { continue; }
+            let more = self.layer_over(&self.layers[k].plug, &p, c);
+            let l = &mut self.layers[k];
             // 移到别的屏时只发一次 far，沿用上次在这块屏上的坐标。
             let Some((x, y)) = m.or(l.met) else { continue };
             l.met = now;
@@ -1294,10 +1308,12 @@ fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
     // 太小的不判断，照常告诉插件
     if inner.right - inner.left < 12 || inner.bottom - inner.top < 12 { return false; }
     let mut pieces = vec![inner];
+    let mut next = Vec::new();
     for f in front {
         if pieces.is_empty() { return true; }
-        let mut next = Vec::with_capacity(pieces.len() + 3);
-        for p in pieces {
+        next.clear();
+        next.reserve(pieces.len() + 3);
+        for &p in &pieces {
             if f.right <= p.left || f.left >= p.right || f.bottom <= p.top || f.top >= p.bottom {
                 next.push(p);
                 continue;
@@ -1320,7 +1336,7 @@ fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
             }
         }
         next.retain(|q| q.right - q.left >= 12 && q.bottom - q.top >= 12);
-        pieces = next;
+        std::mem::swap(&mut pieces, &mut next);
         if pieces.len() > 128 { break; }
     }
     pieces.is_empty()

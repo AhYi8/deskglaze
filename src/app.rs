@@ -2486,7 +2486,7 @@ impl App {
         if was { self.each(dirty); }
         if self.cfg.tray_host && self.cfg.tray_blink {
             let icons = tray::snap(|_| true);
-            let tasks = tray::TASKS.lock().unwrap().clone();
+            let tasks = { let m = tray::TASKS.lock().unwrap(); if m.is_empty() { HashMap::new() } else { m.clone() } };
             self.tray_blink.update(&icons, &self.wins, self.fg, &self.flash, &tasks);
         } else {
             if self.tray_blink.empty() { return; }

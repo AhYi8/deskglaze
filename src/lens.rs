@@ -796,6 +796,8 @@ fn run_worker(
         let mut cached_wall: Option<(isize, Option<WallTarget>)> = None;
         let mut idle_since: Option<Instant> = None;
         let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut live_flags: Vec<Arc<AtomicBool>> = Vec::new();
 
         while alive() {
             if dev.GetDeviceRemovedReason().is_err() {
@@ -803,14 +805,15 @@ fn run_worker(
             }
             let paused = PAUSED.load(Acquire);
             let pwr = power();
-            let (slots, live_flags): (Vec<Slot>, Vec<Arc<AtomicBool>>) = {
+            slots.clear();
+            live_flags.clear();
+            {
                 let mut v = SLOTS.lock().unwrap();
                 rtvs.retain(|id, _| v.iter().any(|s| s.id == *id));
-                let out: Vec<Slot> = v.iter().filter(|s| !paused && s.wants_live(pwr)).cloned().collect();
-                let flags: Vec<_> = v.iter().map(|s| s.live.clone()).collect();
+                slots.extend(v.iter().filter(|s| !paused && s.wants_live(pwr)).cloned());
+                live_flags.extend(v.iter().map(|s| s.live.clone()));
                 for s in v.iter_mut() { s.dirty = false; }
-                (out, flags)
-            };
+            }
 
             if slots.is_empty() {
                 let since = *idle_since.get_or_insert_with(Instant::now);
@@ -866,7 +869,8 @@ fn run_worker(
                     trim_all(dev, lock);
                 }
                 set_slot_live(&slot.live, false, ui);
-                wait_bell(bell, 1000);
+                let rem = PROBE_COOLDOWN.saturating_sub(last_probe_at.elapsed()).as_millis().clamp(100, 4000) as u32;
+                wait_bell(bell, rem);
                 continue;
             };
 

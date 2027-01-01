@@ -133,8 +133,25 @@ impl Shop {
         if !ok_tab { return false; }
         let q = find.trim();
         if q.is_empty() { return true; }
-        let all = format!("{} {} {} {} {} {} {} {}", e.name, e.desc, e.about.join(" "), e.notes.join(" "), e.by, e.id, e.kind, self.label(&e.kind)).to_lowercase();
-        q.to_lowercase().split_whitespace().all(|w| all.contains(w))
+        let label = self.label(&e.kind);
+        let has = |hay: &str, needle: &str| {
+            if hay.is_ascii() && needle.is_ascii() {
+                hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            } else {
+                hay.to_lowercase().contains(needle)
+            }
+        };
+        let q_low = q.to_lowercase();
+        q_low.split_whitespace().all(|w| {
+            has(&e.name, w)
+                || has(&e.desc, w)
+                || has(&e.by, w)
+                || has(&e.id, w)
+                || has(&e.kind, w)
+                || has(&label, w)
+                || e.about.iter().any(|s| has(s, w))
+                || e.notes.iter().any(|s| has(s, w))
+        })
     }
 }
 
@@ -423,11 +440,12 @@ fn pics(mut left: Vec<Want>) {
 }
 /// 删掉清单里已经没有的图片
 fn tidy(list: &[Entry]) {
-    let keep: Vec<PathBuf> = list.iter().flat_map(|e| [&e.icon, &e.preview]).flatten().map(pic).collect();
+    let keep: std::collections::HashSet<PathBuf> = list.iter().flat_map(|e| [&e.icon, &e.preview]).flatten().map(pic).collect();
     for f in std::fs::read_dir(pic_dir()).into_iter().flatten().flatten() { if f.file_name() != INDEX && !f.path().extension().is_some_and(|e| e == "part") && !keep.contains(&f.path()) { let _ = std::fs::remove_file(f.path()); } }
     // 图片越来越多时只留最近看过的，再看到时重新下载
     let gone = thin(&pic_dir(), PICS_MAX, is_sum);
-    Arc::make_mut(&mut SHOP.lock().unwrap().pics).retain(|s| !gone.iter().any(|g| g.starts_with(s.as_str())));
+    let gone_shas: std::collections::HashSet<&str> = gone.iter().filter_map(|g| g.get(..64)).collect();
+    Arc::make_mut(&mut SHOP.lock().unwrap().pics).retain(|s| !gone_shas.contains(s.as_str()));
     if pic_dir() != old_pics() { drop_old(&old_pics(), &pic_dir(), &keep.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>()); }
 }
 /// 商店图片一共最多占多少
@@ -437,9 +455,10 @@ fn is_sum(n: &str) -> bool { n.len() == 68 && n.as_bytes()[64] == b'.' && n.byte
 /// 旧版商店的图片缓存：现在的清单里没有的、新缓存里已经有了的都用不着了。清单和还没搬过来的留着
 fn drop_old(old: &Path, new: &Path, list: &[&str]) {
     if linked(old) { return; }
+    let kept: std::collections::HashSet<&str> = list.iter().copied().collect();
     for f in std::fs::read_dir(old).into_iter().flatten().flatten() {
         let Ok(n) = f.file_name().into_string() else { continue };
-        if is_sum(&n) && f.file_type().is_ok_and(|t| t.is_file()) && (!list.contains(&n.as_str()) || new.join(&n).is_file()) { let _ = std::fs::remove_file(f.path()); }
+        if is_sum(&n) && f.file_type().is_ok_and(|t| t.is_file()) && (!kept.contains(n.as_str()) || new.join(&n).is_file()) { let _ = std::fs::remove_file(f.path()); }
     }
 }
 /// 指向别处的文件夹、文件

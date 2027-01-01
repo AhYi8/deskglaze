@@ -150,7 +150,7 @@ pub fn look_under() -> bool {
 
 /// h 是不是被我们藏起来的系统任务栏。要在托盘线程里用，所以看窗口上的标记，不看 HIDDEN
 pub fn tucked(h: HWND) -> bool {
-    !h.0.is_null() && bars().contains(&h) && unsafe { !GetPropW(h, VEIL).0.is_null() || !IsWindowVisible(h).as_bool() }
+    !h.0.is_null() && unsafe { !GetPropW(h, VEIL).0.is_null() || !IsWindowVisible(h).as_bool() } && bars().contains(&h)
 }
 
 pub fn keep_hidden() {
@@ -260,8 +260,15 @@ pub fn restore(force: bool) {
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    // Explorer 里每个菜单、提示、缩略图显示都会到这里：先看类名，是任务栏才去核对
-    if obj == 0 && HIDDEN.get() && matches!(crate::tasks::class_of(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") && bars().contains(&h) {
+    // Explorer 里每个菜单、提示、缩略图显示都会到这里：先用栈缓冲比对类名，避免每次分配 String
+    if obj != 0 || !HIDDEN.get() { return; }
+    let mut b = [0u16; 32];
+    let n = GetClassNameW(h, &mut b) as usize;
+    if n == 0 || n >= b.len() { return; }
+    const MAIN: &[u16] = &[83,104,101,108,108,95,84,114,97,121,87,110,100]; // Shell_TrayWnd
+    const SEC: &[u16] = &[83,104,101,108,108,95,83,101,99,111,110,100,97,114,121,84,114,97,121,87,110,100]; // Shell_SecondaryTrayWnd
+    let cls = &b[..n];
+    if (cls == MAIN || cls == SEC) && bars().contains(&h) {
         // 新接的显示器、重启后的 Explorer 会建新的任务栏
         veil(h);
         let _ = ShowWindowAsync(h, SW_HIDE);

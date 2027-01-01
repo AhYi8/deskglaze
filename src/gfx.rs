@@ -1322,7 +1322,8 @@ impl Gfx {
         let key = [x0 as i32 + ox, y0 as i32 + oy, pw, ph, (rad * s) as i32, std::sync::Arc::as_ptr(&w) as usize as i32];
         let mut c = self.lens.borrow_mut();
         if c.as_ref().is_none_or(|c| c.0 != key) {
-            let o = self.bend.borrow_mut().draw(&w, [r.x * s, r.y * s, r.w * s, r.h * s], rad * s, s, (ox, oy));
+            let mut bend = self.bend.borrow_mut();
+            let o = bend.draw(&w, [r.x * s, r.y * s, r.w * s, r.h * s], rad * s, s, (ox, oy));
             let p = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
             *c = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(o.as_ptr() as _), pw as u32 * 4, &p) }.ok().map(|b| (key, b));
         }

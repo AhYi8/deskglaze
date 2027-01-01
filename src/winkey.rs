@@ -867,8 +867,7 @@ fn is_fg_fullscreen_for(snap: Option<&FgSnap>) -> bool {
         std::process::id()
     };
     if own_pid != 0 && fg_pid == own_pid { return false; }
-    let cls = String::from_utf16_lossy(s.class_u16());
-    let is_shell = crate::view::is_shell(&cls);
+    let is_shell = crate::view::is_shell_u16(s.class_u16());
     let (visible, iconic, zoomed, has_caption) = unsafe {
         (
             IsWindowVisible(fg).as_bool(),
@@ -958,7 +957,7 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let held = down && on(vk);
             // 普通按键在没有 Alt 会话时不必查询其他按键状态。遗留的 Tab 仍成对处理。
-            let alt_on = ALTTAB_ON.load(SeqCst) && (
+            let alt_on = ALTTAB_ON.load(std::sync::atomic::Ordering::Relaxed) && (
                 matches!(vk, VK_TAB | VK_ESCAPE | VK_LMENU | VK_RMENU)
                     || ALT_SEEN_DOWN.get() || ALT_MODE.get() != AltMode::Idle || TAB_KEY.get() != TabKey::Idle
             );
@@ -984,8 +983,8 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     ALT_SEEN_DOWN.set(alt_seen_down);
                 }
             }
-            let ui = DOUBLE_UI.load(SeqCst);
-            let mask = (0..4).fold(0u8, |m, i| if DOUBLE_IDS[i].load(SeqCst) != 0 { m | (1 << i) } else { m });
+            let ui = DOUBLE_UI.load(std::sync::atomic::Ordering::Relaxed);
+            let mask = (0..4).fold(0u8, |m, i| if DOUBLE_IDS[i].load(std::sync::atomic::Ordering::Relaxed) != 0 { m | (1 << i) } else { m });
             if mask != 0 && ui != 0 {
                 let m = mod_of(vk);
                 let other_down = pair_of(vk).is_some_and(on);

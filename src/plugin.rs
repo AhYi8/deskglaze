@@ -1376,9 +1376,8 @@ impl Host {
     pub fn set(&mut self, sets: &[(String, String, String)]) -> bool {
         if self.sets == sets { return false; }
         let mut layout = false;
-        let of = |v: &[(String, String, String)], id: &str| v.iter().filter(|s| s.0 == id).cloned().collect::<Vec<_>>();
         for p in &mut self.list {
-            if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
+            if sets.iter().filter(|s| s.0 == p.id).eq(self.sets.iter().filter(|s| s.0 == p.id)) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
             layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on || n.isle_expanded != p.isle_expanded;

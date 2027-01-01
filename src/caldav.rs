@@ -76,10 +76,10 @@ pub fn offset_at(ts: i64) -> i64 {
     }
 }
 
-struct State { events: Vec<Event>, by_source: HashMap<String, Vec<Event>>, error: String, errors: Vec<(String, String)>, syncing: bool, loaded: bool }
+struct State { events: std::sync::Arc<Vec<Event>>, by_source: HashMap<String, Vec<Event>>, error: String, errors: Vec<(String, String)>, syncing: bool, loaded: bool }
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(State { events: vec![], by_source: HashMap::new(), error: String::new(), errors: vec![], syncing: false, loaded: false }))
+    S.get_or_init(|| Mutex::new(State { events: std::sync::Arc::new(vec![]), by_source: HashMap::new(), error: String::new(), errors: vec![], syncing: false, loaded: false }))
 }
 
 fn dir() -> PathBuf { crate::config::dir().join("caldav") }
@@ -131,7 +131,7 @@ pub fn restore() {
     for src in sources() { s.by_source.entry(src.id).or_insert_with_key(|id| load_cache(id)); }
     s.loaded = true;
     let list: Vec<Source> = sources().into_iter().filter(|s| s.enabled).collect();
-    s.events = rebuild(&s.by_source, &list);
+    s.events = std::sync::Arc::new(rebuild(&s.by_source, &list));
 }
 pub fn has_credential(id: &str) -> bool { sources().iter().find(|s| s.id == id).is_some_and(|s| credential_for(s).is_some()) }
 /// 读回已保存的密码，供设置页回显；读不出来（或已不对应当前地址/账号）就是空
@@ -232,7 +232,7 @@ pub fn refresh(ui: isize) {
             s.loaded = true;
         }
         s.by_source.retain(|k, _| live.contains(k));
-        s.events = rebuild(&s.by_source, &enabled);
+        s.events = std::sync::Arc::new(rebuild(&s.by_source, &enabled));
     }
     unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_CALENDAR as _), LPARAM(0)); }
 }
@@ -247,7 +247,7 @@ pub fn report_error(id: &str, msg: String) {
     s.errors.retain(|(i, _)| i != id);
     if !msg.is_empty() { s.errors.push((id.to_string(), msg)); }
 }
-pub fn events() -> Vec<Event> { state().lock().unwrap().events.clone() }
+pub fn events() -> std::sync::Arc<Vec<Event>> { std::sync::Arc::clone(&state().lock().unwrap().events) }
 
 /// 日程缓存用 DPAPI 加密保存，和凭据一样只有当前 Windows 用户能解开
 fn load_cache(id: &str) -> Vec<Event> {
@@ -322,7 +322,7 @@ pub fn sync(ui: isize) {
                     for src in sources() { s.by_source.entry(src.id).or_insert_with_key(|id| load_cache(id)); }
                     s.loaded = true;
                     let on: Vec<Source> = list.iter().map(|(s, _)| s.clone()).collect();
-                    s.events = rebuild(&s.by_source, &on);
+                    s.events = std::sync::Arc::new(rebuild(&s.by_source, &on));
                 }
             }
             let mut errors = vec![]; let mut source_errors = vec![];
@@ -353,7 +353,7 @@ pub fn sync(ui: isize) {
             let all = sources();
             let on: Vec<Source> = all.iter().filter(|s| s.enabled).cloned().collect();
             s.by_source.retain(|k, _| all.iter().any(|src| src.id == *k));
-            s.events = rebuild(&s.by_source, &on);
+            s.events = std::sync::Arc::new(rebuild(&s.by_source, &on));
             s.error = errors.join("；"); s.errors = source_errors;
             crate::config::log(&format!("日历：同步了 {} 个事件{}", s.events.len(), if s.error.is_empty() { String::new() } else { format!("，{}", s.error) }));
             drop(s);
@@ -1059,7 +1059,7 @@ fn field(block: &str, name: &str) -> Option<String> {
         // iCloud 的 DESCRIPTION/URL 会带折行续行（无冒号），遇到就跳过，
         // 不能因为一行没冒号就放弃整个字段查找。
         let Some((k, v)) = l.split_once(':') else { continue };
-        if k == name || k.starts_with(&format!("{name};")) { return Some(v.trim().to_string()); }
+        if k == name || k.strip_prefix(name).is_some_and(|r| r.starts_with(';')) { return Some(v.trim().to_string()); }
     }
     None
 }

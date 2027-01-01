@@ -165,6 +165,26 @@ pub fn desktop_class(class: &str) -> bool {
 pub fn is_shell(class: &str) -> bool {
     desktop_class(class) || matches!(class, "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging")
 }
+/// 免堆分配 UTF-16 版 is_shell，供低级键盘钩子等热路径使用
+pub fn is_shell_u16(class: &[u16]) -> bool {
+    const fn eq(a: &[u16], b: &str) -> bool {
+        let bytes = b.as_bytes();
+        if a.len() != bytes.len() { return false; }
+        let mut i = 0;
+        while i < bytes.len() {
+            if a[i] != bytes[i] as u16 { return false; }
+            i += 1;
+        }
+        true
+    }
+    eq(class, "Progman")
+        || eq(class, "WorkerW")
+        || eq(class, "SHELLDLL_DefView")
+        || eq(class, "#32769")
+        || eq(class, "Windows.UI.Core.CoreWindow")
+        || eq(class, "XamlExplorerHostIslandWindow")
+        || eq(class, "ForegroundStaging")
+}
 
 fn auxiliary(class: &str, ex: u32, desktop_owner: bool) -> bool {
     // 壁纸可能由第三方进程嵌在 WorkerW 下。不要按进程、标题或单个 TOOLWINDOW 标记排除游戏。

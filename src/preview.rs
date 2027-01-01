@@ -82,18 +82,24 @@ impl Live {
     pub fn cards(live: &mut Vec<Self>, dst: HWND, cards: &[(isize, R, bool)], scale: f32, opacity: u8) {
         if live.is_empty() && cards.is_empty() { return; }
         let dst = dst.0 as isize;
+        let mut changed = live.len() != cards.len();
         let mut requests = REQUESTS.0.lock().unwrap();
         for (i, &(src, r, iconic)) in cards.iter().enumerate() {
             let request = Request { dst, src, slot: Slot::Card { r, scale, iconic }, opacity };
             if let Some(n) = live[i..].iter().position(|t| t.request.dst == dst && t.request.src == src) {
-                live.swap(i, i + n);
-                live[i].request = request;
+                if n != 0 { live.swap(i, i + n); }
+                if live[i].request != request {
+                    live[i].request = request;
+                    requests.insert(live[i].id, request);
+                    changed = true;
+                }
             } else {
                 live.push(Self { id: Self::next_id(), request });
                 let last = live.len() - 1;
                 live.swap(i, last);
+                requests.insert(live[i].id, request);
+                changed = true;
             }
-            requests.insert(live[i].id, request);
         }
         // 先注销再放锁，Drop 不再重复发消息。
         for t in &mut live[cards.len()..] {
@@ -102,7 +108,7 @@ impl Live {
         }
         drop(requests);
         live.truncate(cards.len());
-        let _ = WAKE.try_send(());
+        if changed { let _ = WAKE.try_send(()); }
     }
     pub fn layout(&mut self, slot: Slot, opacity: u8) {
         self.request.slot = slot;

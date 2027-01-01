@@ -74,9 +74,11 @@ impl Host {
             size.0.round() as u32,
             size.1.round() as u32,
         ));
-        self.island_snapshot = payload.clone();
+        self.island_snapshot.clear();
+        self.island_snapshot.push_str(&payload);
         payload.pop();
-        payload.push_str(&format!(",\"rev\":{}}}", self.island_rev));
+        use std::fmt::Write as _;
+        let _ = write!(payload, ",\"rev\":{}}}", self.island_rev);
         self.live.event(&id, "islandState", &payload);
     }
 }

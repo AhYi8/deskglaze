@@ -1471,11 +1471,20 @@ impl App {
     pub fn dock_badges(&mut self) {
         let Dock { surf, spots, dirty, .. } = &mut self.dock;
         if spots.is_empty() || *dirty || !surf.shown.get() { return; }
-        let pics = tray::PICS.lock().unwrap().clone();
-        for p in spots {
-            let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) else { continue };
+        let mut updates: Vec<(usize, std::sync::Arc<tray::Pic>)> = Vec::new();
+        {
+            let pics = tray::PICS.lock().unwrap();
+            if pics.is_empty() { return; }
+            for (i, p) in spots.iter().enumerate() {
+                if let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) {
+                    updates.push((i, q.clone()));
+                }
+            }
+        }
+        for (i, q) in updates {
+            let p = &mut spots[i];
             let (x, y, n) = p.at;
-            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, q));
+            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, &q));
             #[cfg(feature = "shot")]
             drawn(1);
         }
