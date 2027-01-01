@@ -923,7 +923,7 @@ impl Gfx {
         }
     }
     /// 充电闪电和给它让出留白的遮罩，中心在 (cx, cy)。bounds 是遮罩相对中心的范围，每次都要一样
-    pub fn charge(&self, cx: f32, cy: f32, bounds: R) -> Option<(ID2D1Geometry, ID2D1Geometry)> {
+    pub fn scaled_charge(&self, cx: f32, cy: f32, scale: f32, bounds: R) -> Option<(ID2D1Geometry, ID2D1Geometry)> {
         if self.dry.get() { return None; }
         let mut kept = self.charge.borrow_mut();
         if kept.is_none() {
@@ -932,7 +932,7 @@ impl Gfx {
             *kept = Some((bolt, mask));
         }
         let (bolt, mask) = kept.as_ref()?;
-        let at = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: cx, M32: cy };
+        let at = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: cx, M32: cy };
         let put = |p: &ID2D1Geometry| unsafe { self.rt.GetFactory().ok()?.CreateTransformedGeometry(p, &at).ok()?.cast().ok() };
         Some((put(bolt)?, put(mask)?))
     }
@@ -3131,7 +3131,7 @@ mod tests {
             let at = R::new(cx - 13.75, cy - 7.75, 27.5, 15.5);
             let shot = |cached: bool| {
                 assert!(s.draw_hidden(&g, 255, |g| {
-                    let (bolt, mask) = if cached { g.charge(cx, cy, R::new(-13.75, -7.75, 27.5, 15.5)).unwrap() } else {
+                    let (bolt, mask) = if cached { g.scaled_charge(cx, cy, 1.0, R::new(-13.75, -7.75, 27.5, 15.5)).unwrap() } else {
                         let bolt = g.charge_bolt(cx, cy).unwrap();
                         let mask = g.mask_around(at, &bolt, 1.0).unwrap();
                         (bolt, mask)
