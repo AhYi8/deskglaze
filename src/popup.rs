@@ -183,7 +183,7 @@ pub enum MenuAct { Keep, Done, Refocus, Close }
 
 /// 溢出面板里右键托盘图标后，跟踪应用菜单的生命周期
 #[derive(Clone, Copy, Debug)]
-pub struct TrayMenu { pub pid: u32, pub at: Instant, pub seen: bool }
+pub struct TrayMenu { pub pid: u32, pub at: Instant, pub seen: bool, pub press: Option<tray::MenuPress> }
 
 /// 根据当前前台窗口与系统菜单状态决定托盘溢出面板该保持、还焦点还是收起
 pub fn tray_menu_step(seen: bool, elapsed_ms: u128, in_menu: bool, fg_is_pop: bool, fg_same_pid: bool, fg_visible: bool, fg_popup_menu: bool) -> (bool, MenuAct) {
@@ -195,7 +195,10 @@ pub fn tray_menu_step(seen: bool, elapsed_ms: u128, in_menu: bool, fg_is_pop: bo
     }
     if fg_same_pid {
         if fg_visible { return (seen, MenuAct::Close); }
-        return if !seen && elapsed_ms < 500 { (false, MenuAct::Keep) } else { (seen, MenuAct::Refocus) };
+        // 自绘菜单可能一直让隐藏的回调窗口做前台。没见过菜单就不能假定它已关闭，
+        // 此时抢回焦点会让应用刚显示的菜单立刻消失。
+        if seen { return (true, MenuAct::Refocus); }
+        return if elapsed_ms < 500 { (false, MenuAct::Keep) } else { (false, MenuAct::Close) };
     }
     (seen, MenuAct::Close)
 }
@@ -2787,6 +2790,15 @@ impl App {
                 }
             }
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
+                if let (1, Act::Tray(hw, u)) = (b, &a) {
+                    let pt = p.surf.screen_point(x, y);
+                    // 部分 WPF 菜单在按下时就打开并接管鼠标。不要在发出消息后再抢捕获。
+                    unsafe { SetCapture(p.surf.hwnd); }
+                    self.tray_menu = Some(TrayMenu { pid: taskbar::pid_of(tasks::hw(*hw)), at: Instant::now(), seen: false, press: None });
+                    self.timer(T_TRAY_MENU, 80);
+                    self.tray_send((*hw, *u), 1, tray::Phase::Down, pt, None);
+                    return;
+                }
                 if let (0, Act::PlugBar(id, _)) = (b, &a) {
                     if let Some(i) = self.bar_menu_plugin(id) { self.start_plugin_drag(i, true, x, y); }
                     return;
@@ -2884,6 +2896,17 @@ impl App {
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
         if !accept_up(&p.kind, b, &mut p.prefs_pressed, p.drag.is_some()) { return; }
         p.mouse = p.surf.to_logical(x, y);
+        if b == 1 && matches!(p.kind, Kind::Tray) {
+            unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
+            let Some(menu) = self.tray_menu.as_mut() else { return };
+            let Some(press) = menu.press.take() else { return };
+            menu.at = Instant::now();
+            if let Some(Act::Tray(hw, u)) = p.hit_act() {
+                let pt = p.surf.screen_point(x, y);
+                self.tray_send((hw, u), 1, tray::Phase::Up, pt, Some(press));
+            }
+            return;
+        }
         if !toast && matches!(p.kind, Kind::Switcher) {
             let hit = p.hit_act();
             let press = self.switcher.mouse_press.take();
@@ -2963,7 +2986,6 @@ impl App {
             (0, a) => self.run(a),
             (1, a @ Act::PlugBar(..)) => { self.cascade_current(&a, false); }
             (2, Act::SwitchPick(i) | Act::SwitchClose(i)) => self.switcher_close_at(i),
-            (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
             (1, Act::Kid(k)) => self.kid_menu(&k, x, y),
             (1, Act::Group(crate::launcher::Do::Menu(n) | crate::launcher::Do::AddMenu(n) | crate::launcher::Do::ManageMenu(n) | crate::launcher::Do::Fold(n) | crate::launcher::Do::OpenFolder(n))) => self.run(Act::Group(crate::launcher::Do::Menu(n))),
             (1, Act::Tab(_)) if is_apps => {
@@ -4560,14 +4582,7 @@ impl App {
         if !open { self.category_next = Some(4); unsafe { let _ = PostMessageW(Some(self.ctl), WM_OPEN, WPARAM(3), LPARAM(0)); } }
     }
 
-    /// 溢出面板里右键托盘图标：保持面板不收起，等应用的右键菜单结束后再归还焦点或收起
-    pub fn tray_pop_rclick(&mut self, hw: isize, u: u32) {
-        let pid = taskbar::pid_of(tasks::hw(hw));
-        self.tray_menu = Some(TrayMenu { pid, at: Instant::now(), seen: false });
-        self.timer(T_TRAY_MENU, 80);
-        self.tray_click(hw, u, 1);
-    }
-
+    /// 右键按住时保持溢出面板，等应用的菜单结束后再归还焦点或收起。
     pub fn tray_menu_tick(&mut self) {
         let Some(pop_hwnd) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Tray)).map(|p| p.surf.hwnd) else {
             self.tray_menu = None;
@@ -4578,6 +4593,7 @@ impl App {
             self.untimer(T_TRAY_MENU);
             return;
         };
+        if m.press.is_some() && unsafe { GetCapture() } == pop_hwnd { return; }
         let fg = unsafe { GetForegroundWindow() };
         let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         let in_menu = unsafe { GetGUIThreadInfo(0, &mut gti) }.is_ok()
@@ -4878,6 +4894,7 @@ mod tests {
         // 刚右键还在等应用弹菜单：保持打开
         assert_eq!(tray_menu_step(false, 80, false, true, false, true, false), (false, MenuAct::Keep));
         assert_eq!(tray_menu_step(false, 80, false, false, true, false, false), (false, MenuAct::Keep));
+        assert_eq!(tray_menu_step(false, 600, false, false, true, false, false), (false, MenuAct::Close));
         // 系统右键菜单（#32768）弹出中：标记已出现并保持打开
         assert_eq!(tray_menu_step(false, 120, true, false, true, false, false), (true, MenuAct::Keep));
         // 自绘弹出菜单（微信 / QQ 等无标题弹窗）打开中：保持打开

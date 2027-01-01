@@ -1689,6 +1689,18 @@ pub fn run() {
                 emit(Ev::Dbl(b, x, y)); let dd = got(); emit(Ev::Up(b, 0, x, y)); let du = got();
                 emit(Ev::Down(b, 1, x, y)); let _ = got(); emit(Ev::Up(b, 1, x - 900, y)); let away = got();
                 say(format!("图标宽 {w}；右键按下 [{d}] 松开 [{u}]；左键 [{l}]；双击 [{dd}] [{du}]；移开松手 [{away}]"));
+                emit(Ev::Down(b, 1, x, y)); let _ = got();
+                let _ = ReleaseCapture();
+                with(|a| assert!(a.bar.hold.is_none()));
+                emit(Ev::Up(b, 1, x, y));
+                assert_eq!(got(), "");
+                // 右键按下时仅有占位图标，松手之前才补到回调。
+                tray::ICONS.lock().unwrap()[0].cbmsg = 0;
+                emit(Ev::Down(b, 1, x, y));
+                assert_eq!(got(), "");
+                tray::ICONS.lock().unwrap()[0].cbmsg = CB;
+                emit(Ev::Up(b, 1, x, y));
+                assert_eq!(got(), "0x200,0x204,0x205");
                 emit(Ev::Down(b, 1, x, y)); emit(Ev::Up(b, 1, x, y));
                 emit(Ev::Shell(1, id));
                 let mut on = false; with(|a| on = a.no_fx.contains(&id));
@@ -1713,6 +1725,44 @@ pub fn run() {
                     emit(Ev::Up(b, 1, x, y));
                     assert_eq!(got(), expected);
                 }
+                // 溢出面板也要按住就收到 Down，实际松开才收到 Up。v4 坐标必须来自本次消息。
+                let mut restore = None;
+                with(|a| {
+                    let mut icons = tray::ICONS.lock().unwrap();
+                    let i = &mut icons[0];
+                    (i.version, i.promoted) = (4, false);
+                    restore = Some((a.cfg.tray_max, std::mem::take(&mut a.cfg.trays)));
+                    a.cfg.tray_max = 0.;
+                    drop(icons);
+                    a.draw_bar();
+                    a.open_by_code(5);
+                });
+                pump(350);
+                let mut point = None;
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    let r = p.find(&|act| matches!(act, popup::Act::Tray(..))).unwrap();
+                    point = Some((p.surf.hwnd.0 as isize, p.surf.x, p.surf.y,
+                        ((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
+                });
+                let (ph, ox, oy, x, y) = point.unwrap();
+                let expect = |x, events: &[u32]| {
+                    for &event in events {
+                        let mut msg = MSG::default();
+                        assert!(PeekMessageW(&mut msg, Some(h), CB, CB, PM_REMOVE).as_bool());
+                        assert_eq!(msg.lParam.0 as u32, event | 6 << 16);
+                        assert_eq!((msg.wParam.0 as i16 as i32, (msg.wParam.0 >> 16) as i16 as i32), (ox + x, oy + y));
+                    }
+                    assert_eq!(got(), "");
+                };
+                emit(Ev::Down(ph, 1, x, y));
+                expect(x, &[WM_MOUSEMOVE, WM_RBUTTONDOWN]);
+                emit(Ev::Up(ph, 1, x + 1, y));
+                expect(x + 1, &[WM_RBUTTONUP, WM_CONTEXTMENU]);
+                emit(Ev::Up(ph, 1, x, y));
+                assert_eq!(got(), "");
+                with(|a| { a.close_pop(); (a.cfg.tray_max, a.cfg.trays) = restore.take().unwrap(); });
+                say("托盘面板按下、松开及屏幕坐标验证通过".into());
                 let _ = DestroyWindow(h);
             },
             // 拖着文件停在图标上：最小化的两个窗口应先后还原；中途离开就不动。会切换前台窗口，要在隐藏桌面上运行

@@ -2887,7 +2887,7 @@ impl App {
                 self.untimer(T_DESK_VISIBILITY);
                 if self.icon_retries != 0 { self.resume_desktop_icons(); }
             }
-            Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
+            Ev::Timer(T_TRAY_MENU) => self.on_pop(|a| a.tray_menu_tick()),
             Ev::Timer(T_DOCK_WAKE) => self.dock_wake_due(),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }
@@ -3107,6 +3107,9 @@ impl App {
                 self.closed_at = Some((k, Instant::now()));
             },
             Ev::Cancel(h) => {
+                if self.is_pop(h) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) {
+                    if let Some(m) = &mut self.tray_menu { m.press = None; }
+                }
                 if self.bar.plugin_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.cancel_plugin_drag(); return; }
                 if self.haul.as_ref().is_some_and(|d| d.owner == h) { self.haul_cancel(); self.close_pop_ex(false); return; }
                 if self.is_pop(h) && self.pop.as_mut().is_some_and(Popup::cancel_selection_drag) { return; }

@@ -29,7 +29,7 @@ impl Hit {
 }
 
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
-pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool, tray_owner: Option<(u32, u64)> }
+pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool, tray_owner: Option<tray::MenuPress> }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TrayFrom { Bar, Pop }
@@ -1147,8 +1147,9 @@ impl App {
             self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false, tray_owner: None });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
+                let pt = self.bar.surf.screen_point(x, y);
                 self.close_pop();
-                self.tray_send(hw, u, b, if dbl { tray::Phase::Dbl } else { tray::Phase::Down }, None);
+                self.tray_send((hw, u), b, if dbl { tray::Phase::Dbl } else { tray::Phase::Down }, pt, None);
             }
             return;
         }
@@ -1168,16 +1169,20 @@ impl App {
         }
         if d.b != b { return; }
         let hit = self.bar_hit(x, y);
-        // 右键按住时，影子锁屏可能重新登记。只允许同一进程实例的新图标接收松开。
+        // 右键按住期间可能重新登记，交给 tray_send 核实收到按下的是哪个图标。
         if d.tray_owner.is_none() && hit.as_ref() != Some(&d.hit) { return; }
         if let Some(Hit::Tray(hw, u)) = hit {
-            self.tray_send(hw, u, b, tray::Phase::Up, d.tray_owner);
+            self.tray_send((hw, u), b, tray::Phase::Up, self.bar.surf.screen_point(x, y), d.tray_owner);
         } else if d.tray_owner.is_none() {
             self.bar_click(b, x, y);
         }
     }
     /// 拖到一半鼠标被抢走（弹出了系统对话框、锁屏）：就地放下，不会一直粘在鼠标上
-    pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } }
+    pub fn bar_lost(&mut self) {
+        if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); }
+        // 按下就弹出的菜单可能接管鼠标，松开会交给菜单，不再交给顶栏。
+        else if self.bar.hold.as_ref().is_some_and(|d| d.tray_owner.is_some()) { self.bar.hold = None; }
+    }
     /// 按住任务按钮拖动：越过哪个就排到哪里。返回是否正在按住
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
@@ -1335,20 +1340,23 @@ impl App {
         if r.x < w * 0.22 { At::Below(r.x.max(8.0)) } else { At::Mid(w / 2.0) }
     }
 
-    /// 从托盘面板里点：鼠标已经松开，按下和松开一起补上
+    /// 左键唤醒（包括拖动判定结束后的点击）：按下和松开一起补上。
     pub fn tray_click(&mut self, hw: isize, uid: u32, btn: u8) {
-        self.tray_send(hw, uid, btn, tray::Phase::Down, None);
-        self.tray_send(hw, uid, btn, tray::Phase::Up, None);
+        let pt = crate::dock::cursor_pt();
+        self.tray_send((hw, uid), btn, tray::Phase::Down, pt, None);
+        self.tray_send((hw, uid), btn, tray::Phase::Up, pt, None);
     }
-    fn tray_send(&mut self, hw: isize, uid: u32, btn: u8, ph: tray::Phase, owner: Option<(u32, u64)>) {
+    /// 坐标来自本次鼠标消息。等队列处理到点击时，光标可能已经移开。
+    pub(crate) fn tray_send(&mut self, (hw, uid): (isize, u32), btn: u8, ph: tray::Phase, pt: (i32, i32), owner: Option<tray::MenuPress>) {
         let i = tray::ICONS.lock().unwrap().iter().find(|i| i.hwnd == hw && i.uid == uid).cloned();
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
-        if owner.is_some() && i.menu_owner() != owner { return; }
+        if owner.is_some_and(|pressed| !pressed.matches(&i)) { return; }
         if btn == 1 { self.tray_at = Some(std::time::Instant::now()); crate::fx::hush(); }
         if btn == 1 && matches!(ph, tray::Phase::Down) {
-            if let Some(hold) = &mut self.bar.hold { hold.tray_owner = i.menu_owner(); }
+            let pressed = Some(tray::MenuPress::new(&i));
+            if let Some(m) = &mut self.tray_menu { m.press = pressed; }
+            else if let Some(hold) = &mut self.bar.hold { hold.tray_owner = pressed; }
+            tray::request_callback(&i);
         }
         if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) && self.cfg.genie_tray {
             if let Some(w) = crate::fx::visible_main(hw) {
@@ -1388,7 +1396,9 @@ impl App {
             }
             return;
         }
-        tray::click(&i, btn, ph, p.x, p.y);
+        // 按下时还没有回调，松手前补登记成功了。只给核实过的同一图标补发按下。
+        if owner.is_some_and(|press| press.waiting) { tray::click(&i, btn, tray::Phase::Down, pt.0, pt.1); }
+        tray::click(&i, btn, ph, pt.0, pt.1);
     }
 
     pub fn tray_drag_start(&mut self, hwnd: isize, uid: u32, from: TrayFrom, cap: HWND, sx: i32, sy: i32) {

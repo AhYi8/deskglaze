@@ -2600,6 +2600,11 @@ impl Surface {
         let (dx, dy, k) = self.transform();
         ((x as f32 - dx) / (k * self.scale), (y as f32 - dy) / (k * self.scale))
     }
+    /// 鼠标消息给的是客户区物理像素。合成动画只挪画面，分层窗口动画会挪动 HWND。
+    pub fn screen_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let at = if self.motion.get().is_some() { POINT { x: self.x, y: self.y } } else { self.pos() };
+        (at.x + x, at.y + y)
+    }
     pub fn screen_rect(&self, margin: i32, height: i32) -> [i32; 4] {
         let (dx, dy, k) = self.transform();
         let x = |n: i32| self.x + (dx + n as f32 * k).round() as i32;
