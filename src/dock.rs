@@ -1375,7 +1375,17 @@ impl App {
             if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((i, b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
         }
         let lens_live = surf.lens_live();
-        surf.draw_then(&self.g, 255, part, |g| {
+        let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
+        // 底部静止时，上方预留给弹跳、悬浮标签的区域透明。普通底板最外圈阴影
+        // 外扩 10.05 DIP，再为描边、阴影偏移和抗锯齿留余量。不推断插件、字形和动画的边界。
+        let clear_rows = if part.is_none() && pos == 0 && s == surf.scale && c.finish == 0 && self.g.finish.get() == 0
+            && c.style != crate::config::LIQUID && still && !hidden && !waking && swing.is_none()
+            && gone.is_empty() && bounce.is_empty() && last_tip.is_none() && (hover.is_none() || !c.labels)
+            && drag.is_none() && !items.iter().any(|i| matches!(i.k, K::Plug | K::Tray | K::Group)) {
+            let margin = 14.0 + 2.0 * self.g.cast.0.hypot(self.g.cast.1);
+            (((hit_top - margin) * s).floor() as u32).saturating_sub(2)
+        } else { 0 };
+        surf.draw_dock_frame(&self.g, part, clear_rows, |g| {
             let mut tags = vec![];
             // 仅在底板还没滑到感应条时接住鼠标。展开后留出透明空隙，让下方应用继续接收点击。
             if waking {
@@ -1392,7 +1402,6 @@ impl App {
             if pos == 0 && !*over_win && !lens_live { g.origin.set(Some((ox, oy, s))); }
             g.lens_active.set(lens_live);
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
-            let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
             let pad_x = c.icon * 0.5;
             let hit_l = ((plate.x - pad_x).max(0.0) * s).floor() / s;
             let hit_r = ((plate.x + plate.w + pad_x).min(w) * s).ceil() / s;
@@ -2548,6 +2557,15 @@ mod tests {
             assert_eq!(window(&a.dock), pos);
             assert!(!unsafe { IsWindowVisible(pos.0) }.as_bool());
         }
+        // 用不匹配任何图标的弹跳键强制走整帧读回，像素内容不变。核对向上投影的外沿。
+        a.g.cast = (0., -3.);
+        a.g.shadow = 2.;
+        a.dock.bounce("#full-readback");
+        a.draw_dock();
+        let shadow = a.dock.surf.test_pixels();
+        a.dock.bounce.clear();
+        a.draw_dock();
+        assert!(shadow == a.dock.surf.test_pixels());
         drop(a);
         for h in controls { unsafe { let _ = DestroyWindow(h); } }
     }

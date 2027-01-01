@@ -403,6 +403,24 @@ fn resolve_paint(g: &Gfx, p: &Paint, mul_a: f32) -> (C, Option<ResolvedGrad>) {
     }
 }
 
+// 面板空闲后调色盘已归还。先连续建立色标和画刷，再按原顺序填充，避免交替创建和提交。
+// 只处理能完整放进缓存的冷帧。热帧和混合图形沿用逐条路径。
+fn cold_rects(g: &Gfx, r: R, k: f32, ops: &[Op]) -> bool {
+    if !g.cold_palette(ops.len()) || !ops.iter().all(|op|
+        matches!(op, Op::RectEx(_, Paint::Grad(..), glow) if *glow <= 0.0)) { return false; }
+    let mut batch = Vec::with_capacity(ops.len());
+    for op in ops {
+        let Op::RectEx([a, b, w, h, rad], paint, _) = op else { return false };
+        let q = R::new(r.x + a * k, r.y + b * k, w * k, h * k);
+        if q.w <= 0.0 || q.h <= 0.0 || g.out(q, 1.0) { continue; }
+        let Some(rg) = resolve_paint(g, paint, 1.0).1 else { return false };
+        let Some(brush) = g.cached_lin_brush(rg.deg, &rg.stops[..rg.len]) else { return false };
+        batch.push((q, (rad * k).clamp(0.0, (q.w.min(q.h) / 2.0).max(0.0)), brush));
+    }
+    for (q, rad, (br, ux, uy)) in batch { g.fill_grad_brush(q, rad, &br, ux, uy); }
+    true
+}
+
 /// 兼容原有 6 参数调用（面板/灵动岛等）
 #[track_caller]
 pub fn draw(g: &Gfx, r: R, k: f32, scale: f32, v: &[Op], pic: impl FnMut(&str, i32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
@@ -427,6 +445,7 @@ pub fn draw_with_cover(
     let thick = |n: f32| (n * k).clamp(0.3, 100.0);
     let mut pts_buf: Vec<(f32, f32)> = Vec::new();
     g.clip(Some(r));
+    if cold_rects(g, r, k, v) { g.clip(None); return; }
     for o in v {
         match o {
             Op::Rect([a, b, w, h, rad], i) => g.fill(R::new(x(*a), y(*b), w * k, h * k), (rad * k).clamp(0.0, (w.min(*h) * k / 2.0).max(0.0)), c(*i)),

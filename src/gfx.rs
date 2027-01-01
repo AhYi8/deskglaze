@@ -140,7 +140,7 @@ pub(crate) unsafe fn target_bitmap(dc: &ID2D1DeviceContext, tex: &ID3D11Texture2
 
 /// 画布的大小：at 是现在的（刚放掉的话是下次要建的），peak 是上次查看以来用到的最宽、最高
 #[derive(Clone, Copy, Default)]
-struct Room { at: (u32, u32), peak: (u32, u32), repeated: bool }
+struct Room { at: (u32, u32), peak: (u32, u32), uses: u8, repeated: bool }
 /// 查看之后画布怎么办
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slim { /** 本来就小，不用再看 */ Small, /** 还用得着，过会儿再看 */ Keep, /** 放掉，下次按近期用到的大小建 */ Drop }
@@ -179,9 +179,17 @@ impl Room {
     }
     /// 要用 w×h；现在的不够大时返回真，at 换成新的大小
     fn need(&mut self, w: u32, h: u32) -> bool {
-        self.repeated |= self.peak != (0, 0);
+        // 扩容会替换纹理。双屏每分钟各画一次顶栏，只有长条本身多次用到才值得保留。
+        let long = w.max(h) > 2560 && self.peak.0.max(self.peak.1) > 2560;
         self.peak = (self.peak.0.max(w), self.peak.1.max(h));
-        if self.at.0 >= w && self.at.1 >= h { return false; }
+        if self.at.0 >= w && self.at.1 >= h {
+            // 先画长条、再画短条也只算一次跨屏更新。继续用同一纹理就是连续绘制。
+            self.uses = self.uses.saturating_add(1);
+            self.repeated |= long || self.uses >= 3;
+            return false;
+        }
+        self.uses = 1;
+        self.repeated = false;
         self.at = self.grow_to(w, h);
         true
     }
@@ -189,6 +197,7 @@ impl Room {
     /// 连续绘制和小条形保留，厚条在下一次回收时重新评估。
     fn slim_strip(&mut self) -> Slim {
         let peak = std::mem::take(&mut self.peak);
+        self.uses = 0;
         let repeated = std::mem::take(&mut self.repeated);
         let thin = peak.0.min(peak.1) <= 128;
         let long = self.at.0.max(self.at.1) > 2560;
@@ -323,19 +332,20 @@ impl Gpu {
         Ok(t)
     }
     /// 在有界的复制期间共享设备，离开后才可写入插件管道。
-    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, cold: bool, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
+    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, top: u32, cold: bool, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
         unsafe {
             self.last_panel.set(None);
             let back = self.back(w, h)?;
             let _guard = graphics_lock(self.dev.lock.as_ref());
             // 只有大屏 Dock 从空闲恢复的整帧，才尝试对齐纹理的整体复制。
             // 两者都由 desc 创建，同格式、单采样、单子资源。映射仍只读有效像素。
-            if cold && Self::whole_copy(&pad.tex, &back, w, h) {
+            debug_assert!(top < h);
+            if top == 0 && cold && Self::whole_copy(&pad.tex, &back, w, h) {
                 self.ctx.CopyResource(&back, &pad.tex);
             } else {
-                self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
+                self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top, front: 0, right: w, bottom: h, back: 1 }));
             }
-            self.mapped(&back, w, h, 0, copy)
+            self.mapped(&back, w, h - top, 0, copy)
         }
     }
 
@@ -954,6 +964,10 @@ impl Gfx {
             self.rt.SetTransform(&old);
         }
     }
+    pub(crate) fn cold_palette(&self, count: usize) -> bool {
+        (12..=GRADIENT_LIMIT).contains(&count) && self.gpu.as_ref().is_some_and(|u| matches!(u.in_panel.get(), GradientFrame::Open))
+            && self.lin_grads.borrow().is_empty()
+    }
     pub(crate) fn cached_lin_brush(&self, angle_deg: f32, stops: &[(f32, C)]) -> Option<(ID2D1LinearGradientBrush, f32, f32)> {
         let (uy, ux) = angle_deg.to_radians().sin_cos();
         let br = self.linear_brush_pts(Vector2 { X: 0.0, Y: 0.0 }, Vector2 { X: 1.0, Y: 0.0 }, stops)?;
@@ -1434,7 +1448,7 @@ impl Gfx {
                 u.dc.SetTarget(None);
                 result?;
             }
-            u.readback(&pad, w, h, false, |data| {
+            u.readback(&pad, w, h, 0, false, |data| {
                 if rows { u.last_panel.set(Some((ticket, w, h))); }
                 crate::live::render::Reply::capture(ticket, w, h, rows, data.contiguous(), |y| data.row(y))
             })
@@ -1471,6 +1485,21 @@ impl Gfx {
         let next = (key, w.max(0) as u32, h.max(0) as u32, paired);
         let (_, a, b, keep_back) = u.dock_size.replace(next);
         if (a, b, keep_back) != (next.1, next.2, next.3) && u.warm_dock.take() { u.grew.set(true); }
+    }
+    /// 单屏静止后偶尔整条重画。归还刚读回的资源，保留逻辑尺寸到下一次 slim：
+    /// 在此期间唤醒 Dock，仍须选择与回收前完全相同的 D2D 目标档位。
+    pub(crate) fn release_bar_pair(&self, w: u32, h: u32) {
+        if w <= 2560 || h > 128 || self.kind != RENDER_GPU || cfg!(feature = "shot") { return; }
+        let Some(u) = &self.gpu else { return };
+        let once = |r: Room| r.uses == 1 && r.peak == (w, h) && r.at == Room::up((w, h));
+        for c in [&u.canvases[1], &u.canvases[3]] {
+            if !once(c.room.get()) || !once(c.back_room.get()) { continue; }
+            c.pad.take();
+            c.back.take();
+            let _guard = graphics_lock(u.dev.lock.as_ref());
+            unsafe { u.ctx.Flush(); }
+            break;
+        }
     }
     /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
@@ -2226,7 +2255,7 @@ impl Departures {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum DrawMode<'a> { Reveal, Hidden, Parts, Overlay(&'a std::cell::Cell<bool>) }
+enum DrawMode<'a> { Reveal, Hidden, Parts, Dock(u32), Overlay(&'a std::cell::Cell<bool>) }
 
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
@@ -2972,6 +3001,10 @@ impl Surface {
     pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
         let _ = self.draw_then_ex(g, alpha, part, DrawMode::Reveal, f, then);
     }
+    /// 顶部确定透明的完整 Dock 帧。只缩小读回，不平移绘图或改变物理目标和窗口尺寸。
+    pub(crate) fn draw_dock_frame<T>(&self, g: &Gfx, part: Option<R>, clear_rows: u32, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
+        let _ = self.draw_then_ex(g, 255, part, DrawMode::Dock(clear_rows), f, then);
+    }
     /// 返回给定脏矩形经过像素网格对齐后的实际清除范围（逻辑坐标）
     pub fn aligned_part(&self, part: R) -> Option<R> {
         align_dirty_rect(part, self.w, self.h, self.scale)
@@ -3052,6 +3085,7 @@ impl Surface {
             g.flat.set(false);
             if ring.is_some() { g.clip(None); }
             #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(1, lap) };
+            #[cfg(feature = "shot")] let mut lap = lap;
             let done = g.rt.EndDraw(None, None);
             if let Some(u) = &g.gpu {
                 u.dc.SetTarget(None);
@@ -3073,20 +3107,38 @@ impl Surface {
                     return true;
                 };
                 let cold = self.cold_dib.take() && part.is_none();
-                // 读回这一块，写进窗口的位图
+                // 在 Map 之前确认位图、冲刷 GDI。只在设备锁内复制，解除映射后才允许角标等后处理。
                 let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
-                let ok = u.readback(&p, pw, ph, cold, |data| self.bits(|to, _| {
-                    for y in 0..ph as usize {
-                        to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
-                    }
-                }));
-                if !ok.inspect_err(|e| g.lost(e)).unwrap_or(false) { return false; }
-            } else if let Err(e) = &done {
-                g.lost(e);
-                return false;
+                let top = match mode {
+                    DrawMode::Dock(top) if part.is_none() && top < ph => top,
+                    _ => 0,
+                };
+                let mut copied = false;
+                self.bits(|to, size| {
+                    // 新 DIB 的零行可在等待 GPU 之前写入。旧位图等映射成功才改，避免失败丢帧。
+                    let (clear, body) = to.split_at_mut(n * top as usize);
+                    if cold { clear.fill(0); }
+                    let result = u.readback(&p, pw, ph, top, cold, |data| {
+                        if !cold { clear.fill(0); }
+                        if part.is_none() {
+                            if let Some(src) = data.contiguous() { return body.copy_from_slice(src); }
+                        }
+                        for y in 0..data.rows {
+                            body[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
+                        }
+                    });
+                    if let Err(e) = result { g.lost(&e); return; }
+                    drop(p);
+                    copied = true;
+                    #[cfg(feature = "shot")] { lap = crate::shot::lap(8, lap); }
+                    then(t, to, size);
+                });
+                if !copied { return false; }
+            } else {
+                if let Err(e) = &done { g.lost(e); return false; }
+                #[cfg(feature = "shot")] { lap = crate::shot::lap(8, lap); }
+                if !self.bits(|px, size| then(t, px, size)) { return false; }
             }
-            #[cfg(feature = "shot")] let lap = crate::shot::lap(8, lap);
-            if !self.bits(|px, size| then(t, px, size)) { return false; }
             #[cfg(feature = "shot")] let lap = crate::shot::lap(2, lap);
             // 也只把这一块交给系统
             let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
@@ -3832,6 +3884,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dock_clear_rows_overwrite_previous_frame_without_moving_pixels() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.5] {
+            let mut surf = Surface::bare(w!("STATIC"), false, scale).unwrap();
+            surf.place(-24000, -24000, 823, 178);
+            surf.shown.set(true);
+            let frame = |g: &Gfx| g.fill(R::new(2.25, 64., 800., 105.), 4., rgba(0xe57f13, 0.73));
+            assert!(surf.draw_hidden(&g, 255, frame));
+            let expected = surf.pixels().unwrap();
+            assert!(expected.iter().any(|&v| v != 0));
+            let top = (60. * scale) as u32;
+            assert!(surf.draw_hidden(&g, 255, |g| g.fill(R::new(0., 0., 830., 180.), 0., rgba(0xff0000, 1.))));
+            let mut called = false;
+            surf.draw_dock_frame(&g, None, top, frame, |_, px, size| {
+                assert_eq!(size, (823, 178));
+                assert!(px == expected);
+                called = true;
+            });
+            assert!(called && surf.pixels().unwrap() == expected);
+        }
+    }
+    #[test]
+    fn cold_rects_match_individual_gradients_with_shared_stops() {
+        use crate::canvas::{Ink, Op, Paint};
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let ops: Vec<_> = (0..16).map(|i| Op::RectEx([i as f32 - 2., i as f32, 24., 5., 0.75],
+            Paint::Grad(i as f32 * 17., vec![(0., Ink::Rgb(0xfc6477), 1.), (0.66, Ink::Fg, 0.5), (1., Ink::Rgb(0x112244), 0.8)]), 0.)).collect();
+        let render = |rows| g.panel_reply(1, 66, 36, 1.5, rows,
+            |g| crate::canvas::draw(g, R::new(0., 0., 44., 24.), 1., 1.5, &ops, |_, _| None)).unwrap().raw_pixels();
+        let cold = render(true);
+        assert_eq!(g.lin_grads.borrow().len(), 1);
+        assert!(cold.iter().any(|&x| x != 0) && cold == render(false));
+    }
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    #[ignore = "需要硬件 GPU，独立运行"]
+    fn idle_bar_keeps_the_same_target_choice_until_slim() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        assert_eq!(g.kind, RENDER_GPU);
+        let u = g.gpu.as_ref().unwrap();
+        let draw = |w, h| unsafe { drop(u.pad(w, h).unwrap()); drop(u.back(w, h).unwrap()); };
+        draw(3840, 60);
+        let c = &u.canvases[1];
+        let choice = || u.canvas(2546, 286, false).room.get().grow_to(2546, 286);
+        let before = choice();
+        g.release_bar_pair(3840, 60);
+        assert!(c.pad.borrow().is_none() && c.back.borrow().is_none());
+        assert_eq!(choice(), before);
+        draw(3840, 60);
+        g.release_bar_pair(3840, 60);
+        assert!(c.pad.borrow().is_some() && c.back.borrow().is_some());
+        assert!(u.slim() && !u.slim());
+        assert_eq!(c.room.get().at, (0, 0));
+    }
+    #[test]
+    fn one_minute_redraw_per_display_does_not_pin_the_long_strip() {
+        for vertical in [false, true] {
+            let draw = |room: &mut Room, w, h| if vertical { room.need(h, w) } else { room.need(w, h) };
+            for reversed in [false, true] {
+                let mut room = Room::default();
+                let mut screens = [(2560, 38), (3840, 45)];
+                if reversed { screens.reverse(); }
+                for (w, h) in screens { draw(&mut room, w, h); }
+                assert_eq!(room.slim_strip(), Slim::Drop);
+                assert!(draw(&mut room, 2560, 38));
+                assert!(draw(&mut room, 3840, 45));
+                assert!(!draw(&mut room, 3840, 45));
+                assert_eq!(room.slim_strip(), Slim::Keep);
+                assert!(!draw(&mut room, 3840, 45));
+                assert!(!draw(&mut room, 2560, 38));
+                assert!(!draw(&mut room, 2560, 38));
+                assert_eq!(room.slim_strip(), Slim::Keep);
+                assert!(!draw(&mut room, 3840, 45));
+                assert_eq!(room.slim_strip(), Slim::Drop);
+            }
+        }
+    }
     #[test]
     fn high_dpi_strip_resize_is_bucketed() {
         let mut room = Room::default();
