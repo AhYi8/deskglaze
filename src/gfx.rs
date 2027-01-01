@@ -399,11 +399,7 @@ impl Gpu {
             let _guard = graphics_lock(self.dev.lock.as_ref());
             unsafe { self.ctx.Flush(); }
             // 上一次 Trim 时大纹理还在用。只在主界面释放长顶栏或安静的大屏画布后归还驱动缓存。
-            if dropped_strip && !keep && PLUGIN_DEVICES.get().is_none() {
-                // 整个设备静置后只清理超过 20 秒未用的 D2D 内部资源，2K 保温画布不动。
-                if quiet && warm.is_none() { unsafe { self.dev.d2d.ClearResources(20_000); } }
-                relax(&self.dev);
-            }
+            if dropped_strip && !keep && PLUGIN_DEVICES.get().is_none() { relax(&self.dev); }
         }
         keep
     }
@@ -1476,28 +1472,6 @@ impl Gfx {
         let (_, a, b, keep_back) = u.dock_size.replace(next);
         if (a, b, keep_back) != (next.1, next.2, next.3) && u.warm_dock.take() { u.grew.set(true); }
     }
-    /// 长时间静止后顶栏偶尔整条更新（整分钟或时区变化）。已经读回系统位图，
-    /// 仅归还本周期只用一次且尺寸完全匹配的两张长纹理，保留局部重绘所需的 DIB 和窗口命中数据。
-    pub(crate) fn return_bar_strip(&self, w: u32, h: u32) {
-        if w <= 2560 || h > 128 || self.kind != RENDER_GPU || cfg!(feature = "shot") { return; }
-        let Some(u) = &self.gpu else { return };
-        let size = Room::up((w, h));
-        let once = |r: Room| r.peak == (w, h) && r.at == size && !r.repeated;
-        for c in [&u.canvases[1], &u.canvases[3]] {
-            if !once(c.room.get()) || !once(c.back_room.get()) { continue; }
-            c.pad.take();
-            c.back.take();
-            c.room.set(Room::default());
-            c.back_room.set(Room::default());
-            let _guard = graphics_lock(u.dev.lock.as_ref());
-            unsafe { u.ctx.Flush(); }
-            // 两张长纹理释放后，驱动仍可能把它们的分配留在缓存中。
-            // 仅在单屏顶栏独立更新、Dock 已静止时归还这批空闲分配。
-            relax(&u.dev);
-            break;
-        }
-    }
-
     /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
     pub(crate) fn release_idle_canvases(&self) {
@@ -3789,28 +3763,6 @@ mod tests {
         g.dock_size(HWND::default(), 1910, 214, 1920);
         g.dock_size(HWND::default(), 0, 0, 1920);
         assert!(idle().is_empty());
-    }
-    #[test]
-    #[cfg(not(feature = "shot"))]
-    #[ignore = "需要硬件 GPU，独立运行"]
-    fn isolated_wide_bar_releases_only_its_own_pair() {
-        let g = Gfx::new(RENDER_GPU).unwrap();
-        assert_eq!(g.kind, RENDER_GPU);
-        let u = g.gpu.as_ref().unwrap();
-        let draw = |w, h| unsafe { drop(u.pad(w, h).unwrap()); drop(u.back(w, h).unwrap()); };
-        let pairs = || u.canvases.iter().filter(|c| c.back.borrow().is_some() && c.pad.borrow().is_some()).count();
-        draw(1910, 214);
-        draw(3840, 64);
-        assert_eq!(pairs(), 2);
-        g.return_bar_strip(2560, 64);
-        assert_eq!(pairs(), 2);
-        g.return_bar_strip(3840, 64);
-        assert_eq!(pairs(), 1);
-        assert!(u.canvas(1910, 214, false).pad.borrow().is_some());
-        draw(3840, 64);
-        draw(3840, 64);
-        g.return_bar_strip(3840, 64);
-        assert_eq!(pairs(), 2);
     }
     #[test]
     fn qhd_dock_reuses_one_existing_pair_until_the_monitor_changes() {

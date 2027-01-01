@@ -121,7 +121,6 @@ pub struct Bar {
     tasks: Vec<String>, flow: bool,
     departures: std::cell::RefCell<crate::gfx::Departures>,
     laid: Option<Laid>,
-    last_wide_draw: Option<std::time::Instant>,
     /// 离屏自检：上次只补画了哪一块
     #[cfg(feature = "shot")]
     pub patched: Option<R>,
@@ -155,7 +154,7 @@ impl Bar {
         Ok(Bar {
             edge: None,
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: Default::default(), plugin_zones: Default::default(), plugin_drag: None, hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, last_wide_draw: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
+            surf, sensor, hits: vec![], overflow: Default::default(), plugin_zones: Default::default(), plugin_drag: None, hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -1104,14 +1103,6 @@ impl App {
             }
         });
         g.ink.set(0);
-        if drawn && self.rest.is_empty() && b.surf.w > 2560 && b.surf.h <= 128 && !b.surf.direct() {
-            let idle = rest && !b.go.moving() && !b.mouse && b.hold.is_none() && part.is_none()
-                && self.prefs.is_none() && self.dock.mouse.is_none() && self.dock.last.elapsed().as_secs() >= 2;
-            let last = self.bar.last_wide_draw.replace(std::time::Instant::now());
-            if idle && last.is_some_and(|t| t.elapsed().as_secs() >= 20) {
-                self.g.return_bar_strip(self.bar.surf.w as u32, self.bar.surf.h as u32);
-            }
-        }
         self.bar.laid = drawn.then_some(laid);
         #[cfg(feature = "shot")] { self.bar.patched = part; }
         if !away {

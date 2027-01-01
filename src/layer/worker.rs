@@ -867,7 +867,10 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             if rested && scene.g.has_glass() && !check_glass(&scene.layers, &[]) {
                 scene.g.enable_glass(false);
             }
-            let again = if idle && rested {
+            // Keep HW canvases for the first two trim intervals. Once they
+            // go cold, release each STA's own brushes and textures before
+            // the device-wide trim at 15s, including those held by peers.
+            let again = if idle && now >= last_work + TRIM_AFTER * 2 {
                 scene.g.release_idle_canvases();
                 false
             } else {
