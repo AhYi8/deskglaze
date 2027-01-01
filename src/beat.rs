@@ -826,4 +826,24 @@ mod tests {
             assert!((mag[k] - dmag).abs() < 1e-3, "bin {k}: {} vs {dmag}", mag[k]);
         }
     }
+    #[test]
+    #[ignore = "性能基准：测量 FftMeter::compute 256 频段 + 128 波形耗时"]
+    fn fft_compute_bench() {
+        let mut fm = FftMeter::new(48000.0);
+        for i in 0..FFT_N * 2 {
+            let t = i as f32 / 48000.0;
+            fm.push(0.3 * (t * 80.0 * TAU).sin() + 0.25 * (t * 440.0 * TAU).sin() + 0.15 * (t * 3200.0 * TAU).sin());
+        }
+        let req = SpecReq { bands: 256, fps: 60, wave: true };
+        let n = 2000usize;
+        let t0 = Instant::now();
+        let mut sink = 0.0f32;
+        for seq in 0..n {
+            let s = fm.compute(std::hint::black_box(req), false, seq as u64);
+            sink += s.peak;
+            recycle_spectrum(s);
+        }
+        let dt = t0.elapsed();
+        eprintln!("FFT_256_WAVE: {:.2}us/frame (n={n}, sink={sink:.2})", dt.as_secs_f64() * 1e6 / n as f64);
+    }
 }

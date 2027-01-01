@@ -103,6 +103,7 @@ struct Slot {
     over_win: bool,
     on: bool,
     dirty: bool,
+    shape_ver: u64,
     live: Arc<AtomicBool>,
     chain: Free<IDXGISwapChain1>,
 }
@@ -144,6 +145,19 @@ impl Slot {
             bottom: (self.y + (self.rect[1] + self.rect[3]).ceil() as i32 + pad).min(limit.bottom),
         }
     }
+
+    /// 覆盖整个交换链窗口（含悬停放大预留宽度）的缓存条带区域，
+    /// 使静态/低帧率壁纸下 Dock 变宽变窄时可零拷贝立即重绘折射边缘，杜绝旧宽度重影。
+    fn band_rect(&self, limit: RECT) -> RECT {
+        let band = self.band_px();
+        let pad = (band * 0.55 * power().max(0.5) + 6.0).ceil() as i32;
+        RECT {
+            left: (self.x - pad).max(limit.left),
+            top: (self.y - pad).max(limit.top),
+            right: (self.x + self.w + pad).min(limit.right),
+            bottom: (self.y + self.h + pad).min(limit.bottom),
+        }
+    }
 }
 
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
@@ -160,7 +174,10 @@ pub fn power() -> f32 { POWER.load(Relaxed) as f32 / 100.0 }
 pub fn set_power(v: f32) {
     let q = (v.clamp(0.0, 2.0) * 100.0).round() as u32;
     if POWER.swap(q, Relaxed) == q { return; }
-    for s in SLOTS.lock().unwrap().iter_mut() { s.dirty = true; }
+    for s in SLOTS.lock().unwrap().iter_mut() {
+        s.dirty = true;
+        s.shape_ver = s.shape_ver.wrapping_add(1);
+    }
     wake();
 }
 
@@ -285,7 +302,7 @@ impl Pane {
         SLOTS.lock().unwrap().push(Slot {
             id, x: 0, y: 0, w: 0, h: 0, rect: [0.0; 4], rad: 0.0, scale,
             blur: 1.0, edge: 1.0, dark: false, over_win: false,
-            on: false, dirty: true, live: live.clone(), chain: Free(chain.clone()),
+            on: false, dirty: true, shape_ver: 1, live: live.clone(), chain: Free(chain.clone()),
         });
         Some(Pane {
             id, chain, live,
@@ -302,6 +319,7 @@ impl Pane {
         if let Some(s) = SLOTS.lock().unwrap().iter_mut().find(|x| x.id == self.id) {
             f(s);
             s.dirty = true;
+            s.shape_ver = s.shape_ver.wrapping_add(1);
         }
         wake();
     }
@@ -545,10 +563,20 @@ struct StripTex {
     srv: ID3D11ShaderResourceView,
     w: u32,
     h: u32,
+    /// 当前有效背景像素对应的屏幕物理矩形、显示器与壁纸窗口句柄
+    valid: Option<(RECT, isize, isize)>,
 }
 
 impl StripTex {
-    unsafe fn ensure<'a>(slot: &'a mut Option<StripTex>, dev: &ID3D11Device, need_w: u32, need_h: u32) -> Result<&'a StripTex> {
+    fn covers(&self, need: RECT, mon: isize, hwnd: isize) -> bool {
+        self.valid.is_some_and(|(r, m, h)| {
+            m == mon && h == hwnd
+                && r.left <= need.left && r.top <= need.top
+                && r.right >= need.right && r.bottom >= need.bottom
+        })
+    }
+
+    unsafe fn ensure<'a>(slot: &'a mut Option<StripTex>, dev: &ID3D11Device, need_w: u32, need_h: u32) -> Result<&'a mut StripTex> {
         let up = |d: u32| d.max(64).div_ceil(64) * 64;
         let ok = slot.as_ref().is_some_and(|t| t.w >= need_w && t.h >= need_h && t.w <= need_w.saturating_mul(3) / 2 + 128 && t.h <= need_h.saturating_mul(3) / 2 + 128);
         if !ok {
@@ -568,9 +596,9 @@ impl StripTex {
             let tex = tex.ok_or_else(windows::core::Error::empty)?;
             let mut srv = None;
             dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-            *slot = Some(StripTex { tex, srv: srv.ok_or_else(windows::core::Error::empty)?, w, h });
+            *slot = Some(StripTex { tex, srv: srv.ok_or_else(windows::core::Error::empty)?, w, h, valid: None });
         }
-        Ok(slot.as_ref().unwrap())
+        Ok(slot.as_mut().unwrap())
     }
 }
 
@@ -603,31 +631,51 @@ unsafe fn lock_d2d(lock: &ID2D1Multithread) -> LockGuard<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn render_slot(
+unsafe fn copy_band_to_strip(
     dev: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
     lock: &ID2D1Multithread,
-    pipe: &Pipeline,
     strip: &mut Option<StripTex>,
     slot: &Slot,
-    rtvs: &mut HashMap<usize, RtvCache>,
     src: &ID3D11Texture2D,
     src_desc: &D3D11_TEXTURE2D_DESC,
     src_origin: (i32, i32),
-    power: f32,
-) -> Result<()> {
+    mon: isize,
+    hwnd: isize,
+) -> Result<bool> {
     let limit = RECT {
         left: src_origin.0,
         top: src_origin.1,
         right: src_origin.0 + src_desc.Width as i32,
         bottom: src_origin.1 + src_desc.Height as i32,
     };
-    let sr = slot.src_rect(limit);
-    if sr.right <= sr.left || sr.bottom <= sr.top { return Ok(()); }
-    let copy_x = (sr.left - src_origin.0) as u32;
-    let copy_y = (sr.top - src_origin.1) as u32;
-    let copy_w = (sr.right - sr.left) as u32;
-    let copy_h = (sr.bottom - sr.top) as u32;
+    let br = slot.band_rect(limit);
+    if br.right <= br.left || br.bottom <= br.top { return Ok(false); }
+    let copy_x = (br.left - src_origin.0) as u32;
+    let copy_y = (br.top - src_origin.1) as u32;
+    let copy_w = (br.right - br.left) as u32;
+    let copy_h = (br.bottom - br.top) as u32;
+
+    let _g = lock_d2d(lock);
+    let st = StripTex::ensure(strip, dev, copy_w, copy_h)?;
+    let box_src = D3D11_BOX { left: copy_x, top: copy_y, front: 0, right: copy_x + copy_w, bottom: copy_y + copy_h, back: 1 };
+    ctx.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, src, 0, Some(&box_src));
+    st.valid = Some((br, mon, hwnd));
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_slot_from_strip(
+    dev: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    lock: &ID2D1Multithread,
+    pipe: &Pipeline,
+    st: &StripTex,
+    slot: &Slot,
+    rtvs: &mut HashMap<usize, RtvCache>,
+    power: f32,
+) -> Result<bool> {
+    let Some((br, _, _)) = st.valid else { return Ok(false) };
     let size = (slot.w as u32, slot.h as u32);
     let band = slot.band_px();
     let rad = slot.rad.min(slot.rect[2].min(slot.rect[3]) * 0.5);
@@ -635,10 +683,6 @@ unsafe fn render_slot(
     let push = band * 0.44 * power;
 
     let _g = lock_d2d(lock);
-    let st = StripTex::ensure(strip, dev, copy_w, copy_h)?;
-    let box_src = D3D11_BOX { left: copy_x, top: copy_y, front: 0, right: copy_x + copy_w, bottom: copy_y + copy_h, back: 1 };
-    ctx.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, src, 0, Some(&box_src));
-
     let chain = &slot.chain.0;
     let cache = rtvs.entry(slot.id).or_insert_with(|| RtvCache { size: (0, 0), slots: Vec::with_capacity(2) });
     if cache.size != size {
@@ -663,7 +707,7 @@ unsafe fn render_slot(
 
     let c = Consts {
         rect: slot.rect,
-        off: [(slot.x - sr.left) as f32, (slot.y - sr.top) as f32],
+        off: [(slot.x - br.left) as f32, (slot.y - br.top) as f32],
         inv_tex: [1.0 / st.w as f32, 1.0 / st.h as f32],
         rad,
         band,
@@ -687,12 +731,13 @@ unsafe fn render_slot(
     ctx.PSSetShaderResources(0, Some(&[None]));
     ctx.OMSetRenderTargets(None, None);
     let hr = chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-    if hr != DXGI_ERROR_WAS_STILL_DRAWING {
-        hr.ok()?;
+    if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+        return Ok(false);
     }
+    hr.ok()?;
     #[cfg(feature = "shot")]
     DREW.fetch_add(1, Relaxed);
-    Ok(())
+    Ok(true)
 }
 
 // ---------- WGC 壁纸层捕获 ----------
@@ -798,6 +843,7 @@ fn run_worker(
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         let mut slots: Vec<Slot> = Vec::new();
         let mut live_flags: Vec<Arc<AtomicBool>> = Vec::new();
+        let mut last_ver: HashMap<usize, u64> = HashMap::new();
 
         while alive() {
             if dev.GetDeviceRemovedReason().is_err() {
@@ -810,6 +856,7 @@ fn run_worker(
             {
                 let mut v = SLOTS.lock().unwrap();
                 rtvs.retain(|id, _| v.iter().any(|s| s.id == *id));
+                last_ver.retain(|id, _| v.iter().any(|s| s.id == *id));
                 slots.extend(v.iter().filter(|s| !paused && s.wants_live(pwr)).cloned());
                 live_flags.extend(v.iter().map(|s| s.live.clone()));
                 for s in v.iter_mut() { s.dirty = false; }
@@ -876,6 +923,7 @@ fn run_worker(
 
             if wgc.as_ref().is_some_and(|c| c.mon != mon || c.hwnd != target.hwnd) {
                 wgc = None;
+                strip = None;
             }
             if wgc.is_none() {
                 match start_wgc_window(&winrt, bell, target, mon) {
@@ -890,10 +938,19 @@ fn run_worker(
             }
 
             let cap = wgc.as_mut().unwrap();
+            let cap_limit = RECT {
+                left: cap.origin.0,
+                top: cap.origin.1,
+                right: cap.origin.0 + cap.size.Width,
+                bottom: cap.origin.1 + cap.size.Height,
+            };
+            let need_shape = last_ver.get(&slot.id).copied() != Some(slot.shape_ver);
+            let mut copied_new = false;
             if let Ok(frame) = cap.pool.TryGetNextFrame() {
                 let f = Frame(frame);
                 let ts = f.0.SystemRelativeTime().ok().map(|t| t.Duration);
-                if !slot.dirty && ts.is_some() && ts == cap.last_ts {
+                let strip_ok = strip.as_ref().is_some_and(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd));
+                if strip_ok && ((ts.is_some() && ts == cap.last_ts) || last_draw.elapsed() < gap) {
                     drop(f);
                 } else {
                     let n = f.0.ContentSize()?;
@@ -901,6 +958,7 @@ fn run_worker(
                     if (n.Width, n.Height) != (cap.size.Width, cap.size.Height) && n.Width > 0 && n.Height > 0 {
                         cap.size = n;
                         cap.last_ts = None;
+                        strip = None;
                         drop(src);
                         drop(f);
                         cap.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, n)?;
@@ -908,25 +966,50 @@ fn run_worker(
                     }
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     src.GetDesc(&mut desc);
-                    if let Err(e) = render_slot(dev, &ctx, lock, &pipe, &mut strip, slot, &mut rtvs, &src, &desc, cap.origin, pwr) {
-                        log(&format!("壁纸折射渲染失败: {e}"));
+                    if let Err(e) = copy_band_to_strip(dev, &ctx, lock, &mut strip, slot, &src, &desc, cap.origin, mon, target.hwnd) {
+                        log(&format!("壁纸条带拷贝失败: {e}"));
                         set_slot_live(&slot.live, false, ui);
                     } else {
                         cap.last_ts = ts;
-                        set_slot_live(&slot.live, true, ui);
-                        last_draw = Instant::now();
+                        copied_new = true;
                     }
                     drop(src);
                     drop(f);
                 }
             }
 
-            // 完全事件驱动：壁纸静止时 WGC 不发 FrameArrived，线程 0% CPU 休眠
-            let since = last_draw.elapsed();
-            if since < gap {
-                wait_throttle(gap - since);
+            let mut retry_shape = false;
+            if copied_new || need_shape {
+                if let Some(st) = strip.as_ref().filter(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd)) {
+                    match render_slot_from_strip(dev, &ctx, lock, &pipe, st, slot, &mut rtvs, pwr) {
+                        Ok(true) => {
+                            last_ver.insert(slot.id, slot.shape_ver);
+                            set_slot_live(&slot.live, true, ui);
+                            if copied_new { last_draw = Instant::now(); }
+                        }
+                        Ok(false) => {
+                            // DXGI_ERROR_WAS_STILL_DRAWING：保留未提交的 shape_ver，稍后立刻补画最后一帧
+                            retry_shape = need_shape;
+                        }
+                        Err(e) => {
+                            log(&format!("壁纸折射渲染失败: {e}"));
+                            set_slot_live(&slot.live, false, ui);
+                        }
+                    }
+                }
+            }
+
+            // 完全事件驱动：壁纸静止时 WGC 不发 FrameArrived，线程 0% CPU 休眠；
+            // 若 Dock 悬停放大导致 shape_ver 待补画，立即短等重试，不卡在壁纸 30fps 限帧里。
+            if retry_shape {
+                wait_throttle(Duration::from_millis(4));
             } else {
-                wait_bell(bell, 1500);
+                let since = last_draw.elapsed();
+                if since < gap {
+                    wait_throttle(gap - since);
+                } else {
+                    wait_bell(bell, 1500);
+                }
             }
         }
     }
@@ -980,5 +1063,26 @@ mod tests {
     fn live_wallpaper_probe_prefers_hao_if_running() {
         let mon = RECT { left: 0, top: 0, right: 1707, bottom: 1067 };
         let _ = find_wallpaper_for(mon);
+    }
+
+    #[test]
+    fn band_rect_covers_resting_and_magnified_dock_plates() {
+        let limit = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let band_for = |rect: [f32; 4]| {
+            let band = rect[2].min(rect[3]).mul_add(0.38, 0.0).clamp(12.0, 36.0);
+            let pad = (band * 0.55 * 1.0 + 6.0).ceil() as i32;
+            RECT {
+                left: (280 + rect[0].floor() as i32 - pad).max(limit.left),
+                top: (1440 + rect[1].floor() as i32 - pad).max(limit.top),
+                right: (280 + (rect[0] + rect[2]).ceil() as i32 + pad).min(limit.right),
+                bottom: (1440 + (rect[1] + rect[3]).ceil() as i32 + pad).min(limit.bottom),
+            }
+        };
+        let rest = band_for([200.0, 40.0, 1600.0, 96.0]);
+        let wide = band_for([40.0, 40.0, 1920.0, 96.0]);
+        let full = RECT { left: (280 - 26).max(0), top: (1440 - 26).max(0), right: (280 + 2000 + 26).min(2560), bottom: (1440 + 136 + 26).min(1600) };
+        for r in [rest, wide] {
+            assert!(full.left <= r.left && full.top <= r.top && full.right >= r.right && full.bottom >= r.bottom, "{full:?} vs {r:?}");
+        }
     }
 }

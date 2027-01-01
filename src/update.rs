@@ -1234,4 +1234,22 @@ pub mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         std::fs::remove_dir_all(d).unwrap();
     }
+    #[test]
+    #[ignore = "性能基准：对比旧逐位 CRC-32 与新 256 项查表 CRC-32"]
+    fn crc32_bench() {
+        let data: Vec<u8> = (0..(1 << 20)).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        let old_crc = |b: &[u8]| !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg())));
+        assert_eq!(crc32(&data), old_crc(&data));
+        let n = 20usize;
+        let t0 = std::time::Instant::now();
+        let mut s0 = 0u32;
+        for _ in 0..n { s0 ^= old_crc(std::hint::black_box(&data)); }
+        let dt_old = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut s1 = 0u32;
+        for _ in 0..n { s1 ^= crc32(std::hint::black_box(&data)); }
+        let dt_new = t1.elapsed();
+        assert_eq!(s0, s1);
+        eprintln!("CRC32_1MB: old={:.2}us/MB new={:.2}us/MB speedup={:.2}x", dt_old.as_secs_f64() * 1e6 / n as f64, dt_new.as_secs_f64() * 1e6 / n as f64, dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9));
+    }
 }

@@ -2656,7 +2656,7 @@ impl Surface {
         if let Some(gl) = &self.glass {
             if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
                 p.show(on);
-                let vis_now = on && p.is_live();
+                let vis_now = on && p.is_live() && crate::lens::power() > 0.005;
                 if gl.lens_vis.replace(vis_now) != vis_now {
                     let _ = vis.SetIsVisible(vis_now);
                 }

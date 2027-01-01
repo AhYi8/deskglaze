@@ -505,4 +505,36 @@ mod tests {
         assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 10)]), None);
         assert_eq!(typical_in(&px, 200, x0, &[]), None);
     }
+    #[test]
+    #[ignore = "性能基准：对比旧逐帧整图分配折射与复用缓冲增量 Bend::draw"]
+    fn bend_draw_bench() {
+        let w = Arc::new(Wall { mini: Default::default(), fog: Default::default(), org: (-1920, 0), w: 1920, h: 200, y0: 880, px: (0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(7919) >> 7) as u8).collect(), top: 0.0, bot: 0.0, tone: 0 });
+        let org = (-1500, 1850);
+        let rounds = 8usize;
+        let frames = 24usize;
+        let t0 = std::time::Instant::now();
+        let mut s0 = 0usize;
+        for _ in 0..rounds {
+            for i in 0..frames {
+                let k = (i as f32 / (frames - 1) as f32 * std::f32::consts::PI).sin();
+                let v = slow(&w, [300.0 - 83.7 * k, 120.4, 900.0 + 171.3 * k, 141.2], 42.4, 2.0, org);
+                s0 = s0.wrapping_add(v[0] as usize + v.len());
+            }
+        }
+        let dt_old = t0.elapsed();
+        let mut b = Bend::default();
+        let t1 = std::time::Instant::now();
+        let mut s1 = 0usize;
+        for _ in 0..rounds {
+            for i in 0..frames {
+                let k = (i as f32 / (frames - 1) as f32 * std::f32::consts::PI).sin();
+                let v = b.draw(&w, [300.0 - 83.7 * k, 120.4, 900.0 + 171.3 * k, 141.2], 42.4, 2.0, org);
+                s1 = s1.wrapping_add(v[0] as usize + v.len());
+            }
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(s0, s1);
+        let total = (rounds * frames) as f64;
+        eprintln!("BEND_DRAW: old={:.2}us/frame new={:.2}us/frame speedup={:.2}x", dt_old.as_secs_f64() * 1e6 / total, dt_new.as_secs_f64() * 1e6 / total, dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9));
+    }
 }
