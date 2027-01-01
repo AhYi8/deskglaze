@@ -647,6 +647,17 @@ impl Dock {
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
+    pub(crate) fn rect_span(&self) -> (usize, i32, i32, u64) {
+        let q = |v: f32| (v * 100.0).round() as i32;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for r in &self.rects {
+            for v in [q(r.x), q(r.y), q(r.w), q(r.h)] {
+                h ^= v as u32 as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        (self.rects.len(), self.rects.first().map_or(0, |r| q(r.x)), self.rects.last().map_or(0, |r| q(r.x + r.w)), h)
+    }
     fn cursor_pos(&self) -> Option<(f32, f32)> {
         if !live_cursor() || !self.surf.shown.get() { return None; }
         let mut p = POINT::default();
@@ -1249,6 +1260,9 @@ impl App {
         let painted = (c.finish != TILES).then_some((out(face), rad));
         self.dock.painted_plate = painted;
         self.dock.surf.glass(painted.filter(|_| self.dock.hide < 0.98 && c.style < CLEAR).map(|p| p.0), rad, c.blur);
+        let lens_rect = painted.filter(|_| self.dock.hide < 0.98 && c.live_lens()).map(|p| p.0);
+        self.dock.surf.set_lens_shape(lens_rect, rad, c.blur, c.edge, self.g.dark);
+        self.dock.surf.set_lens_over_win(self.dock.over_win);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
         if self.cfg.previews && !self.full && !self.dock.armed
@@ -1267,8 +1281,38 @@ impl App {
             }
         }
         let menu_open = self.pop.is_some();
-        let tk = tray::TASKS.lock().unwrap().clone();
-        let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
+        // 复用快照容器容量，悬停放大高帧率重绘时避免每帧分配/释放哈希表
+        struct ReuseMap<K: 'static, V: 'static>(HashMap<K, V>, &'static std::thread::LocalKey<std::cell::RefCell<HashMap<K, V>>>);
+        impl<K: 'static, V: 'static> std::ops::Deref for ReuseMap<K, V> {
+            type Target = HashMap<K, V>;
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+        impl<K: 'static, V: 'static> Drop for ReuseMap<K, V> {
+            fn drop(&mut self) {
+                let mut map = std::mem::take(&mut self.0);
+                // 释放 Arc<Pic> 引用但保留哈希表容量
+                map.clear();
+                self.1.with(|b| { *b.borrow_mut() = map; });
+            }
+        }
+        thread_local! {
+            static TK_BUF: std::cell::RefCell<HashMap<isize, tray::Task>> = Default::default();
+            static PIC_BUF: std::cell::RefCell<HashMap<isize, std::sync::Arc<tray::Pic>>> = Default::default();
+        }
+        let mut tk_map = TK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        {
+            let src = tray::TASKS.lock().unwrap();
+            if src.is_empty() { tk_map.clear(); } else { tk_map.clone_from(&src); }
+        }
+        let tk = ReuseMap(tk_map, &TK_BUF);
+        let mut pic_map = PIC_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        if c.badges {
+            let src = tray::PICS.lock().unwrap();
+            if src.is_empty() { pic_map.clear(); } else { pic_map.clone_from(&src); }
+        } else {
+            pic_map.clear();
+        }
+        let pics = ReuseMap(pic_map, &PIC_BUF);
         let icon_px = self.dock_pixels();
         let idle_app = !self.cfg.idle_player.is_empty() && !media::playing();
         let idle_icon = |p: &plugin::Plugin| idle_app && p.cover && p.cover_player && !p.cover_hide;
@@ -1291,7 +1335,7 @@ impl App {
         let minis: HashMap<usize, Vec<_>> = self.dock.items.iter().enumerate().filter(|i| i.1.k == K::Group).map(|(i, it)| (i, self.minis(it, icon_px))).collect();
         if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) || self.dock_fill() && self.plugins.at(plugin::Place::Bar).any(|p| p.cover) {
             let d = &mut self.dock;
-            if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
+            if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_deref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
         } else { self.dock.cover = None; }
         let hidden = self.dock.hidden();
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
@@ -1306,13 +1350,12 @@ impl App {
         };
         sways.clear();
         sways.extend(self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)));
-        let rects = &self.dock.rects;
-        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
-            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
         let Dock { surf, items, rects, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
             #[cfg(feature = "shot")]
             patched,
             .. } = &mut self.dock;
+        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
+            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
@@ -1331,6 +1374,7 @@ impl App {
         for (i, it) in items.iter().enumerate() {
             if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((i, b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
         }
+        let lens_live = surf.lens_live();
         surf.draw_then(&self.g, 255, part, |g| {
             let mut tags = vec![];
             // 仅在底板还没滑到感应条时接住鼠标。展开后留出透明空隙，让下方应用继续接收点击。
@@ -1345,7 +1389,8 @@ impl App {
                 return tags;
             }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
-            if pos == 0 && !*over_win { g.origin.set(Some((ox, oy, s))); }
+            if pos == 0 && !*over_win && !lens_live { g.origin.set(Some((ox, oy, s))); }
+            g.lens_active.set(lens_live);
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
             let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
             let pad_x = c.icon * 0.5;
@@ -1360,6 +1405,7 @@ impl App {
             if let Some((r, radius)) = painted { g.plate(r, radius, (c.style, plate_alpha)); }
             if c.finish == FLAT && matches!(pos, 1 | 2) && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
+            g.lens_active.set(false);
             // 刚关掉的：原地缩小、淡出
             for (k, b, r) in gone.iter() {
                 let k = go.at(motion_key(key, "gone", k), 0.0);
@@ -1515,11 +1561,20 @@ impl App {
     pub fn dock_badges(&mut self) {
         let Dock { surf, spots, dirty, .. } = &mut self.dock;
         if spots.is_empty() || *dirty || !surf.shown.get() { return; }
-        let pics = tray::PICS.lock().unwrap().clone();
-        for p in spots {
-            let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) else { continue };
+        let mut updates: Vec<(usize, std::sync::Arc<tray::Pic>)> = Vec::new();
+        {
+            let pics = tray::PICS.lock().unwrap();
+            if pics.is_empty() { return; }
+            for (i, p) in spots.iter().enumerate() {
+                if let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) {
+                    updates.push((i, q.clone()));
+                }
+            }
+        }
+        for (i, q) in updates {
+            let p = &mut spots[i];
             let (x, y, n) = p.at;
-            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, q));
+            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, &q));
             #[cfg(feature = "shot")]
             drawn(1);
         }
@@ -1531,13 +1586,13 @@ impl App {
         let p = self.dock.pt(x, y);
         let was = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         self.dock.mouse = Some(p);
-        self.dock.dirty = true;
         if let Some(d) = &mut self.dock.drag {
             d.pos = p;
             if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 {
                 // 锁定后仍保留普通单击。越过拖动阈值就取消这次按下，松手也不误开别的应用。
                 if self.cfg.dock_lock {
                     self.dock.drag = None;
+                    self.dock.dirty = true;
                     unsafe { let _ = ReleaseCapture(); }
                     return;
                 }
@@ -1554,6 +1609,9 @@ impl App {
             }
         }
         let now = self.dock.at(p.0, p.1);
+        if self.cfg.magnify || was != now || (self.cfg.autohide && !self.dock.risen()) {
+            self.dock.dirty = true;
+        }
         if now!=was && self.plugins.watching("dock.itemHovered"){
             if let Some(i)=now{self.plugins.signal("dock.itemHovered",&format!(r#"{{"id":{}}}"#,tag_of(&self.dock.items[i].key)));}
         }

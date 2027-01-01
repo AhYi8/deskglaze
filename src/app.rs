@@ -82,6 +82,8 @@ pub const T_STAY: usize = 41;
 pub const T_ALERT: usize = 36;
 /// 看一眼布局，告诉用图层的插件
 pub const T_LAYER: usize = 39;
+/// Dock 悬停放大/滑出后的轻量补发定时器，避免缩短 T_LAYER 的 120ms 合并窗口
+pub const T_DOCK_SYNC: usize = 56;
 /// 音柱两次重画至少隔这么久：高刷新率的屏幕上也只画每秒 60 到 80 次，60 Hz 的屏幕还是逐帧
 const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 
@@ -987,6 +989,7 @@ pub(crate) fn apply_look(g: &mut Gfx, c: &Config) {
     g.accent = rgba(accent, 1.0);
     (g.edge, g.shadow, g.cast) = (c.edge, c.shadow, crate::gfx::cast(c.shadow_dist, c.shadow_angle));
     crate::wall::set_power(c.lens_power);
+    crate::lens::set_power(c.lens_power);
     g.finish.set(c.finish);
     g.set_font(c.font, &c.custom_font);
     fx::SPEED.store((c.rate() * 100.0) as u32, SeqCst);
@@ -1238,6 +1241,7 @@ impl App {
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut a = Self::build_views(ctl, top, bot, cfg, plugins)?;
         a.wall();
+        a.sync_lens();
         crate::desk::remember();
         // 守护进程先就位，才允许隐藏任务栏
         if a.cfg.hide_taskbar {
@@ -1292,7 +1296,7 @@ impl App {
 
     // 只构建视图，不注册快捷键、接管桌面或启动后台刷新，供离屏基准复用。
     fn build_views(ctl: HWND, top: HWND, bot: HWND, cfg: Config, plugins: crate::plugin::Host) -> windows::core::Result<Self> {
-        let mut g = Gfx::new(cfg.render)?;
+        let mut g = Gfx::desktop(cfg.render, !cfg!(feature = "shot") && cfg.live_lens())?;
         look(&mut g, &cfg, &mut []);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
@@ -1712,8 +1716,6 @@ impl App {
         if self.away() { return self.home(|a| a.apply(old)); }
         // 配置可能整份换过
         self.mask();
-        // 换了绘制方式：画布和存着的图片都要重建，先做，后面才画得出来
-        if self.cfg.render != old.render { self.repaint(); }
         if self.cfg.lang != old.lang {
             // 农历没改过默认值时，跟着语言开关
             let same = self.cfg.lunar == crate::lang::zh();
@@ -1732,6 +1734,8 @@ impl App {
         crate::lang::terms(self.plugins.terms(&self.cfg.plugins, crate::lang::code()));
         self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
+        // 主题可能改变最终材质。所有屏共用一个设备，不能只看主屏的 Dock 开关。
+        if self.cfg.render != old.render || self.lens_device_changed(self.wants_live_lens()) { self.repaint(); }
         self.sync_refraction();
         let glass = self.g.has_glass();
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
@@ -1808,10 +1812,13 @@ impl App {
             self.sub = None;
             self.release_switcher_cache();
             (self.eq, self.eq2) = (None, None);
-            // 毛玻璃开关需要重建窗口，设置面板也一起重开
+            // 毛玻璃开关需要重建窗口，设置面板也一起重开（rebuild_surfaces 内已调用 sync_lens）
             self.rebuild_surfaces();
             self.prefs_rebuild();
-        } else { self.arrange(); }
+        } else {
+            self.arrange();
+            self.sync_lens();
+        }
         self.fit_arm();
         self.over();
         self.each(|a| a.draw_pop());
@@ -1965,7 +1972,10 @@ impl App {
     /// 画布重建之后：存着的图片都是旧画布上的，全部丢掉重新读，再整个重画
     pub fn repaint(&mut self) {
         if self.away() { return self.home(|a| a.repaint()); }
-        if let Err(e) = self.g.revive(self.cfg.render) { return log(&format!("重建画布失败: {e}")); }
+        let wants = self.wants_live_lens();
+        if let Err(e) = self.g.revive_desktop(self.cfg.render, wants) { return log(&format!("重建画布失败: {e}")); }
+        // 设备重建后同步重启实时折射引擎并卸载重建各屏交换链 Pane
+        self.attach_lenses(wants);
         // 设置窗口可能是直接用显卡上屏的：画布换了，窗口也换一个
         self.prefs_rebuild();
         self.icons.clear();
@@ -2255,13 +2265,17 @@ impl App {
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
         let bends = self.cfg.dock_bends();
-        if !bends && !self.cfg.dodge() { return; }
-        let d = self.dock_area();
         if bends {
+            let d = self.dock_area();
             let on = self.covered(d);
-            if on != self.dock.over_win { self.dock.over_win = on; self.dock.dirty = true; }
+            if on != self.dock.over_win {
+                self.dock.over_win = on;
+                self.dock.surf.set_lens_over_win(on);
+                self.dock.dirty = true;
+            }
         }
         if !self.cfg.dodge() { return; }
+        let d = self.dock_area();
         let on = if self.cfg.hide_when == 2 { self.covered(d) } else { self.maxed() };
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
     }
@@ -2562,6 +2576,7 @@ impl App {
         let paused = display_power::off() || remote || self.cfg.pause_capture(self.game.active, self.any_full());
         if self.capture_paused.replace(paused) == Some(paused) && !force { return; }
         tasks::pause_shots(paused);
+        crate::lens::set_paused(paused);
         crate::watch_windows(&self.cfg, !paused);
         fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
         if paused { fx::tend(&[]); }
@@ -2578,7 +2593,7 @@ impl App {
         if was { self.each(dirty); }
         if self.cfg.tray_host && self.cfg.tray_blink {
             let icons = tray::snap(|_| true);
-            let tasks = tray::TASKS.lock().unwrap().clone();
+            let tasks = { let m = tray::TASKS.lock().unwrap(); if m.is_empty() { HashMap::new() } else { m.clone() } };
             self.tray_blink.update(&icons, &self.wins, self.fg, &self.flash, &tasks);
         } else {
             if self.tray_blink.empty() { return; }
@@ -2689,6 +2704,7 @@ impl App {
             self.glide.part.set(None);
         }
         self.pops_frame();
+        let mut dock_moved = false;
         for i in std::iter::once(None).chain((0..self.rest.len()).map(Some)) {
             let run_bar = match i {
                 Some(i) => {
@@ -2717,7 +2733,7 @@ impl App {
             if !d.due(&self.cfg) { continue; }
             // 图标原地晃动不算换位置，不用重新告诉插件
             let only_sway = !d.dirty && !d.gliding(&self.cfg);
-            if !only_sway { self.layer_changed(false); }
+            if !only_sway { self.layer_changed(false); dock_moved = true; }
             self.at_view(i, |a| {
                 a.dock.only_sway = only_sway;
                 let was = a.dock.hidden();
@@ -2728,6 +2744,7 @@ impl App {
                 if flipped && a.cfg.bar_max == 2 { a.over_one(); }
             });
         }
+        if dock_moved { self.layer_dock_sync(); }
         if self.prefs_motion.is_some() { self.prefs_tick(); }
     }
     /// 日历：默认自动同步，打开日历面板时也会刷新
@@ -2819,7 +2836,7 @@ impl App {
     fn route(&mut self, e: Ev) {
         match e {
             Ev::PrefsWindow(h, cmd) => self.prefs_command(h, cmd),
-            Ev::Wall => self.wall(),
+            Ev::Wall => { self.wall(); crate::lens::reprobe(); }
             Ev::Focus(h) => {
                 if self.is_pop(h) && self.tray_menu.as_ref().is_some_and(|m| m.seen) {
                     self.tray_menu = None;
@@ -2981,6 +2998,7 @@ impl App {
             Ev::Timer(T_DRAG) => self.win_drag_late(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
+            Ev::Timer(T_DOCK_SYNC) => { self.untimer(T_DOCK_SYNC); self.layer_dock_sync(); }
             Ev::Timer(T_DESK) => {
                 self.untimer(T_DESK);
                 if crate::desk::settle() { self.timer(T_DESK, 500); }
@@ -3324,11 +3342,13 @@ impl App {
         self.mask();
         self.sync_tips_timer();
         self.wall();
+        crate::lens::reprobe();
         taskbar::keep_hidden();
         self.wins = self.scan();
         self.sync_dock();
         self.arrange();
         self.fit_arm();
+        self.sync_lens();
         self.island_sync();
         self.isle_top();
         self.timer(T_RESERVE, 1500);
@@ -3339,7 +3359,34 @@ impl App {
     pub fn rebuild_surfaces(&mut self) {
         self.each(|a| a.rebuild_one());
         self.arrange();
+        self.sync_lens();
         self.isle_top();
+    }
+
+    fn wants_live_lens(&self) -> bool {
+        self.cfg.live_on_screens(std::iter::once(&self.id).chain(self.rest.iter().map(|v| &v.id)))
+    }
+    fn lens_device_changed(&self, wants: bool) -> bool {
+        self.g.kind == crate::gfx::RENDER_GPU && self.g.shared_d3d().is_some() != wants
+    }
+    /// 热插拔或换主屏也可能使最后一块启用动态折射的屏幕消失或重新出现。
+    pub fn sync_lens(&mut self) {
+        let wants = self.wants_live_lens();
+        if self.lens_device_changed(wants) { return self.repaint(); }
+        self.attach_lenses(wants);
+    }
+    fn attach_lenses(&mut self, wants: bool) {
+        let running = if wants {
+            crate::lens::sync(true, self.g.shared_d3d(), self.ctl)
+        } else {
+            crate::lens::stop();
+            false
+        };
+        self.each(|a| {
+            let on = running && a.cfg.live_lens();
+            a.dock.surf.attach_lens(&a.g, on);
+        });
+        self.dirty_docks();
     }
     fn rebuild_one(&mut self) {
         if let (Ok(b), Ok(d)) = (Bar::new(&self.g, self.scale), Dock::new(&self.g, self.scale)) {
@@ -3565,6 +3612,7 @@ impl App {
     pub fn note(&mut self, n: usize) {
         match n {
             NOTE_WALL => {
+                crate::lens::reprobe();
                 self.g.clear_refraction();
                 self.dirty_docks();
                 if !crate::wall::take_changed() { return; }
@@ -3577,12 +3625,17 @@ impl App {
                 self.draw_bars();
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
+            NOTE_LENS => {
+                self.each(|a| a.dock.surf.sync_lens_visible());
+                self.dirty_docks();
+            }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
                 self.sync_tray_dock(); self.draw_bar_in(Some(crate::bar::Part::Tray)); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
                 crate::desk::restore_visibility(None);
+                crate::lens::reprobe();
                 self.icon_retries = 0;
                 self.resume_desktop_icons();
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
@@ -3686,8 +3739,8 @@ impl App {
             NOTE_CLIP_COPY_FAIL => self.isle_clip_copy_failed(),
             NOTE_CLIP_PREVIEW => self.isle_preview_ready(),
             NOTE_LOCK=>self.plugins.signal("system.lock","{}"),
-            NOTE_UNLOCK=>self.plugins.signal("system.unlock","{}"),
-            NOTE_RESUME=>{self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
+            NOTE_UNLOCK=>{crate::lens::reprobe(); self.plugins.signal("system.unlock","{}")},
+            NOTE_RESUME=>{crate::lens::reprobe(); self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
             NOTE_SUSPEND=>self.plugins.signal("system.suspend","{}"),
             NOTE_ATTACH=>{self.refresh_headsets(); self.plugins.signal("device.connected","{}");}
             NOTE_DETACH=>{self.refresh_headsets(); self.plugins.signal("device.disconnected","{}");}

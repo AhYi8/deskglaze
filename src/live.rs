@@ -37,7 +37,8 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
 }
 /// 一行消息是给哪个插件的；后来的能盖掉前面的，再给出「哪一种」。只认 Link 自己写出来的格式，认不出就当作不能丢。
 /// 能盖掉的都是「现在是什么样」：布局、窗口、媒体、主题、全部设置、输入框和搜索词、鼠标在哪。点击、滚轮、进出、开关面板一条都不能少
-fn sort(l: &str) -> (&str, Option<String>) {
+fn sort(l: &str) -> (&str, Option<std::borrow::Cow<'_, str>>) {
+    use std::borrow::Cow;
     let Some((id, rest)) = l.split_once(",\"id\":").and_then(|(_, r)| quoted(r)) else { return ("", None) };
     let key = || {
         let (name, data) = quoted(rest.strip_prefix(",\"name\":")?)?;
@@ -49,11 +50,11 @@ fn sort(l: &str) -> (&str, Option<String>) {
             "layer" => {
                 let (layer, what) = data.split_once(",\"type\":")?;
                 if !["\"move\"", "\"near\"", "\"far\""].contains(&quoted(what)?.0) { return None; }
-                return Some(format!("{name}{layer}{}", what.starts_with("\"move")));
+                return Some(Cow::Owned(format!("{name}{layer}{}", what.starts_with("\"move"))));
             }
             _ => return None,
         };
-        Some(format!("{name}{which}"))
+        if which.is_empty() { Some(Cow::Borrowed(name)) } else { Some(Cow::Owned(format!("{name}{which}"))) }
     };
     (id, l.starts_with("{\"t\":\"event\"").then(key).flatten())
 }
@@ -71,15 +72,18 @@ impl Feed {
         if q.shut { return Fed::Shut; }
         let (id, key) = sort(&text);
         // 越过点击、重新载入这些去改前面的，先后就乱了
-        if let Some(old) = key.as_ref().and_then(|_| q.v.iter_mut().rev().filter(|r| r.id == id).take_while(|r| r.key.is_some()).find(|r| r.key == key)) {
+        if let Some(old) = key.as_deref().and_then(|k| q.v.iter_mut().rev().filter(|r| r.id == id).take_while(|r| r.key.is_some()).find(|r| r.key.as_deref() == Some(k))) {
             q.bytes = q.bytes - old.text.len() + text.len();
-            old.text = text.into_owned();
+            match text {
+                Cow::Owned(s) => old.text = s,
+                Cow::Borrowed(s) => { old.text.clear(); old.text.push_str(s); }
+            }
             return Fed::Over;
         }
         // 空着的时候再长也收，不然它永远过不去
         if !q.v.is_empty() && (q.v.len() >= self.lines || q.bytes + text.len() > self.bytes) { return Fed::Full; }
         q.bytes += text.len();
-        q.v.push_back(Row { id: id.into(), key, text: text.into_owned() });
+        q.v.push_back(Row { id: id.into(), key: key.map(std::borrow::Cow::into_owned), text: text.into_owned() });
         self.bell.notify_all();
         Fed::New
     }
@@ -87,6 +91,16 @@ impl Feed {
     pub(crate) fn send(&self, text: &str) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Borrowed(text)) }
     /// 宿主已经拼好了整条事件，队列接管这份字符串，更新旧事件也无需复制。
     pub(crate) fn send_owned(&self, text: String) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Owned(text)) }
+    /// 有序切换屏障（如 direct_go）：仅在已关闭时返回 Shut，满载时仍紧跟既有消息入队以保证严格 FIFO 且不误杀宿主
+    pub(crate) fn send_barrier(&self, text: &str) -> Fed {
+        let mut q = self.q.lock().unwrap();
+        if q.shut { return Fed::Shut; }
+        let (id, key) = sort(text);
+        q.bytes += text.len();
+        q.v.push_back(Row { id: id.into(), key: key.map(std::borrow::Cow::into_owned), text: text.into() });
+        self.bell.notify_all();
+        Fed::New
+    }
     /// 放不下就等到有空位
     pub(crate) fn wait(&self, text: &str) -> Fed {
         let mut q = self.q.lock().unwrap();
@@ -102,7 +116,7 @@ impl Feed {
         Some(r.text)
     }
     /// 等下一条；关了而且取完了才是空
-    fn pull(&self) -> Option<String> {
+    pub(crate) fn pull(&self) -> Option<String> {
         loop {
             if let Some(s) = self.next() { return Some(s); }
             let q = self.q.lock().unwrap();
@@ -112,7 +126,7 @@ impl Feed {
         }
     }
     /// 不再收新的；drop 为真时没处理的也不要了
-    fn shut(&self, drop: bool) {
+    pub(crate) fn shut(&self, drop: bool) {
         let mut q = self.q.lock().unwrap();
         q.shut = true;
         if drop { (q.v, q.bytes) = Default::default(); }
@@ -326,39 +340,431 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
     } else { vec![] };
     Line { text: clean("text", 80), compact: clean("compactText", 40), priority: word(o,"priority").parse::<u8>().ok().map(|n|n.min(100)), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
-/// 图层的画布指令一帧有几百条，逐条向系统取太慢：先单独取出来，剩下的字段照旧解析。
-/// 写法不常见的返回 None，整条走原来的路
-fn split_draw(s: &str) -> Option<(String, Vec<crate::canvas::Op>)> {
-    use serde_json::value::RawValue;
-    use std::{borrow::Cow, collections::BTreeMap};
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Whole<'a> {
-        t: &'a str,
-        #[serde(borrow)] id: Option<&'a RawValue>,
-        #[serde(borrow)] name: &'a RawValue,
-        #[serde(borrow)] mx: Option<&'a RawValue>,
-        #[serde(borrow)] my: Option<&'a RawValue>,
-        #[serde(borrow)] v: BTreeMap<Cow<'a, str>, &'a RawValue>,
+/// 图层热路径直接用 serde_json 单遍流式解析（不再先切 RawValue 再二次/三次重扫 draw），
+/// 遇到非常规写法返回 None，交回 parse_all 保持完全兼容。
+fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    struct OptNum(Option<f32>);
+    impl<'de> serde::Deserialize<'de> for OptNum {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptNum;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("number, numeric string, or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptNum(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptNum(None)) }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(OptNum(Some((v as f32).clamp(-20000.0, 20000.0))))
+                }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(OptNum(Some((v as f32).clamp(-20000.0, 20000.0))))
+                }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    let x = v as f32;
+                    Ok(OptNum(x.is_finite().then(|| x.clamp(-20000.0, 20000.0))))
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(OptNum(s.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(-20000.0, 20000.0))))
+                }
+            }
+            d.deserialize_any(V)
+        }
     }
+    fn some_opt_num<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<f32>>, D::Error> {
+        Ok(Some(OptNum::deserialize(d)?.0))
+    }
+    struct OptCoord(Option<f32>);
+    impl<'de> serde::Deserialize<'de> for OptCoord {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptCoord;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("coord") }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptCoord(Some(v as f32))) }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptCoord(Some(v as f32))) }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    let x = v as f32;
+                    Ok(OptCoord(x.is_finite().then_some(x)))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(OptCoord(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
+                    Ok(OptCoord(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    struct OptUnit(Option<f32>);
+    impl<'de> serde::Deserialize<'de> for OptUnit {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptUnit;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("unit float or null") }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptUnit(Some((v as f64).clamp(0.0, 1.0) as f32))) }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptUnit(Some((v as f64).clamp(0.0, 1.0) as f32))) }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    if v.is_finite() { Ok(OptUnit(Some(v.clamp(0.0, 1.0) as f32))) } else { Err(de::Error::custom("non-finite unit float")) }
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn some_opt_unit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<f32>>, D::Error> {
+        Ok(Some(OptUnit::deserialize(d)?.0))
+    }
+    struct OptMat(Option<u8>);
+    impl<'de> serde::Deserialize<'de> for OptMat {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptMat;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("material or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptMat(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptMat(None)) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    use crate::config::{CLEAR, FROST, LIQUID, SOLID};
+                    match s {
+                        "follow" => Ok(OptMat(None)),
+                        "frost" => Ok(OptMat(Some(FROST))),
+                        "liquid" => Ok(OptMat(Some(LIQUID))),
+                        "clear" => Ok(OptMat(Some(CLEAR))),
+                        "solid" => Ok(OptMat(Some(SOLID))),
+                        _ => Err(de::Error::custom("bad material")),
+                    }
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn some_opt_mat<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u8>>, D::Error> {
+        Ok(Some(OptMat::deserialize(d)?.0))
+    }
+    struct OptHit(Option<bool>);
+    impl<'de> serde::Deserialize<'de> for OptHit {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptHit;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("bool, 0/1, or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptHit(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptHit(None)) }
+                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(OptHit(Some(v))) }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    match v { 1 => Ok(OptHit(Some(true))), 0 => Ok(OptHit(Some(false))), _ => Err(de::Error::custom("bad hit")) }
+                }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    match v { 1 => Ok(OptHit(Some(true))), 0 => Ok(OptHit(Some(false))), _ => Err(de::Error::custom("bad hit")) }
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    match s { "1" => Ok(OptHit(Some(true))), "0" => Ok(OptHit(Some(false))), _ => Err(de::Error::custom("bad hit")) }
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_hit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> { Ok(OptHit::deserialize(d)?.0) }
+    struct OptLevel(Option<bool>);
+    impl<'de> serde::Deserialize<'de> for OptLevel {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptLevel;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("level or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptLevel(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptLevel(None)) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> { Ok(OptLevel(Some(s == "desktop"))) }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_level<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> { Ok(OptLevel::deserialize(d)?.0) }
+    struct OptScreen(Option<String>);
+    impl<'de> serde::Deserialize<'de> for OptScreen {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptScreen;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("screen or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptScreen(Some(String::new()))) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptScreen(Some(String::new()))) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(OptScreen(Some(s.chars().take(40).collect())))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_screen<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> { Ok(OptScreen::deserialize(d)?.0) }
+    struct OptName(String);
+    impl<'de> serde::Deserialize<'de> for OptName {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptName;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("name or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptName(String::new())) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptName(String::new())) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(OptName(s.chars().take(40).collect()))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    struct AcceptFiles(bool);
+    impl<'de> serde::Deserialize<'de> for AcceptFiles {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = AcceptFiles;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("acceptDrop") }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut ok = false;
+                    let mut i = 0usize;
+                    while i < 8 {
+                        let Some(elem) = seq.next_element::<Cow<'de, str>>()? else { break };
+                        if elem == "files" { ok = true; }
+                        i += 1;
+                    }
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(AcceptFiles(ok))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
+                    Ok(AcceptFiles(false))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_files<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> { Ok(Some(AcceptFiles::deserialize(d)?.0)) }
+    struct DrawOps(Option<Vec<crate::canvas::Op>>);
+    impl<'de> serde::Deserialize<'de> for DrawOps {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = DrawOps;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("draw ops array, string, or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(DrawOps(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(DrawOps(None)) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(DrawOps(Some(crate::canvas::parse(s))))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut ops = Vec::new();
+                    let mut seen = 0usize;
+                    while seen < crate::canvas::MAX {
+                        let Some(s) = seq.next_element::<Cow<'de, str>>()? else { break };
+                        seen += 1;
+                        let parsed = if s.contains(';') {
+                            crate::canvas::op(&s.replace(';', "；"))
+                        } else {
+                            crate::canvas::op(&s)
+                        };
+                        if let Some(op) = parsed {
+                            if ops.capacity() == 0 { ops.reserve(32); }
+                            ops.push(op);
+                        }
+                    }
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(DrawOps(Some(ops)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_draw<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<crate::canvas::Op>>, D::Error> {
+        Ok(DrawOps::deserialize(d)?.0)
+    }
+
     #[derive(serde::Deserialize)]
-    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
-    let mut m: Whole = serde_json::from_str(s).ok()?;
-    if m.t != "layer" { return None; }
-    let draw: Vec<Text> = serde_json::from_str(m.v.remove("draw")?.get()).ok()?;
-    let ops = draw.iter().take(crate::canvas::MAX).filter_map(|d| if d.0.contains(';') { crate::canvas::op(&d.0.replace(';', "；")) } else { crate::canvas::op(&d.0) }).collect();
-    let mut rest = format!("{{\"t\":\"layer\",\"name\":{}", m.name.get());
-    for (k, v) in [("id", m.id), ("mx", m.mx), ("my", m.my)] { if let Some(v) = v { rest += &format!(",\"{k}\":{}", v.get()); } }
-    let v: Vec<_> = m.v.iter().map(|(k, v)| format!("{}:{}", quote(k), v.get())).collect();
-    Some((rest + ",\"v\":{" + &v.join(",") + "}}", ops))
+    struct LayerFields {
+        #[serde(default, deserialize_with = "some_opt_num")] x: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] y: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] w: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] h: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] opacity: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] scale: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] rotate: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] glass: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] near: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_mat")] material: Option<Option<u8>>,
+        #[serde(default, deserialize_with = "some_opt_unit")] alpha: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_unit")] blur: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "opt_hit")] hit: Option<bool>,
+        #[serde(default, deserialize_with = "opt_level")] level: Option<bool>,
+        #[serde(default, deserialize_with = "opt_screen")] screen: Option<String>,
+        #[serde(default, rename = "acceptDrop", deserialize_with = "opt_files")] accept_drop: Option<bool>,
+        #[serde(default, deserialize_with = "opt_draw")] draw: Option<Vec<crate::canvas::Op>>,
+    }
+
+    struct WholeSeed<'a>(Option<&'a str>);
+    enum ParsedV { Gone, Fields(Box<LayerFields>) }
+    // serde 派生的结构体也能接受数组形式的位置参数。图层协议中只有对象是补丁，
+    // 其他值（包括 []、[x,y]）一律按移除处理，不能把数组前两项解释成坐标。
+    impl<'de> Deserialize<'de> for ParsedV {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Value;
+            impl<'de> Visitor<'de> for Value {
+                type Value = ParsedV;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("layer patch") }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ParsedV, A::Error> {
+                    let fields = LayerFields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                    Ok(ParsedV::Fields(Box::new(fields)))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ParsedV, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(ParsedV::Gone)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<ParsedV, E> { Ok(ParsedV::Gone) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<ParsedV, E> { Ok(ParsedV::Gone) }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<ParsedV, E> { Ok(ParsedV::Gone) }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<ParsedV, E> { Ok(ParsedV::Gone) }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<ParsedV, E> { Ok(ParsedV::Gone) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<ParsedV, E> { Ok(ParsedV::Gone) }
+            }
+            d.deserialize_any(Value)
+        }
+    }
+    struct ParsedWhole {
+        id: String,
+        name: String,
+        mx: Option<f32>,
+        my: Option<f32>,
+        v: Option<ParsedV>,
+    }
+    impl<'de> de::DeserializeSeed<'de> for WholeSeed<'_> {
+        type Value = Option<ParsedWhole>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct V<'a>(Option<&'a str>);
+            impl<'de> Visitor<'de> for V<'_> {
+                type Value = Option<ParsedWhole>;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("layer envelope") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut t_ok: Option<bool> = None;
+                    let mut id_ok: Option<bool> = self.0.is_none().then_some(true);
+                    let mut seen_t = false;
+                    let mut seen_id = false;
+                    let mut dup = false;
+                    let mut id: Option<String> = None;
+                    let mut name = String::new();
+                    let mut mx = None;
+                    let mut my = None;
+                    let mut v: Option<ParsedV> = None;
+                    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                        match k.as_ref() {
+                            "t" => {
+                                if seen_t { dup = true; let _ = map.next_value::<de::IgnoredAny>()?; continue; }
+                                seen_t = true;
+                                let tv = map.next_value::<Cow<'de, str>>()?;
+                                t_ok = Some(tv == "layer");
+                            }
+                            "id" => {
+                                if seen_id { dup = true; let _ = map.next_value::<de::IgnoredAny>()?; continue; }
+                                seen_id = true;
+                                let iv = map.next_value::<Option<Cow<'de, str>>>()?;
+                                if let Some(want) = self.0 {
+                                    id_ok = Some(iv.as_deref() == Some(want));
+                                } else {
+                                    id = iv.map(Cow::into_owned);
+                                }
+                            }
+                            "name" => { name = map.next_value::<OptName>()?.0; }
+                            "mx" => { mx = map.next_value::<OptCoord>()?.0; }
+                            "my" => { my = map.next_value::<OptCoord>()?.0; }
+                            "v" => {
+                                if dup || t_ok == Some(false) || id_ok == Some(false) {
+                                    let _ = map.next_value::<de::IgnoredAny>()?;
+                                    v = None;
+                                } else {
+                                    v = Some(map.next_value::<ParsedV>()?);
+                                }
+                            }
+                            _ => { let _ = map.next_value::<de::IgnoredAny>()?; }
+                        }
+                    }
+                    if dup || t_ok != Some(true) || id_ok != Some(true) { return Ok(None); }
+                    Ok(Some(ParsedWhole { id: id.unwrap_or_default(), name, mx, my, v }))
+                }
+            }
+            d.deserialize_map(V(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(s);
+    let parsed = de::DeserializeSeed::deserialize(WholeSeed(expected_id), &mut de).ok()??;
+    if de.end().is_err() { return None; }
+    let motion = parsed.mx.zip(parsed.my);
+    let f = match parsed.v {
+        None | Some(ParsedV::Gone) => {
+            return Some(Msg {
+                id: parsed.id,
+                what: What::Layer(crate::layer::Put { name: parsed.name, gone: true, ..Default::default() }),
+            });
+        }
+        Some(ParsedV::Fields(f)) => *f,
+    };
+    Some(Msg {
+        id: parsed.id,
+        what: What::Layer(crate::layer::Put {
+            name: parsed.name,
+            motion,
+            material: f.material,
+            opacity: f.opacity.flatten(),
+            scale: f.scale.flatten(),
+            rotate: f.rotate.flatten(),
+            files: f.accept_drop,
+            alpha: f.alpha,
+            blur: f.blur,
+            x: f.x.flatten(),
+            y: f.y.flatten(),
+            w: f.w.flatten(),
+            h: f.h.flatten(),
+            draw: f.draw,
+            hit: f.hit,
+            deep: f.level,
+            glass: f.glass.map(|o| o.unwrap_or(-1.0)),
+            near: f.near.map(|o| o.unwrap_or(0.0)),
+            screen: f.screen,
+            gone: false,
+        }),
+    })
+}
+#[cfg(test)]
+fn parse_layer_fast(s: &str) -> Option<Msg> { parse_layer_fast_for(s, None) }
+fn parse_layer_for(s: &str, expected_id: &str) -> Option<crate::layer::Put> {
+    if let Some(Msg { what: What::Layer(p), .. }) = parse_layer_fast_for(s, Some(expected_id)) {
+        return Some(p);
+    }
+    match parse_all(s)? {
+        Msg { id, what: What::Layer(p) } if id == expected_id => Some(p),
+        _ => None,
+    }
 }
 pub fn parse(s: &str) -> Option<Msg> {
     if s.starts_with(r#"{"t":"layer","#) {
-        if let Some((rest, ops)) = split_draw(s) {
-            let mut m = parse_all(&rest)?;
-            if let What::Layer(p) = &mut m.what { p.draw = Some(ops); }
-            return Some(m);
-        }
+        if let Some(m) = parse_layer_fast_for(s, None) { return Some(m); }
     }
     parse_all(s)
 }
@@ -609,8 +1015,13 @@ impl Worker {
                     }
                 }
                 let writer = small().spawn(move || {
+                    let mut buf = Vec::new();
                     while let Some(s) = feed.pull() {
-                        if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { break; }
+                        buf.clear();
+                        buf.reserve(s.len() + 1);
+                        buf.extend_from_slice(s.as_bytes());
+                        buf.push(b'\n');
+                        if w.write_all(&buf).is_err() { break; }
                     }
                 });
                 if writer.is_ok() {
@@ -623,6 +1034,14 @@ impl Worker {
                             if s.starts_with(r#"{"t":"layer","#) {
                                 // Only layer updates cross from the script into its own drawing pipe.
                                 if matches!(draw.feed.send(s.trim_end()),Fed::Shut|Fed::Full) { break; }
+                            } else if s.starts_with(r#"{"t":"direct_ack","#) {
+                                #[derive(serde::Deserialize)]
+                                struct Ack { id: String }
+                                if serde_json::from_str::<Ack>(s).is_ok_and(|a| a.id == id) {
+                                    // 严格排在所有切换前的 stdout layer 行之后；使用屏障入队，队列满时也不误杀宿主。
+                                    let go = format!(r#"{{"t":"direct_go","id":{}}}"#, quote(&id));
+                                    if matches!(draw.feed.send_barrier(&go), Fed::Shut) { break; }
+                                }
                             } else if let Some(m) = parse(s).filter(|m|m.id==id && !matches!(m.what,What::Layer(_)|What::Desktop(_))) {
                                 tell(m);
                             }
@@ -840,6 +1259,41 @@ mod tests {
     fn mock() -> Worker {
         Worker { tx: Some(Wire { feed: Arc::new(Feed::new(64, 65536)), child: Default::default(), render: None }), ..Default::default() }
     }
+    #[test]
+    fn opt_unit_distinguishes_null_from_invalid_and_barrier_bypasses_full() {
+        let clr = parse(r#"{"t":"layer","id":"a","name":"p","v":{"alpha":null,"blur":null}}"#).unwrap();
+        match clr.what {
+            What::Layer(p) => assert_eq!((p.alpha, p.blur), (Some(None), Some(None))),
+            _ => panic!("expected layer"),
+        }
+        for bad in ["false", r#""0.5""#, "[]", "{}"] {
+            let s = format!(r#"{{"t":"layer","id":"a","name":"p","v":{{"alpha":{bad},"blur":{bad}}}}}"#);
+            let m = parse(&s).unwrap();
+            match m.what {
+                What::Layer(p) => assert_eq!((p.alpha, p.blur), (None, None), "bad={bad}"),
+                _ => panic!("expected layer"),
+            }
+        }
+        let f = Feed::new(1, 16);
+        assert_eq!(f.send(r#"{"t":"layer","id":"a","name":"p","v":{"x":1}}"#), Fed::New);
+        assert_eq!(f.send(r#"{"t":"layer","id":"a","name":"q","v":{"x":2}}"#), Fed::Full);
+        assert_eq!(f.send_barrier(r#"{"t":"direct_go","id":"a"}"#), Fed::New);
+        assert!(f.next().unwrap().contains("\"p\""));
+        assert!(f.next().unwrap().contains("direct_go"));
+    }
+    #[test]
+    fn layer_non_objects_are_removals_in_both_transports() {
+        for value in ["[]", "[100,200]", "[{},[1,2]]", "false", "3", "null", r#""bad""#] {
+            let line = format!(r#"{{"t":"layer","id":"a","name":"p","v":{value},"mx":1,"my":2}}"#);
+            assert_eq!(parse_layer_fast(&line), parse_all(&line), "{line}");
+            let p = parse_layer_for(&line, "a").unwrap();
+            assert!(p.gone && p.x.is_none() && p.y.is_none() && p.motion.is_none());
+            assert!(parse_layer_for(&line, "b").is_none());
+        }
+        let valid = r#"{"t":"layer","id":"a","name":"p","v":{"x":100,"y":200}}"#;
+        let p = parse_layer_for(valid, "a").unwrap();
+        assert!(!p.gone && p.x == Some(100.) && p.y == Some(200.));
+    }
     /// 单独取画布指令的快路，和整条解析的结果必须一样
     #[test]
     fn layer_drawings_parse_the_same_both_ways() {
@@ -851,7 +1305,7 @@ mod tests {
         let mut quick = 0;
         for d in draws { for r in rests { for head in [r#""id":"a","name":"p""#, r#""name":"p\"\n","mx":3,"my":-4.5"#, r#""id":null,"name":7,"mx":null,"my":"1""#, r#""name":"p","other":1"#] { for end in ["}}", "}}x", "}"] {
             let s = format!(r#"{{"t":"layer",{head},"v":{{{r}"draw":{d}{end}"#);
-            quick += split_draw(&s).is_some() as u32;
+            quick += parse_layer_fast(&s).is_some() as u32;
             assert_eq!(parse(&s), parse_all(&s), "{}", &s[..s.len().min(400)]);
         } } } }
         assert!(quick > 60, "{quick}");
@@ -1399,5 +1853,49 @@ mod tests {
         assert!(m[0].sub[2].check && m[0].sub[2].sub.is_empty());
         let u = o.ui.unwrap();
         assert_eq!((u[0].indent, u[1].indent, u[2].indent), (false, true, false));
+    }
+    #[test]
+    #[ignore = "性能基准：对比旧 WinRT parse_all 与新 serde_json parse_layer_fast"]
+    fn layer_parse_bench() {
+        let vals = "fA".repeat(64);
+        let msg = format!(
+            r#"{{"t":"layer","id":"audio-visualizer","name":"bars","v":{{"x":120,"y":900,"w":800,"h":120,"hit":false,"draw":["bars u 0 120 800 3 9 100 0 2 6 0.5 g(90,#4FACFE,#00F2FE) {vals}","curveu 2 #FFFFFF@0.8 g(90,#4FACFE@0.4,#00F2FE@0) 0 12 110 80 0.35 4 0 {vals}"]}}}}"#
+        );
+        let rect_ops: Vec<String> = (0..64).map(|i| format!("rect {} 40 8 60 4 #4FACFE", i * 12)).collect();
+        let msg_rects = serde_json::json!({
+            "t": "layer", "id": "audio-visualizer", "name": "rects",
+            "v": { "x": 120, "y": 900, "w": 800, "h": 120, "hit": false, "draw": rect_ops }
+        }).to_string();
+        let beats_ops: Vec<String> = (0..340).map(|i| {
+            if i % 5 == 0 {
+                format!("circle {:.1} {:.1} 2.4 #70F6FF39", 10.0 + i as f32 * 3.5, 42.0 + (i % 17) as f32)
+            } else {
+                format!("rect {:.1} {:.1} 4.2 {:.1} 2.1 #FFA7CF", 8.0 + i as f32 * 3.5, 22.0 + (i % 9) as f32, 6.0 + (i % 35) as f32)
+            }
+        }).collect();
+        let msg_beats = serde_json::json!({
+            "t": "layer", "id": "dock-beats", "name": "beats-1",
+            "v": { "x": 120, "y": 900, "w": 1200, "h": 120, "hit": false, "near": 8, "opacity": 0.95, "draw": beats_ops }
+        }).to_string();
+        for (label, s) in [("bars+curveu", msg.as_str()), ("64_rects", msg_rects.as_str()), ("beats_340", msg_beats.as_str())] {
+            assert_eq!(parse_layer_fast(s), parse_all(s));
+            let n = 5000usize;
+            let t0 = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..n {
+                let m = parse_all(s).unwrap();
+                if let What::Layer(p) = m.what { sink = sink.wrapping_add(p.draw.map_or(0, |d| d.len())); }
+            }
+            let old_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            let t1 = Instant::now();
+            let mut sink2 = 0usize;
+            for _ in 0..n {
+                let m = parse_layer_fast(s).unwrap();
+                if let What::Layer(p) = m.what { sink2 = sink2.wrapping_add(p.draw.map_or(0, |d| d.len())); }
+            }
+            let new_us = t1.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("LIVE_LAYER_PARSE label={label} n={n} bytes={} old_winrt_us={old_us:.2} new_serde_us={new_us:.2} speedup={:.2}x sink=({sink},{sink2})",
+                s.len(), old_us / new_us);
+        }
     }
 }

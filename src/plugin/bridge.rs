@@ -43,7 +43,7 @@ impl App {
             }
             "cover"=>{
                 require("media")?;
-                let pixels=crate::media::get(|n|n.cover.as_ref().map(|(w,b)| {
+                let pixels=crate::media::get(|n|n.cover.as_deref().map(|(w,b)| {
                     let size=(*w as usize).max(1);
                     let step=size.div_ceil(48);
                     let mut rgb=Vec::new();

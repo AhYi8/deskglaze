@@ -206,3 +206,73 @@ fn resident_group() {
     drop(a);
     for h in controls { unsafe { let _ = DestroyWindow(h); } }
 }
+
+/// 在隐藏屏上等待每次绘制后的真实窗口回报，避免把排队或丢帧算作加速。
+#[test]
+#[ignore = "需要 Windows 桌面和 DESKGLAZE_TEST_HOST，在隔离目录运行"]
+fn active_layer_roundtrips() {
+    use windows::Win32::{Foundation::{CloseHandle, FILETIME}, System::Threading::*};
+    fn counters(pid: u32) -> (u64, u64) {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+            let mut ft = [FILETIME::default(); 4];
+            let [a,b,k,u] = &mut ft;
+            let mut io = IO_COUNTERS::default();
+            GetProcessTimes(h, a,b,k,u).unwrap();
+            GetProcessIoCounters(h, &mut io).unwrap();
+            CloseHandle(h).unwrap();
+            let ticks = |t: &FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+            (ticks(k) + ticks(u), io.WriteTransferCount)
+        }
+    }
+    let (app, controls) = crate::app::switcher_bench::init_bench();
+    let root = std::env::temp_dir().join(format!("active-layer-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("main.js"), r#"
+        let bars = [];
+        for (let i = 0; i < 192; i++) bars.push("rect "+(i*3)+" 5 2 "+(10+i%32)+" 0 #4979de");
+        desk.layer("pulse",{x:1,y:10,w:580,h:60,hit:false,draw:bars});
+        desk.on("act", e=>{
+            bars[0]="rect 0 5 2 "+(10+e.x%32)+" 0 #4979de";
+            desk.layer("pulse",{x:e.x,draw:bars});
+        });
+    "#).unwrap();
+    let mut link=Link::default();
+    link.layout(crate::layer::test_layout());
+    let dir=quote(&root.to_string_lossy());
+    let rest=format!(r#""dir":{dir},"file":"main.js","data":{dir},"perms":["layer"],"sets":{{}},"level":11,"lang":"en","api":11"#);
+    link.launch(true,controls[0].0 as isize,"bars",&rest,&[]).unwrap();
+    let wait=|link:&mut Link,x:u32| {
+        let t=Instant::now();
+        loop {
+            assert!(t.elapsed()<Duration::from_secs(8),"layer x={x}");
+            if !pump(link.ui,250) { continue; }
+            for m in link.take() {
+                assert!(!matches!(m.what,What::Dead|What::Err(..)), "{m:?}");
+                if matches!(m.what,What::Desktop(crate::layer::Notice::Windows(ref v)) if v.len()==1 && v[0].shown && v[0].at.0 == x as f32) { return; }
+            }
+        }
+    };
+    wait(&mut link,1);
+    let wire=link.workers["bars"].tx.as_ref().unwrap();
+    let pids=[std::process::id(),wire.child.lock().unwrap().as_ref().unwrap().id(),
+        wire.render.as_ref().unwrap().pid.load(std::sync::atomic::Ordering::Acquire)];
+    let tick=|link:&mut Link,x:u32| {
+        link.event("bars","act",&format!(r#"{{"x":{x}}}"#));
+        wait(link,x);
+    };
+    for x in 2..=21 { tick(&mut link,x); }
+    let mut times=Vec::with_capacity(360);
+    let before=pids.map(counters);
+    for x in 22..=381 {
+        let t=Instant::now();
+        tick(&mut link,x);
+        times.push(t.elapsed().as_micros() as u64);
+    }
+    let after=pids.map(counters);
+    let delta:Vec<_>=after.iter().zip(before).map(|(a,b)| (a.0-b.0,a.1-b.1)).collect();
+    println!("ACTIVE {}",serde_json::json!({"times_us":times,"cpu_100ns_write_bytes":delta}));
+    link.keep(&[]);
+    drop(app);
+    for h in controls { unsafe { let _ = DestroyWindow(h); } }
+}

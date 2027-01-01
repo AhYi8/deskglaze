@@ -114,7 +114,8 @@ pub fn raised() -> bool { elevation() == Some(TokenElevationTypeFull) }
 /// 只有「管理员账户 + 未提权」才需要助手：已提权时用不上，标准账户提权后是另一个用户
 pub fn useful() -> bool { elevation() == Some(TokenElevationTypeLimited) }
 fn elevation() -> Option<TOKEN_ELEVATION_TYPE> {
-    token_type(unsafe { GetCurrentProcess() })
+    static ELEV: std::sync::OnceLock<Option<TOKEN_ELEVATION_TYPE>> = std::sync::OnceLock::new();
+    *ELEV.get_or_init(|| token_type(unsafe { GetCurrentProcess() }))
 }
 
 /// 只在助手首次看见 Alt+Tab 时查询前台进程。普通窗口和未知目标一律放行。
@@ -220,7 +221,8 @@ fn schtasks(args: &[&str]) -> bool {
 }
 
 pub fn user_sid() -> Option<String> {
-    unsafe {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| unsafe {
         let mut t = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
         // TOKEN_USER 需要按指针对齐
@@ -233,7 +235,7 @@ pub fn user_sid() -> Option<String> {
         let v = s.to_string().ok();
         let _ = LocalFree(Some(HLOCAL(s.0 as _)));
         v
-    }
+    }).clone()
 }
 /// 每个用户一个任务
 fn task_name() -> Option<String> { user_sid().map(|s| format!("{TASK}{s}")) }

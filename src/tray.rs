@@ -1403,15 +1403,22 @@ impl UnreadBlink {
 
     pub fn update(&mut self, icons: &[Icon], wins: &[crate::tasks::Win], fg: isize, flash: &HashSet<isize>, tasks: &HashMap<isize, Task>) {
         self.pending.clear();
-        self.seen.retain(|h, _| wins.iter().any(|w| w.hwnd == *h));
+        if !self.seen.is_empty() {
+            self.seen.retain(|h, _| wins.iter().any(|w| w.hwnd == *h));
+        }
+        let pids: Vec<u32> = if icons.iter().any(|i| i.rev != 0 && !i.exe.is_empty()) {
+            wins.iter().map(|w| crate::taskbar::pid_of(crate::tasks::hw(w.hwnd))).collect()
+        } else {
+            Vec::new()
+        };
         for i in icons.iter().filter(|i| i.rev != 0 && !i.exe.is_empty()) {
             // 同一个程序开着几份（如两个微信）：各看各的窗口和提醒，看过这一个，不该因为另一个还闪
             let who = Who { exe: i.exe.clone(), pid: i.seat.pid };
-            let matches = |w: &&crate::tasks::Win| !w.key.contains('|') && if w.exe.eq_ignore_ascii_case(&i.exe) { who.same(&w.exe, crate::taskbar::pid_of(crate::tasks::hw(w.hwnd))) }
+            let matches = |&(idx, w): &(usize, &crate::tasks::Win)| !w.key.contains('|') && if w.exe.eq_ignore_ascii_case(&i.exe) { who.same(&w.exe, pids[idx]) }
                 else { i.aumid.contains('!') && i.aumid.eq_ignore_ascii_case(&w.aumid) };
-            let focused = wins.iter().filter(matches).any(|w| w.hwnd == fg);
+            let focused = wins.iter().enumerate().filter(matches).any(|(_, w)| w.hwnd == fg);
             let mut unread = crate::notify::waiting_for(&who);
-            for w in wins.iter().filter(matches) {
+            for (_, w) in wins.iter().enumerate().filter(matches) {
                 let h = w.hwnd;
                 let badge = tasks.get(&h).is_some_and(|t| t.overlay) && crate::dock::overlay_is_badge(&w.exe, &w.aumid);
                 let signal = (crate::dock::unread(&w.title), badge);

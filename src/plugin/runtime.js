@@ -223,7 +223,7 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: (...a) => put(0, a.at(-1)), sub: v => put(1, text(v)), menu: v => list(2, v), panel, island: (...a) => put(4, a.at(-1)), control: v => put(5, v),
   layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
+    const m = i.bridge || v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
   islandHost: {focus:id=>rpc("islandFocus",id), render: frame => {extra.frame=frame; publish();}, onChange: fn => desk.on("islandState",fn) },
@@ -310,9 +310,27 @@ Object.assign(globalThis, {
       ...(extend && {arrayBuffer:async()=>n.bytes(r.body,binary)})};
   }),
 });
-if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes});
+let specHandler;
+if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,registerSpectrum:fn=>{
+  specHandler=fn;
+  desk.on('spectrum.detail',fn);
+}});
 return {
-  event(name, json) {
+  event(name, json, pre, scaled) {
+    if (name === 'spectrum.detail') {
+      const list = on.get(name);
+      // 退订替换数组，订阅追加元素。固定本帧长度，回调中新加的监听器从下一帧接收原始整数。
+      const count = list?.length ?? 0;
+      if (!count) return true;
+      if (scaled && (count !== 1 || list[0] !== specHandler)) return false;
+      const d = scaled ? pre : parse(json);
+      for (let k = 0; k < count; k++) try {
+        const f = list[k];
+        if (f === specHandler) f(d, !!scaled, count > 1);
+        else f(d);
+      } catch (e) { n.fail(e); }
+      return;
+    }
     const d = parse(json);
     if (name==="response") {
       const q=requests.get(d.seq);

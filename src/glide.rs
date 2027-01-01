@@ -129,7 +129,8 @@ impl Glide {
     pub fn sliding(&self) -> bool {
         // 留出最后一次绘制的余量，已离屏的控件也不会无限请求新帧。
         let speed = speed();
-        self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < g.len / speed + 0.15)
+        let now = Instant::now();
+        self.v.borrow().values().any(|g| g.live && now.saturating_duration_since(g.at).as_secs_f32() < g.len / speed + 0.15)
     }
     /// 直接放到 x，之后从这里出发
     pub fn put(&self, key: &str, x: f32) {

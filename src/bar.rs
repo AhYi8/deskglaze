@@ -738,7 +738,23 @@ impl App {
         }
         self.bar.overflow = overflow;
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
-        let tk = tray::TASKS.lock().unwrap().clone();
+        struct ReuseTk(HashMap<isize, tray::Task>);
+        impl Drop for ReuseTk {
+            fn drop(&mut self) {
+                self.0.clear();
+                let m = std::mem::take(&mut self.0);
+                TK_BUF.with(|b| { *b.borrow_mut() = m; });
+            }
+        }
+        thread_local! { static TK_BUF: std::cell::RefCell<HashMap<isize, tray::Task>> = Default::default(); }
+        let tk_guard = {
+            let mut buf = TK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+            buf.clear();
+            let m = tray::TASKS.lock().unwrap();
+            if !m.is_empty() { buf.clone_from(&m); }
+            ReuseTk(buf)
+        };
+        let tk = &tk_guard.0;
         let mut eq = None;
         let mut slot_right: Option<i32> = None;
         let away = self.away();
@@ -792,7 +808,10 @@ impl App {
                 D::Ime => self.ime_key().map(|k| k.0).hash(&mut m),
                 D::Glyph(k) => k.hash(&mut m),
                 D::Tray(i) => (tray[*i].rev, self.tray_blink.opacity(&tray[*i]).to_bits()).hash(&mut m),
-                D::Task(i) => self.dock.items[*i].wins.iter().map(win).collect::<Vec<_>>().hash(&mut m),
+                D::Task(i) => {
+                    self.dock.items[*i].wins.len().hash(&mut m);
+                    for h in &self.dock.items[*i].wins { win(h).hash(&mut m); }
+                }
                 D::Win(_, h) => (win(h), self.wins.iter().find(|w| w.hwnd == *h).map(|w| &w.title)).hash(&mut m),
                 D::Plug(i) => { let l = &plugins[*i].bar; (&l.text, &l.compact, l.icon, l.color, l.box_w.to_bits(), plugins[*i].anim).hash(&mut m) }
                 D::Logo | D::User | D::Start | D::Line | D::TraySpace | D::Gap | D::Slot => {}
@@ -847,15 +866,17 @@ impl App {
             // 点击目标相同的有好几块时，按先后各认各的
             let mut met: HashMap<String, u32> = HashMap::new();
             let mut born: Vec<f32> = vec![1.0; row.len()];
+            let (mut key, mut grow) = (String::new(), String::new());
             for (i, q) in row.iter_mut().enumerate().filter(|_| b.carry.is_none()) {
                 if matches!(q.0.d, D::Gap | D::Line | D::Slot | D::TraySpace) { continue; }
                 let id = name(&q.0.hit);
-                let nth = { let n = met.entry(id.clone()).or_default(); *n += 1; *n - 1 };
-                let (key, grow) = (format!("x{nth}{id}"), format!("k{nth}{id}"));
+                let nth = if let Some(n) = met.get_mut(&id) { *n += 1; *n - 1 } else { met.insert(id.clone(), 1); 0 };
+                use std::fmt::Write as _;
+                key.clear(); let _ = write!(key, "x{nth}{id}");
                 let task = matches!(q.0.hit, Hit::Task(_) | Hit::Win(_));
-                if !b.flow { b.go.put(&key, q.1); if task { b.go.put(&grow, 1.0); } continue; }
+                if !b.flow { b.go.put(&key, q.1); if task { grow.clear(); let _ = write!(grow, "k{nth}{id}"); b.go.put(&grow, 1.0); } continue; }
                 q.2 = b.go.at(&key, q.1);
-                if task { born[i] = b.go.come(&grow); }
+                if task { grow.clear(); let _ = write!(grow, "k{nth}{id}"); born[i] = b.go.come(&grow); }
             }
             let mut n = 0;
             for &(x, from, to) in pos.iter().filter(|_| !c.float_islands) {

@@ -1,7 +1,7 @@
 // Compiled for manifests declaring API 11 and later. Keep state private to this instance.
 (function(api) {
 'use strict';
-const {desk,n,i,call,rpc,on,toBytes}=api;
+const {desk,n,i,call,rpc,on,toBytes,registerSpectrum}=api;
 const api12=i.level>=12;
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
@@ -86,28 +86,44 @@ const downBands=(src,n)=>{
   }
   return out;
 };
-const onSpecEvent=d=>{
-  if(!d||!Array.isArray(d.bands))return;
+const onSpecEvent=(d,scaled,shared)=>{
+  if(!d||!Array.isArray(d.bands)||!specSubs.size)return;
   const now=Date.now();
-  const bl=d.bands.length,bands=new Array(bl);
-  for(let i=0;i<bl;i++)bands[i]=d.bands[i]*0.001;
-  let wave=[];
-  if(Array.isArray(d.wave)&&d.wave.length){
-    const wl=d.wave.length;
-    wave=new Array(wl);
-    for(let i=0;i<wl;i++)wave[i]=d.wave[i]*0.001;
+  const bl=d.bands.length;
+  const rawWave=Array.isArray(d.wave)&&d.wave.length?d.wave:[];
+  const bands=shared?d.bands.map(v=>v*0.001):d.bands;
+  const wave=shared?rawWave.map(v=>v*0.001):rawWave;
+  if(!scaled&&!shared){
+    for(let i=0;i<bl;i++)bands[i]*=0.001;
+    for(let i=0;i<wave.length;i++)wave[i]*=0.001;
   }
-  for(const s of [...specSubs]){
-    if(!specSubs.has(s)||bl<s.bands||(!d.silent&&now+2<s.due))continue;
+  const single=specSubs.size===1;
+  const deliver=s=>{
+    if(bl<s.bands||(!d.silent&&now+2<s.due))return;
     const gap=1000/s.fps;
     s.due=d.silent?0:(s.due+gap<=now?now+gap:s.due+gap);
     try{
-      const result=s.fn({...d,bands:downBands(bands,s.bands),wave:s.wave?wave.slice():[]});
+      let payload;
+      if(single&&bl===s.bands&&!shared){
+        if(!s.wave&&wave.length)d.wave=[];
+        else if(!Array.isArray(d.wave))d.wave=wave;
+        payload=d;
+      }else{
+        payload={...d,bands:single&&bl===s.bands?bands:downBands(bands,s.bands),wave:s.wave?(single?wave:wave.slice()):[]};
+      }
+      const result=s.fn(payload);
       if(result?.then)Promise.resolve(result).catch(n.fail);
     }catch(e){n.fail(e);}
+  };
+  if(single){
+    deliver(specSubs.values().next().value);
+  }else{
+    for(const s of [...specSubs]){
+      if(specSubs.has(s))deliver(s);
+    }
   }
 };
-if(api12)listen('spectrum.detail',onSpecEvent);
+if(api12)registerSpectrum(onSpecEvent);
 function syncSpec(){
   let bands=8,fps=1,wave=false;
   for(const s of specSubs){bands=Math.max(bands,s.bands);fps=Math.max(fps,s.fps);wave||=s.wave;}

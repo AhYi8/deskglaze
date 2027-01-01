@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use crate::live::{Fed, Feed};
@@ -83,14 +83,27 @@ const UI: usize = 3;
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
 fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
+fn write_quoted(o: &mut String, s: &str) {
+    o.push('"');
+    if s.bytes().all(|b| b >= 32 && b != b'"' && b != b'\\') {
+        o.push_str(s);
+    } else {
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                c if (c as u32) < 32 => { use std::fmt::Write as _; let _ = write!(o, "\\u{:04x}", c as u32); }
+                c => o.push(c),
+            }
+        }
+    }
+    o.push('"');
+}
 /// JSON 字符串，带引号
 fn quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c { '"' => o += "\\\"", '\\' => o += "\\\\", '\n' => o += "\\n", c if (c as u32) < 32 => o += &format!("\\u{:04x}", c as u32), c => o.push(c) }
-    }
-    o.push('"');
+    write_quoted(&mut o, s);
     o
 }
 /// 只能是插件文件夹里的文件名：不含路径，也不是 NUL、COM1 这类设备名
@@ -571,6 +584,109 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
     format!("[{}]", items.join(","))
 }
 
+/// 直连渲染管道专用零拷贝有界队列：只传递已格式化的 `{"t":"layer",...}\n` 单行，跳过 Feed::sort 扫描与二次拷贝。
+/// 满载时按图层合并非删除增量补丁并保护删除屏障不被淘汰。
+struct DirectEntry {
+    name: String,
+    is_delete: bool,
+    line: String,
+}
+fn merge_layer_line(old: &str, new: &str) -> Option<String> {
+    // 直连只接受以 {"t":"layer", 开头的行。不能用 JSON Map 重排外层字段。
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Patch {
+        t: String, id: String, name: String,
+        v: serde_json::Map<String, serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mx: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        my: Option<f32>,
+    }
+    let mut a: Patch = serde_json::from_str(old).ok()?;
+    let mut b: Patch = serde_json::from_str(new).ok()?;
+    if a.t != "layer" || b.t != a.t || b.id != a.id || b.name != a.name { return None; }
+    // 与 Put::join 一致，只有移动补丁能替换（或清除）旧的鼠标采样。
+    b.v.retain(|k, v| match k.as_str() {
+        "x" | "y" | "w" | "h" | "opacity" | "rotate" | "scale" =>
+            v.as_f64().map(|n| n as f32).or_else(|| v.as_str()?.parse::<f32>().ok()).is_some_and(f32::is_finite),
+        "hit" | "level" | "draw" => !v.is_null(),
+        _ => true,
+    });
+    if b.v.contains_key("x") || b.v.contains_key("y") {
+        (a.mx, a.my) = (b.mx, b.my);
+    }
+    a.v.extend(b.v);
+    let mut out = serde_json::to_string(&a).ok()?;
+    out.push('\n');
+    Some(out)
+}
+struct DirectPipe {
+    q: Mutex<(VecDeque<DirectEntry>, usize, bool)>,
+    bell: Condvar,
+}
+impl DirectPipe {
+    const MAX_LINES: usize = 128;
+    const MAX_BYTES: usize = 4 << 20;
+    const MAX_DELETE_EXTRA: usize = 64;
+    fn new() -> Self { Self { q: Mutex::new((VecDeque::new(), 0, false)), bell: Condvar::new() } }
+    fn send_owned(&self, name: &str, line: String, is_delete: bool) -> Fed {
+        let mut q = self.q.lock().unwrap();
+        if q.2 { return Fed::Shut; }
+        let over = !q.0.is_empty() && (q.0.len() >= Self::MAX_LINES || q.1 + line.len() > Self::MAX_BYTES);
+        if is_delete {
+            // 若同图层最近一条已入队消息本身就是删除屏障，直接去重，不占额外槽位
+            if q.0.iter().rev().find(|e| e.name == name).is_some_and(|e| e.is_delete) {
+                return Fed::Over;
+            }
+            if over && q.0.len() >= Self::MAX_LINES + Self::MAX_DELETE_EXTRA {
+                // 仅淘汰最旧的非删除消息，绝不丢弃已有删除屏障
+                let Some(idx) = q.0.iter().position(|e| !e.is_delete) else { return Fed::Full };
+                if let Some(old) = q.0.remove(idx) { q.1 = q.1.saturating_sub(old.line.len()); }
+            }
+        } else if over {
+            // 满载时按图层合并至最近的非删除补丁（不跨越同图层删除屏障），避免静默丢状态
+            let cur_bytes = q.1;
+            if let Some(old) = q.0.iter_mut().rev().find(|e| e.name == name) {
+                if !old.is_delete {
+                    if let Some(merged) = merge_layer_line(&old.line, &line) {
+                        let old_len = old.line.len();
+                        let new_len = merged.len();
+                        let next_bytes = cur_bytes.saturating_sub(old_len) + new_len;
+                        if next_bytes <= Self::MAX_BYTES || old_len >= new_len {
+                            old.line = merged;
+                            q.1 = next_bytes;
+                            self.bell.notify_one();
+                            return Fed::Over;
+                        }
+                    }
+                }
+            }
+            return Fed::Full;
+        }
+        q.1 += line.len();
+        q.0.push_back(DirectEntry { name: name.to_owned(), is_delete, line });
+        self.bell.notify_one();
+        Fed::New
+    }
+    fn pull(&self) -> Option<String> {
+        let mut q = self.q.lock().unwrap();
+        loop {
+            if let Some(e) = q.0.pop_front() {
+                q.1 -= e.line.len();
+                return Some(e.line);
+            }
+            if q.2 { return None; }
+            q = self.bell.wait(q).unwrap();
+        }
+    }
+    fn shut(&self, drop_pending: bool) {
+        let mut q = self.q.lock().unwrap();
+        q.2 = true;
+        if drop_pending { q.0.clear(); q.1 = 0; }
+        self.bell.notify_all();
+    }
+}
+
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
@@ -579,7 +695,7 @@ struct Shared {
     grant:Option<crate::plugin::folder::Grant>, last_pick:Option<Instant>,
     web: Option<std::process::Child>,
     slow: u8, elapsed: u64,
-    id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
+    id: String, quoted_id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
     says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
@@ -587,6 +703,8 @@ struct Shared {
     bridge: bool, peer_depth: u8, sent: usize,
     motion: Option<(f32, f32)>,
     renderer: Option<crate::layer::Renderer>,
+    /// 宿主→渲染进程直连图层写队列（仅在主程序完成首帧握手后开启，绕开主进程管道中转）
+    direct: Option<Arc<DirectPipe>>,
     /// 等着写盘的数据和最晚什么时候写；磁盘上现在那份的摘要
     store: Option<String>, save_at: Option<Instant>, saved: Option<u64>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
@@ -613,7 +731,18 @@ impl Shared {
 
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
     /// 这一轮说得太多时不收，返回收没收下
-    fn say(&mut self, t: &str, rest: &str) -> bool { let ok = self.says.len() < SAYS; if ok { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } ok }
+    fn say(&mut self, t: &str, rest: &str) -> bool {
+        if self.says.len() >= SAYS { return false; }
+        let mut line = String::with_capacity(16 + t.len() + self.id.len() + rest.len());
+        line.push_str("{\"t\":\"");
+        line.push_str(t);
+        line.push_str("\",\"id\":");
+        if self.quoted_id.is_empty() { write_quoted(&mut line, &self.id); } else { line.push_str(&self.quoted_id); }
+        line.push_str(rest);
+        line.push('}');
+        self.says.push(line);
+        true
+    }
     /// 把存的数据写下去。和磁盘上的一样就不写；last 是插件正在退出，这时数据文件已被删掉（卸载了）就不再写回来
     fn save(&mut self, last: bool) {
         self.save_at = None;
@@ -630,6 +759,94 @@ impl Shared {
 }
 type Share = Rc<RefCell<Shared>>;
 fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); s.hash(&mut h); h.finish() }
+
+/// 严格按 `spectrum_message` 的 ASCII JSON 格式扫描并直接构建预乘 0.001 的 QuickJS Object（零中间 Vec 分配）。
+/// 任意不匹配格式返回 Ok(None) 回退 QuickJS JSON.parse；JS 分配/OOM 错误原样返回 Err 交由 turn() 清理异常。
+fn parse_and_build_spectrum_js<'js>(c: &Ctx<'js>, s: &str) -> rquickjs::Result<Option<Object<'js>>> {
+    let mut b = s.as_bytes();
+    fn eat<'a>(b: &mut &'a [u8], pat: &[u8]) -> bool {
+        if b.starts_with(pat) { *b = &b[pat.len()..]; true } else { false }
+    }
+    fn read_u64(b: &mut &[u8]) -> Option<u64> {
+        let mut i = 0;
+        let mut v = 0u64;
+        while i < b.len() && b[i].is_ascii_digit() {
+            v = v.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
+            i += 1;
+        }
+        if i == 0 { return None; }
+        *b = &b[i..];
+        Some(v)
+    }
+    fn read_scaled_js_array<'js>(c: &Ctx<'js>, b: &mut &[u8], limit: usize) -> rquickjs::Result<Option<Array<'js>>> {
+        if !eat(b, b"[") { return Ok(None); }
+        let arr = Array::new(c.clone())?;
+        if eat(b, b"]") { return Ok(Some(arr)); }
+        let mut idx = 0usize;
+        loop {
+            if idx >= limit { return Ok(None); }
+            let neg = eat(b, b"-");
+            let mut i = 0;
+            let mut v = 0i64;
+            while i < b.len() && b[i].is_ascii_digit() {
+                let Some(next) = v.checked_mul(10).and_then(|x| x.checked_add((b[i] - b'0') as i64)) else { return Ok(None); };
+                v = next;
+                i += 1;
+            }
+            if i == 0 { return Ok(None); }
+            *b = &b[i..];
+            if neg { v = -v; }
+            arr.set(idx, v as f64 * 0.001)?;
+            idx += 1;
+            if eat(b, b",") { continue; }
+            if eat(b, b"]") { return Ok(Some(arr)); }
+            return Ok(None);
+        }
+    }
+    fn read_f64(b: &mut &[u8]) -> Option<f64> {
+        let mut i = 0;
+        if i < b.len() && b[i] == b'-' { i += 1; }
+        let start_int = i;
+        while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+        if i == start_int { return None; }
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let start_frac = i;
+            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            if i == start_frac { return None; }
+        }
+        let v = std::str::from_utf8(&b[..i]).ok()?.parse::<f64>().ok()?;
+        *b = &b[i..];
+        Some(v)
+    }
+    if !eat(&mut b, br#"{"seq":"#) { return Ok(None); }
+    let Some(seq) = read_u64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","bands":"#) { return Ok(None); }
+    let Some(bands) = read_scaled_js_array(c, &mut b, 512)? else { return Ok(None); };
+    if !eat(&mut b, br#","wave":"#) { return Ok(None); }
+    let Some(wave) = read_scaled_js_array(c, &mut b, 512)? else { return Ok(None); };
+    if !eat(&mut b, br#","bass":"#) { return Ok(None); }
+    let Some(bass) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","mid":"#) { return Ok(None); }
+    let Some(mid) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","high":"#) { return Ok(None); }
+    let Some(high) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","peak":"#) { return Ok(None); }
+    let Some(peak) = read_f64(&mut b) else { return Ok(None); };
+    if !eat(&mut b, br#","silent":"#) { return Ok(None); }
+    let silent = if eat(&mut b, b"true}") { true } else if eat(&mut b, b"false}") { false } else { return Ok(None); };
+    if !b.is_empty() { return Ok(None); }
+    let o = Object::new(c.clone())?;
+    if seq <= i32::MAX as u64 { o.set("seq", seq as i32)?; } else { o.set("seq", seq as f64)?; }
+    o.set("bands", bands)?;
+    o.set("wave", wave)?;
+    o.set("bass", bass)?;
+    o.set("mid", mid)?;
+    o.set("high", high)?;
+    o.set("peak", peak)?;
+    o.set("silent", silent)?;
+    Ok(Some(o))
+}
 
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
 struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, /** 这一轮开始时线程用掉的 CPU 时间 */ cpu: Rc<Cell<u64>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
@@ -746,6 +963,18 @@ impl Plug {
             let Some(data)=platform::dropped(&mut self.s.borrow_mut(),data) else {return};
             self.turn(|c,p|p.event.clone().restore(c)?.call((name,data)));
             return;
+        }
+        if name == "spectrum.detail" && self.s.borrow().platform.is_some() && data.starts_with(r#"{"seq":"#) {
+            let mut miss = false;
+            self.turn(|c, p| match parse_and_build_spectrum_js(c, data)? {
+                Some(obj) => {
+                    let r: rquickjs::Value = p.event.clone().restore(c)?.call((name, "", obj, true))?;
+                    if r.as_bool() == Some(false) { miss = true; }
+                    Ok(())
+                }
+                None => { miss = true; Ok(()) }
+            });
+            if !miss || self.full.get() { return; }
         }
         if name == "window" && !self.s.borrow().may("window") { return; }
         // 换了搜索词，结果碰巧一样也要再发一次：主程序靠它知道列表已经是新的
@@ -896,20 +1125,69 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         let mut q = q.borrow_mut();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
-        let short = cut(&name, 40);
+        let short: std::borrow::Cow<'_, str> = if name.len() <= 40 || name.chars().nth(40).is_none() {
+            std::borrow::Cow::Borrowed(&name)
+        } else {
+            std::borrow::Cow::Owned(cut(&name, 40))
+        };
         // 主程序收不到的，也不告诉别的插件
         let motion = q.motion;
         if let Some(renderer) = &mut q.renderer {
             // 和旧协议用同样的长度、路径、坐标与指令校验。draw 永远不进主进程的管道。
-            let msg = format!("{{\"t\":\"layer\",\"name\":{},\"v\":{v}}}", quote(&short));
+            let mut msg = String::with_capacity(28 + short.len() + v.len());
+            msg.push_str("{\"t\":\"layer\",\"name\":");
+            write_quoted(&mut msg, &short);
+            msg.push_str(",\"v\":");
+            msg.push_str(&v);
+            msg.push('}');
             if let Some(crate::live::Msg { what: crate::live::What::Layer(mut patch), .. }) = crate::live::parse(&msg) {
                 patch.motion = motion;
                 renderer.submit(patch);
             }
             return Ok(());
         }
-        let source = q.motion.map(|(x, y)| format!(",\"mx\":{x},\"my\":{y}")).unwrap_or_default();
-        if !q.say("layer", &format!(",\"name\":{},\"v\":{v}{source}", quote(&short))) || q.bridge { return Ok(()); }
+        if q.says.len() >= SAYS { return Ok(()); }
+        let mut line = String::with_capacity(49 + q.id.len() + short.len() + v.len());
+        line.push_str("{\"t\":\"layer\",\"id\":");
+        if q.quoted_id.is_empty() { write_quoted(&mut line, &q.id); } else { line.push_str(&q.quoted_id); }
+        line.push_str(",\"name\":");
+        write_quoted(&mut line, &short);
+        line.push_str(",\"v\":");
+        line.push_str(&v);
+        if let Some((x, y)) = motion {
+            use std::fmt::Write as _;
+            let _ = write!(line, ",\"mx\":{x},\"my\":{y}");
+        }
+        line.push('}');
+        let is_delete = !v.trim_start().starts_with('{');
+        if let Some(df) = q.direct.as_ref().filter(|_| q.bridge) {
+            line.push('\n');
+            match df.send_owned(&short, line, is_delete) {
+                Fed::New | Fed::Over => return Ok(()),
+                Fed::Full => return Err(oops(&c, "layer queue full")),
+                Fed::Shut => {
+                    // 直连管道已关闭：回退至主管道而非丢弃触发帧
+                    q.direct = None;
+                    let mut fallback = String::with_capacity(49 + q.id.len() + short.len() + v.len());
+                    fallback.push_str("{\"t\":\"layer\",\"id\":");
+                    if q.quoted_id.is_empty() { write_quoted(&mut fallback, &q.id); } else { fallback.push_str(&q.quoted_id); }
+                    fallback.push_str(",\"name\":");
+                    write_quoted(&mut fallback, &short);
+                    fallback.push_str(",\"v\":");
+                    fallback.push_str(&v);
+                    if let Some((x, y)) = motion {
+                        use std::fmt::Write as _;
+                        let _ = write!(fallback, ",\"mx\":{x},\"my\":{y}");
+                    }
+                    fallback.push('}');
+                    q.says.push(fallback);
+                    return Ok(());
+                }
+            }
+        }
+        q.says.push(line);
+        if q.bridge { return Ok(()); }
+        let short = short.into_owned();
         let mut moved = false;
         {
             let mut map = q.peer_layers.borrow_mut();
@@ -1238,7 +1516,12 @@ impl Door {
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct HostLine<'a> {
-    t: String, id: String, name: String, dir: String, file: String,
+    #[serde(borrow)] t: std::borrow::Cow<'a, str>,
+    #[serde(borrow)] id: std::borrow::Cow<'a, str>,
+    #[serde(borrow)] name: std::borrow::Cow<'a, str>,
+    #[serde(borrow)] dir: std::borrow::Cow<'a, str>,
+    #[serde(borrow)] file: std::borrow::Cow<'a, str>,
+    pipe: Option<usize>,
     perms: Vec<String>, rev: u32, level: u32, quiet: bool, bridge: bool,
     #[serde(borrow)]
     data: Option<&'a serde_json::value::RawValue>,
@@ -1266,9 +1549,10 @@ fn move_point(data: &str) -> Option<(f32, f32)> {
     (p.r#type == "move").then_some((p.x, p.y))
 }
 
-struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
+struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant>, direct: Option<(String, Arc<DirectPipe>)> }
 impl Drop for Host {
     fn drop(&mut self) {
+        if let Some((_, df)) = self.direct.take() { df.shut(false); }
         unsafe {
             if self.hr != 0 { let _ = CloseHandle(HANDLE(self.hr as _)); }
         }
@@ -1281,11 +1565,14 @@ impl Host {
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
+        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None, direct: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
         if let Some(p)=self.at(id).filter(|p|p.strikes<STRIKES) {p.event("unload","{}");}
+        if self.direct.as_ref().is_some_and(|(oid, _)| oid == id) {
+            if let Some((_, df)) = self.direct.take() { df.shut(false); }
+        }
         self.list.retain(|p| p.s.borrow().id != id);
         if self.peer_layers.borrow_mut().remove(id).is_some() {
             let mut d = self.peers_dirty.borrow_mut();
@@ -1305,16 +1592,21 @@ impl Host {
         }
         let Ok(msg) = serde_json::from_str::<HostLine<'_>>(l) else { return };
         let Some(data) = msg.body() else { return };
-        let HostLine { t, id, name, dir, file, perms, rev, level, quiet, bridge, layout, .. } = msg;
-        match t.as_str() {
+        let HostLine { t, id, name, dir, file, perms, rev, level, quiet, bridge, layout, pipe, .. } = msg;
+        let (id, name, file, dir, data) = (&*id, &*name, &*file, &*dir, &*data);
+        match t.as_ref() {
             "load" => {
-                self.unload(&id);
+                self.unload(id);
                 self.gen += 1;
-                let platform=(level>=11).then(||Box::new(platform::State::new(&id,self.gen,self.tx.clone(),quiet)));
-                let layout = layout.filter(|_| bridge).and_then(|v| serde_json::from_str(v.get()).ok());
+                let platform=(level>=11).then(||Box::new(platform::State::new(id,self.gen,self.tx.clone(),quiet)));
+                let layout = if bridge {
+                    layout.and_then(|r| serde_json::from_str::<crate::layer::Layout>(r.get()).ok())
+                } else {
+                    None
+                };
                 let mut renderer = layout.and_then(|layout| {
                     let (tx,gen) = (self.tx.clone(), self.gen);
-                    crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
+                    crate::layer::Renderer::new(id.into(), dir.into(), level >= 8,
                         level >= 11 && perms.iter().any(|p| p == "files"), layout, false,
                         move |out| {
                             if let crate::layer::Output::Pixels(frame) = out {
@@ -1327,36 +1619,69 @@ impl Host {
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
                 }
-                let s = Shared { renderer,platform,bridge,id: id.clone(), dir: dir.into(), data: data.as_ref().into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
-                match Plug::new(l, &file, s, self.gen) {
+                let direct = self.direct.as_ref().filter(|(oid, _)| oid == id).map(|(_, df)| df.clone());
+                let s = Shared { renderer,platform,bridge,direct,id: id.into(), quoted_id: quote(id), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                match Plug::new(l, file, s, self.gen) {
                     Ok(p) => self.list.push(p),
-                    Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
+                    Err(e) => { self.unload(id); let mut s = Shared { id: id.into(), ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
                 }
             }
-            "unload" => self.unload(&id),
-            "reset" => if let Some(p) = self.at(&id) { p.s.borrow_mut().rev = rev; },
+            "direct" => {
+                if let Some(pipe) = pipe.filter(|&h| h != 0 && h != usize::MAX) {
+                    use std::os::windows::io::FromRawHandle;
+                    // 无条件接管原始句柄，确保任何早退分支都能正确关闭，防止句柄泄漏
+                    let mut w = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+                    if !id.is_empty() && self.direct.is_none() && self.at(id).is_some_and(|p| p.s.borrow().bridge) {
+                        let df = Arc::new(DirectPipe::new());
+                        let q = df.clone();
+                        let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                            while let Some(s) = q.pull() {
+                                if w.write_all(s.as_bytes()).is_err() {
+                                    q.shut(true);
+                                    break;
+                                }
+                            }
+                        }).is_ok();
+                        if ok {
+                            self.direct = Some((id.into(), df.clone()));
+                            if let Some(p) = self.at(id) {
+                                let mut s = p.s.borrow_mut();
+                                s.direct = Some(df);
+                                // 排在切换前所有 layer 行之后发回确认，由主进程转为 direct_go 屏障
+                                let mut ack = String::with_capacity(24 + s.id.len());
+                                ack.push_str(r#"{"t":"direct_ack","id":"#);
+                                if s.quoted_id.is_empty() { write_quoted(&mut ack, &s.id); } else { ack.push_str(&s.quoted_id); }
+                                ack.push('}');
+                                s.says.push(ack);
+                            }
+                        }
+                    }
+                }
+            }
+            "unload" => self.unload(id),
+            "reset" => if let Some(p) = self.at(id) { p.s.borrow_mut().rev = rev; },
             "event" if name == "@layers" => {
-                let Ok(list) = serde_json::from_str::<Vec<PeerLayer>>(&data) else { return };
+                let Ok(list) = serde_json::from_str::<Vec<PeerLayer>>(data) else { return };
                 for p in &self.list {
-                    if let Some(r) = p.s.borrow().renderer.as_ref() { r.peer(&id, &list); }
+                    if let Some(r) = p.s.borrow().renderer.as_ref() { r.peer(id, &list); }
                 }
                 let mut map = self.peer_layers.borrow_mut();
-                if list.is_empty() { map.remove(&id); } else { map.insert(id.clone(), list); }
+                if list.is_empty() { map.remove(id); } else { map.insert(id.into(), list); }
                 let mut dirty = self.peers_dirty.borrow_mut();
-                if !dirty.contains(&id) { dirty.push(id); }
+                if !dirty.iter().any(|x| x == id) { dirty.push(id.into()); }
             }
             "event" if name.starts_with('@') && name != "@reply" => {
-                if let Some(p) = self.at(&id) {
-                    if let Some(r) = p.s.borrow_mut().renderer.as_mut() { r.command(&name, &data); }
+                if let Some(p) = self.at(id) {
+                    if let Some(r) = p.s.borrow_mut().renderer.as_mut() { r.command(name, data); }
                 }
             }
-            "event" => if let Some(p) = self.at(&id) {
+            "event" => if let Some(p) = self.at(id) {
                 {
                     let mut s = p.s.borrow_mut();
-                    if name == "layer" { s.motion = move_point(&data); }
-                    s.peer_depth = match name.as_str() { "peer" => 1, "@reply" => 2, _ => 0 };
+                    if name == "layer" { s.motion = move_point(data); }
+                    s.peer_depth = match name { "peer" => 1, "@reply" => 2, _ => 0 };
                 }
-                p.event(if name == "@reply" { "peer" } else { &name }, &data);
+                p.event(if name == "@reply" { "peer" } else { name }, data);
                 let mut s = p.s.borrow_mut();
                 s.motion = None;
                 s.peer_depth = 0;
@@ -1507,19 +1832,22 @@ fn run_host() {
             b.clear();
             if !i.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { break; }
             // 盖掉旧的那条时，它的通知已经在路上了
-            if feed.wait(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim()) == Fed::New && tx.send(Msg::Line).is_err() { return; }
+            let text = match std::str::from_utf8(&b) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(&b),
+            };
+            if feed.wait(text.trim_start_matches('\u{feff}').trim()) == Fed::New && tx.send(Msg::Line).is_err() { return; }
         }
         let _ = tx.send(Msg::End);
     });
     h.out.push("{\"t\":\"ready\"}".into());
+    let mut out_buf = String::new();
     loop {
         if !h.out.is_empty() {
-            let mut lines = h.out.drain(..);
-            let mut s = lines.next().unwrap();
-            s.push('\n');
-            for line in lines { s.push_str(&line); s.push('\n'); }
+            out_buf.clear();
+            for l in h.out.drain(..) { out_buf.push_str(&l); out_buf.push('\n'); }
             let mut o = std::io::stdout().lock();
-            if o.write_all(s.as_bytes()).and_then(|_| o.flush()).is_err() { return; }
+            if o.write_all(out_buf.as_bytes()).and_then(|_| o.flush()).is_err() { return; }
         }
         if !h.step(&rx, Duration::from_secs(3600)) { return; }
     }
@@ -1683,6 +2011,84 @@ mod tests {
         assert!(v.contains("first callback") && v.contains("0.2,-0.5,false"),"{v}");
         let v=t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"bands":[0,0,0,0,0,0,0,0],"wave":[0],"silent":true}}"#);
         assert!(v.contains("0,0,true"),"{v}");
+    }
+    #[test]
+    fn ordinary_spectrum_detail_listener_keeps_raw_units() {
+        let mut t = T::new("raw-spectrum");
+        let _ = t.v12(r#"
+            desk.on('spectrum.detail', d => desk.sub('raw:' + d.bands[0] + ':' + d.wave[0]));
+        "#, &["spectrum", "waveform"]);
+        let v = t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"seq":1,"bands":[200,0],"wave":[-500],"bass":0,"mid":0,"high":0,"peak":0,"silent":false}}"#);
+        assert!(v.contains("raw:200:-500"), "{v}");
+    }
+    #[test]
+    fn spectrum_raw_subscription_added_in_callback_starts_with_next_frame() {
+        let mut t = T::new("spectrum-add-listener");
+        let _ = t.v12(r#"
+            let added = false;
+            desk.on('spectrum', {bands:8}, d => {
+                if (!added) {
+                    added = true;
+                    desk.on('spectrum.detail', raw => desk.sub('raw:' + raw.seq + ':' + raw.bands[0] + ':' + raw.wave[0]));
+                }
+                desk.bar({text:'scaled:' + d.seq + ':' + d.bands[0] + ':' + d.wave.length});
+                d.bands[0] = 99;
+            });
+        "#, &["spectrum", "waveform"]);
+        let frame = r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"seq":1,"bands":[500,0,0,0,0,0,0,0],"wave":[-250],"bass":0,"mid":0,"high":0,"peak":0,"silent":true}}"#;
+        let first = t.send(frame);
+        assert!(first.contains("scaled:1:0.5:0") && !first.contains("raw:"), "{first}");
+        let next = t.send(&frame.replace(r#""seq":1"#, r#""seq":2"#));
+        assert!(next.contains("scaled:2:0.5:0") && next.contains("raw:2:500:-250"), "{next}");
+    }
+
+    #[test]
+    fn merged_layer_motion_follows_the_last_position_update() {
+        let layer = |patch: &str, motion: &str| format!(
+            r#"{{"t":"layer","id":"a","name":"p","v":{patch}{motion}}}"#
+        );
+        let first = layer(r#"{"x":1,"y":2}"#, r#","mx":8,"my":9"#);
+        let visual = layer(r#"{"draw":["circle 1 2 3 fg"]}"#, r#","mx":3,"my":4"#);
+        let stationary = merge_layer_line(&first, &visual).unwrap();
+        let parse = |s: &str| match crate::live::parse(s).unwrap().what {
+            crate::live::What::Layer(p) => p,
+            _ => unreachable!(),
+        };
+        assert_eq!(parse(&stationary).motion, Some((8., 9.)));
+        let moved = merge_layer_line(&stationary, &layer(r#"{"x":5}"#, "")).unwrap();
+        let p = parse(&moved);
+        assert_eq!((p.x, p.y, p.motion), (Some(5.), Some(2.), None));
+        assert!(p.draw.is_some());
+        let drag = merge_layer_line(&moved, &layer(r#"{"y":8}"#, r#","mx":10,"my":11"#)).unwrap();
+        assert_eq!(parse(&drag).motion, Some((10., 11.)));
+        assert!(merge_layer_line(&drag, &layer("null", "")).is_none());
+    }
+
+    #[test]
+    fn direct_pipe_preserves_deletes_and_merges_patches_when_full() {
+        let dp = DirectPipe::new();
+        // 先压入 p 的删除屏障，再压入 170 条 q 的重复删除，p 的删除不得被淘汰
+        assert_eq!(dp.send_owned("p", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":null}\n".into(), true), Fed::New);
+        for _ in 0..170 {
+            let r = dp.send_owned("q", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"q\",\"v\":null}\n".into(), true);
+            assert!(matches!(r, Fed::New | Fed::Over));
+        }
+        let mut drained = Vec::new();
+        while let Some(s) = dp.q.lock().unwrap().0.pop_front() { drained.push(s.line); }
+        assert!(drained.iter().any(|s| s.contains("\"name\":\"p\",\"v\":null")));
+        assert!(drained.iter().any(|s| s.contains("\"name\":\"q\",\"v\":null")));
+        // 满载时非删除增量补丁按图层合并，保留 x 与 y，不静默丢弃
+        let dp2 = DirectPipe::new();
+        for i in 0..DirectPipe::MAX_LINES {
+            let nm = format!("l{i}");
+            let line = format!("{{\"t\":\"layer\",\"id\":\"a\",\"name\":\"{nm}\",\"v\":{{\"x\":{i}}}}}\n");
+            assert_eq!(dp2.send_owned(&nm, line, false), Fed::New);
+        }
+        assert_eq!(dp2.send_owned("l0", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"l0\",\"v\":{\"y\":99}}\n".into(), false), Fed::Over);
+        let first = dp2.q.lock().unwrap().0.front().unwrap().line.clone();
+        assert!(first.starts_with(r#"{"t":"layer","#) && first.ends_with('\n'), "{first}");
+        let crate::live::What::Layer(patch) = crate::live::parse(&first).unwrap().what else { panic!("{first}") };
+        assert_eq!((patch.x, patch.y), (Some(0.), Some(99.)));
     }
     #[test]
     fn api11_storage_animation_and_schedule() {
@@ -2316,5 +2722,172 @@ mod tests {
         assert!(t.h.peers_at.is_none() && t.h.due().is_none());
         t.act("c", "off");
         assert!(!t.h.at("c").unwrap().s.borrow().want_peers && t.h.at("b").unwrap().s.borrow().want_peers);
+    }
+    #[test]
+    #[ignore = "性能基准：对比旧 QuickJS sort 运行时与新 serde_json RawValue 零拷贝解析"]
+    fn envelope_parse_bench() {
+        use serde_json::value::RawValue;
+        use std::borrow::Cow;
+        let bands: Vec<u16> = (0..64).map(|i| ((i * 17) % 1000) as u16).collect();
+        let wave: Vec<i16> = (0..128).map(|i| ((i * 31) % 2000) as i16 - 1000).collect();
+        let msg = serde_json::json!({
+            "t": "event",
+            "id": "audio-visualizer",
+            "name": "spectrum.detail",
+            "data": { "seq": 1234, "bands": bands, "wave": wave, "bass": 0.42, "mid": 0.31, "high": 0.18, "peak": 0.77, "silent": false }
+        }).to_string();
+        let n = 5000usize;
+        // 测量单个额外 QuickJS Runtime+Context 的内存开销
+        let mem_now = || -> (u64, u64) {
+            use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+            use windows::Win32::System::Threading::GetCurrentProcess;
+            let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+            m.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, m.cb); }
+            (m.PrivateWorkingSetSize as u64, m.PrivateUsage as u64)
+        };
+        let (pws0, priv0) = mem_now();
+        let rt = Runtime::new().unwrap();
+        let sort = Context::full(&rt).unwrap();
+        let (pws1, priv1) = mem_now();
+        let old_t0 = Instant::now();
+        let mut old_sum = 0usize;
+        for _ in 0..n {
+            let got = sort.with(|c| -> rquickjs::Result<String> {
+                let o: Object = c.json_parse(msg.as_str())?.get()?;
+                let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
+                let v: Value = o.get("data")?;
+                let data = if v.is_object() || v.is_bool() || v.is_number() {
+                    c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default()
+                } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
+                let _ = (s("t")?, s("id")?, s("name")?);
+                Ok(data)
+            }).unwrap();
+            old_sum = old_sum.wrapping_add(got.len());
+        }
+        let old_us = old_t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        drop(sort);
+        drop(rt);
+        #[derive(serde::Deserialize)]
+        #[serde(bound(deserialize = "'de: 'a"))]
+        struct Env<'a> {
+            #[serde(default, borrow)] t: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] id: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] name: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] data: Option<&'a RawValue>,
+        }
+        let new_t0 = Instant::now();
+        let mut new_sum = 0usize;
+        for _ in 0..n {
+            let env: Env = serde_json::from_str(&msg).unwrap();
+            let raw = env.data.map(RawValue::get).unwrap_or("");
+            let _ = (env.t.as_deref(), env.id.as_deref(), env.name.as_deref());
+            new_sum = new_sum.wrapping_add(raw.len());
+        }
+        let new_us = new_t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("JSHOST_ENVELOPE n={n} bytes={} old_qjs_us={old_us:.2} new_serde_us={new_us:.2} speedup={:.2}x extra_qjs_pws_kb={} extra_qjs_priv_kb={} sink=({old_sum},{new_sum})",
+            msg.len(), old_us / new_us, (pws1.saturating_sub(pws0)) / 1024, (priv1.saturating_sub(priv0)) / 1024);
+    }
+    #[test]
+    fn spectrum_fast_path_matches_json_parse() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let sample = r#"{"seq":123456,"bands":[0,50,1000],"wave":[-1000,0,500],"bass":0.420,"mid":0.310,"high":0.180,"peak":0.770,"silent":false}"#;
+        let empty_wave = r#"{"seq":42,"bands":[200,0],"wave":[],"bass":0.000,"mid":0.000,"high":0.000,"peak":0.000,"silent":true}"#;
+        ctx.with(|c| {
+            let a = parse_and_build_spectrum_js(&c, sample).unwrap().unwrap();
+            let b: Object = c.json_parse(sample).unwrap().get().unwrap();
+            assert_eq!(a.get::<_, i32>("seq").unwrap(), b.get::<_, i32>("seq").unwrap());
+            assert_eq!(a.get::<_, bool>("silent").unwrap(), false);
+            let ab: Array = a.get("bands").unwrap();
+            let bb: Array = b.get("bands").unwrap();
+            assert_eq!(ab.len(), bb.len());
+            for i in 0..ab.len() {
+                assert_eq!(ab.get::<f64>(i).unwrap(), bb.get::<f64>(i).unwrap() * 0.001);
+            }
+            let aw: Array = a.get("wave").unwrap();
+            let bw: Array = b.get("wave").unwrap();
+            for i in 0..aw.len() {
+                assert_eq!(aw.get::<f64>(i).unwrap(), bw.get::<f64>(i).unwrap() * 0.001);
+            }
+            assert_eq!(a.get::<_, f64>("bass").unwrap(), 0.42);
+            let e = parse_and_build_spectrum_js(&c, empty_wave).unwrap().unwrap();
+            assert_eq!(e.get::<_, Array>("wave").unwrap().len(), 0);
+            assert_eq!(e.get::<_, bool>("silent").unwrap(), true);
+            assert!(parse_and_build_spectrum_js(&c, r#"{"bands":[1]}"#).unwrap().is_none());
+            assert!(parse_and_build_spectrum_js(&c, r#"{"seq":1,"bands":[1],"wave":[],"bass":0,"mid":0,"high":0,"peak":0,"silent":false} trailing"#).unwrap().is_none());
+        });
+    }
+    #[test]
+    #[ignore = "性能基准：对比 QuickJS GC 阈值与 spectrum.detail JSON.parse vs 原生 JS Object 构建"]
+    fn spectrum_dispatch_bench() {
+        let bands: Vec<String> = (0..256).map(|i| ((i * 17) % 1000).to_string()).collect();
+        let wave: Vec<String> = (0..128).map(|i| (((i * 31) % 2000) as i32 - 1000).to_string()).collect();
+        let msg = format!(
+            r#"{{"seq":1234,"bands":[{}],"wave":[{}],"bass":0.420,"mid":0.310,"high":0.180,"peak":0.770,"silent":false}}"#,
+            bands.join(","), wave.join(",")
+        );
+        let js_src = r#"
+            (function() {
+              const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+              const PAIR = Array.from({ length: 4096 }, (_, q) => B64[(q >> 6) & 63] + B64[q & 63]);
+              const cur = new Float32Array(256);
+              return {
+                parseAndRun(raw) {
+                  const d = JSON.parse(raw);
+                  const b = d.bands, w = d.wave;
+                  for (let i = 0; i < b.length; i++) b[i] *= 0.001;
+                  for (let i = 0; i < w.length; i++) w[i] *= 0.001;
+                  let s = 'bars m 6 66 1500 2 6 50 35 3 6 0.5 g(0,#FF2E97,#38D3F5) ';
+                  for (let i = 0; i < 96; i++) {
+                    const v = b[i] > 1 ? 1 : b[i] < 0 ? 0 : b[i];
+                    cur[i] += (v - cur[i]) * 0.25;
+                    s += PAIR[(cur[i] * 4095 + 0.5) | 0];
+                  }
+                  return s.length;
+                },
+                runObj(d) {
+                  const b = d.bands;
+                  let s = 'bars m 6 66 1500 2 6 50 35 3 6 0.5 g(0,#FF2E97,#38D3F5) ';
+                  for (let i = 0; i < 96; i++) {
+                    const v = b[i] > 1 ? 1 : b[i] < 0 ? 0 : b[i];
+                    cur[i] += (v - cur[i]) * 0.25;
+                    s += PAIR[(cur[i] * 4095 + 0.5) | 0];
+                  }
+                  return s.length;
+                }
+              };
+            })()
+        "#;
+        let run_case = |thresh: Option<usize>, native_obj: bool| -> (f64, usize) {
+            let full = Rc::new(Cell::new(false));
+            let rt = Runtime::new_with_alloc(Capped { used: 0, full }).unwrap();
+            if let Some(t) = thresh { rt.set_gc_threshold(t); }
+            let ctx = Context::full(&rt).unwrap();
+            let n = 3000usize;
+            let mut sink = 0usize;
+            let t0 = Instant::now();
+            ctx.with(|c| {
+                let api: Object = c.eval(js_src).unwrap();
+                let f_parse: Function = api.get("parseAndRun").unwrap();
+                let f_obj: Function = api.get("runObj").unwrap();
+                if native_obj {
+                    for _ in 0..n {
+                        let o = parse_and_build_spectrum_js(&c, &msg).unwrap().unwrap();
+                        sink += f_obj.call::<_, usize>((o,)).unwrap();
+                    }
+                } else {
+                    for _ in 0..n {
+                        sink += f_parse.call::<_, usize>((msg.as_str(),)).unwrap();
+                    }
+                }
+            });
+            (t0.elapsed().as_secs_f64() * 1e6 / n as f64, sink)
+        };
+        let (gc256, s0) = run_case(None, false);
+        let (gc2m, s1) = run_case(Some(2 << 20), false);
+        let (gc4m, s2) = run_case(Some(4 << 20), false);
+        let (obj2m, s3) = run_case(Some(2 << 20), true);
+        println!("SPEC_BENCH bytes={} default_gc_us={gc256:.2} gc2m_us={gc2m:.2} gc4m_us={gc4m:.2} native_obj_2m_us={obj2m:.2} sinks=({s0},{s1},{s2},{s3})", msg.len());
     }
 }

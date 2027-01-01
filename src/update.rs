@@ -595,7 +595,27 @@ pub(crate) fn read_in(p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     Ok(b)
 }
 pub(crate) fn crc32(b: &[u8]) -> u32 { !crc_on(!0, b) }
-fn crc_on(c: u32, b: &[u8]) -> u32 { b.iter().fold(c, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+fn crc_on(mut c: u32, b: &[u8]) -> u32 {
+    for &x in b {
+        c = CRC_TABLE[((c ^ x as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c
+}
 
 // 下面几个从文件一项一项地读，内容不整个进内存；规则和 members_in 一样
 
@@ -611,6 +631,10 @@ fn exact(f: &mut impl std::io::Read, n: usize) -> std::io::Result<Vec<u8>> {
 }
 /// 列出压缩包文件里的所有文件。内容不对时错误是 InvalidData，太多太大是 FileTooLarge
 pub(crate) fn list(f: &mut std::fs::File, max: usize, count: usize) -> std::io::Result<Vec<Member>> {
+    list_in(f, max, count, |b| String::from_utf8(b.to_vec()).ok())
+}
+/// 列出压缩包文件里的所有文件，允许自定义文件名解码（例如图标包的 GBK 文件名）
+pub(crate) fn list_in(f: &mut std::fs::File, max: usize, count: usize, text: impl Fn(&[u8]) -> Option<String>) -> std::io::Result<Vec<Member>> {
     use std::io::{Read, Seek, SeekFrom::Start};
     let big = || std::io::Error::from(std::io::ErrorKind::FileTooLarge);
     let len = f.metadata()?.len();
@@ -625,7 +649,7 @@ pub(crate) fn list(f: &mut std::fs::File, max: usize, count: usize) -> std::io::
     for _ in 0..n {
         let h = exact(&mut r, 46)?;
         if !h.starts_with(b"PK\x01\x02") { return Err(bad()); }
-        let name = String::from_utf8(exact(&mut r, le(&h, 28, 2))?).map_err(|_| bad())?;
+        let name = text(&exact(&mut r, le(&h, 28, 2))?).ok_or_else(bad)?;
         exact(&mut r, le(&h, 30, 2) + le(&h, 32, 2))?;
         let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(&name)).ok_or_else(bad)?;
         if name.ends_with(['/', '\\']) { continue; }
@@ -700,9 +724,11 @@ impl<S: Iterator<Item = u8>> Bits<S> {
         Some(v as usize)
     }
 }
-/// 规范哈夫曼码：各长度的个数、按码排序的符号
-struct Tree { count: [u16; 16], sym: Vec<u16> }
+/// 规范哈夫曼码：9 位主查表（一次命中绝大多数符号）+ 各长度的个数/按码排序的符号回退
+#[derive(Clone)]
+struct Tree { count: [u16; 16], sym: Vec<u16>, fast: [u16; 512] }
 impl Tree {
+    const FAST_BITS: u32 = 9;
     fn new(len: &[u8]) -> Option<Tree> {
         let mut count = [0u16; 16];
         for l in len { count[*l as usize] += 1; }
@@ -711,9 +737,48 @@ impl Tree {
         count[1..].iter().try_fold(1i32, |left, c| Some(left * 2 - *c as i32).filter(|l| *l >= 0))?;
         let mut sym: Vec<u16> = (0..len.len() as u16).filter(|i| len[*i as usize] > 0).collect();
         sym.sort_by_key(|i| len[*i as usize]);
-        Some(Tree { count, sym })
+        let mut fast = [0u16; 512];
+        let mut next_code = [0usize; 16];
+        let mut code = 0usize;
+        for bits in 1..16 {
+            code = (code + count[bits - 1] as usize) << 1;
+            next_code[bits] = code;
+        }
+        for (s, &l) in len.iter().enumerate() {
+            let bl = l as usize;
+            if bl == 0 || bl > Self::FAST_BITS as usize { continue; }
+            let c = next_code[bl];
+            next_code[bl] += 1;
+            let mut rev = 0usize;
+            for i in 0..bl {
+                rev = (rev << 1) | ((c >> i) & 1);
+            }
+            let entry = ((s as u16) << 4) | (l as u16);
+            let step = 1usize << bl;
+            let mut idx = rev;
+            while idx < 512 {
+                fast[idx] = entry;
+                idx += step;
+            }
+        }
+        Some(Tree { count, sym, fast })
     }
+    #[inline]
     fn next(&self, b: &mut Bits<impl Iterator<Item = u8>>) -> Option<usize> {
+        while b.n < Self::FAST_BITS {
+            let Some(byte) = b.s.next() else { break };
+            b.b |= (byte as u32) << b.n;
+            b.n += 8;
+        }
+        if b.n > 0 {
+            let e = self.fast[(b.b & 511) as usize];
+            let l = (e & 15) as u32;
+            if l != 0 && l <= b.n {
+                b.b >>= l;
+                b.n -= l;
+                return Some((e >> 4) as usize);
+            }
+        }
         let (mut code, mut first, mut at) = (0usize, 0usize, 0usize);
         for n in 1..16 {
             code |= b.get(1)?;
@@ -737,14 +802,24 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
         let last = b.get(1)? == 1;
         let (lit, dist) = match b.get(2)? {
             0 => {
-                (b.b, b.n) = (0, 0);
+                // Tree::next 预读 9 位后，b.n 可能为 8..=12（b.b 中已含下一字节）；仅丢弃当前字节内对齐位
+                let skip = b.n & 7;
+                b.b >>= skip;
+                b.n -= skip;
                 let (n, m) = (b.get(16)?, b.get(16)?);
                 if n ^ m != 0xFFFF || o.len + n > size { return None; }
                 for _ in 0..n { o.push(b.s.next()?)?; }
                 if last { break; }
                 continue;
             }
-            1 => { let l: Vec<u8> = (0..288).map(|i| match i { 0..144 => 8, 144..256 => 9, 256..280 => 7, _ => 8 }).collect(); (Tree::new(&l)?, Tree::new(&[5; 30])?) }
+            1 => {
+                static FIXED: std::sync::OnceLock<(Tree, Tree)> = std::sync::OnceLock::new();
+                let (l, d) = FIXED.get_or_init(|| {
+                    let lens: Vec<u8> = (0..288).map(|i| match i { 0..144 => 8, 144..256 => 9, 256..280 => 7, _ => 8 }).collect();
+                    (Tree::new(&lens).unwrap(), Tree::new(&[5; 30]).unwrap())
+                });
+                (std::borrow::Cow::Borrowed(l), std::borrow::Cow::Borrowed(d))
+            }
             2 => {
                 let (nl, nd, nc) = (b.get(5)? + 257, b.get(5)? + 1, b.get(4)? + 4);
                 if nl > 286 || nd > 30 { return None; }
@@ -756,7 +831,7 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
                     l.extend(std::iter::repeat_n(v, n));
                 }
                 if l.len() != nl + nd || l[256] == 0 { return None; }
-                (Tree::new(&l[..nl])?, Tree::new(&l[nl..])?)
+                (std::borrow::Cow::Owned(Tree::new(&l[..nl])?), std::borrow::Cow::Owned(Tree::new(&l[nl..])?))
             }
             _ => return None,
         };
@@ -771,7 +846,14 @@ fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::i
                 let d = dist.next(&mut b)?;
                 let far = *D.get(d)? as usize + b.get((d as u32 / 2).saturating_sub(1))?;
                 if o.len + n > size { return None; }
-                for _ in 0..n { o.push(o.back(far)?)?; }
+                let start = o.buf.len().checked_sub(far)?;
+                if far >= n {
+                    o.buf.extend_from_within(start..start + n);
+                    o.len += n;
+                    if o.buf.len() >= Sink::<std::io::Sink>::BACK * 4 { o.out(Sink::<std::io::Sink>::BACK)?; }
+                } else {
+                    for _ in 0..n { o.push(o.back(far)?)?; }
+                }
             }
             if o.len > size { return None; }
         }
@@ -1158,5 +1240,68 @@ pub mod tests {
         assert_eq!((std::fs::read(d.join("LICENSE")).unwrap(), std::fs::read(d.join(KNOWN[1].0)).unwrap()), (b"L2".to_vec(), b"mine".to_vec()));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    #[ignore = "性能基准：对比旧逐位 CRC-32 与新 256 项查表 CRC-32"]
+    fn crc32_bench() {
+        let data: Vec<u8> = (0..(1 << 20)).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        let old_crc = |b: &[u8]| !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg())));
+        assert_eq!(crc32(&data), old_crc(&data));
+        let n = 20usize;
+        let t0 = std::time::Instant::now();
+        let mut s0 = 0u32;
+        for _ in 0..n { s0 ^= old_crc(std::hint::black_box(&data)); }
+        let dt_old = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut s1 = 0u32;
+        for _ in 0..n { s1 ^= crc32(std::hint::black_box(&data)); }
+        let dt_new = t1.elapsed();
+        assert_eq!(s0, s1);
+        eprintln!("CRC32_1MB: old={:.2}us/MB new={:.2}us/MB speedup={:.2}x", dt_old.as_secs_f64() * 1e6 / n as f64, dt_new.as_secs_f64() * 1e6 / n as f64, dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9));
+    }
+    #[test]
+    fn inflate_dynamic_short_eob_followed_by_stored_block() {
+        // 构造动态哈夫曼块（btype=2, BFINAL=0），仅含 256(EOB, 码长 1 位) 且距离码表为 1 项 1 位，
+        // 触发 Tree::next 的 9 位预读后紧接非空未压缩块（btype=0），验证不会丢弃 LEN 低字节。
+        struct W { buf: Vec<u8>, acc: u32, n: u32 }
+        impl W {
+            fn put(&mut self, v: u32, bits: u32) {
+                self.acc |= v << self.n;
+                self.n += bits;
+                while self.n >= 8 { self.buf.push(self.acc as u8); self.acc >>= 8; self.n -= 8; }
+            }
+            fn align(&mut self) { if self.n > 0 { self.buf.push(self.acc as u8); self.acc = 0; self.n = 0; } }
+        }
+        let mut w = W { buf: Vec::new(), acc: 0, n: 0 };
+        w.put(0, 1); // BFINAL = 0
+        w.put(2, 2); // BTYPE = 2 (dynamic)
+        w.put(0, 5); // HLIT = 257 (256 个 0 + 1 个 1)
+        w.put(0, 5); // HDIST = 1 (1 个 1)
+        w.put(15, 4); // HCLEN = 19 (覆盖到顺序索引 17 的符号 1)
+        // order = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+        // 码长表: sym18(idx 2)=1, sym0(idx 3)=2, sym1(idx 17)=2 => Kraft 和 = 1/2+1/4+1/4 = 1
+        for i in 0..19 {
+            let cl = match i { 2 => 1, 3 => 2, 17 => 2, _ => 0 };
+            w.put(cl, 3);
+        }
+        // 哈夫曼码: sym18=0(1b), sym0=01(2b, LSB-first of 10), sym1=11(2b)
+        // 需编码 256 个 0 + 1 个 1 (sym 256) + 1 个 1 (dist 0):
+        // 256 = 138 + 118 => sym18(127+11=138), sym18(107+11=118), sym1, sym1
+        w.put(0, 1); w.put(127, 7);
+        w.put(0, 1); w.put(107, 7);
+        w.put(0b11, 2); // lit[256] = 1
+        w.put(0b11, 2); // dist[0] = 1
+        // 此时 lit[256] 码长为 1 位，码字为 0；Tree::next 预读 9 位后只消耗 1 位！
+        w.put(0, 1); // EOB (sym 256)
+        // 紧接 BFINAL=1, BTYPE=0 (stored) 块
+        w.put(1, 1);
+        w.put(0, 2);
+        w.align();
+        let payload = b"stored-after-dyn";
+        let len = payload.len() as u16;
+        w.buf.extend_from_slice(&len.to_le_bytes());
+        w.buf.extend_from_slice(&(!len).to_le_bytes());
+        w.buf.extend_from_slice(payload);
+        assert_eq!(inflate(&w.buf, payload.len()).as_deref(), Some(payload.as_slice()));
     }
 }

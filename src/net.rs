@@ -114,12 +114,36 @@ impl Parts {
     }
 }
 
+/// 进程级 WinHTTP 会话句柄（WinHTTP 官方支持多线程复用）：保留 DNS 缓存、TLS 会话票据与连接池。
+/// 区分回环直连与自动代理两套会话；句柄随进程生命周期存活，不主动关闭。
+fn session(local: bool) -> Result<*mut core::ffi::c_void, String> {
+    use std::sync::OnceLock;
+    static AUTO: OnceLock<usize> = OnceLock::new();
+    static LOCAL: OnceLock<usize> = OnceLock::new();
+    let slot = if local { &LOCAL } else { &AUTO };
+    if let Some(&h) = slot.get() { return Ok(h as *mut core::ffi::c_void); }
+    let access = if local { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+    let h = unsafe { WinHttpOpen(w!("DeskGlaze"), access, PCWSTR::null(), PCWSTR::null(), 0) };
+    if h.is_null() { return Err(os_err()); }
+    if slot.set(h as usize).is_err() {
+        unsafe { let _ = WinHttpCloseHandle(h); }
+    }
+    Ok(*slot.get().unwrap() as *mut core::ffi::c_void)
+}
+
 pub(crate) fn crack(url: &str) -> Result<Parts, String> {
     let buf: Vec<u16> = url.encode_utf16().collect();
     if buf.is_empty() || buf.contains(&0) { return Err("地址不合法".into()); }
-    // WinHttpCrackUrl 在调用方不预分配字段缓冲区时只填端口和 scheme，字符串留空；这里各给足整条 URL 长度的空间
+    // WinHttpCrackUrl 在调用方不预分配字段缓冲区时只填端口和 scheme，字符串留空；这里各给足整条 URL 长度的空间，合用一次分配
     let cap = buf.len() + 1;
-    let (mut scheme, mut host, mut user, mut pass, mut path, mut extra) = (vec![0u16; cap], vec![0u16; cap], vec![0u16; cap], vec![0u16; cap], vec![0u16; cap], vec![0u16; cap]);
+    let mut scratch = vec![0u16; cap * 6];
+    let mut parts = scratch.chunks_exact_mut(cap);
+    let scheme = parts.next().unwrap();
+    let host = parts.next().unwrap();
+    let user = parts.next().unwrap();
+    let pass = parts.next().unwrap();
+    let path = parts.next().unwrap();
+    let extra = parts.next().unwrap();
     let mut u = URL_COMPONENTS {
         dwStructSize: size_of::<URL_COMPONENTS>() as u32,
         lpszScheme: PWSTR(scheme.as_mut_ptr()), dwSchemeLength: cap as u32,
@@ -177,13 +201,11 @@ fn once(url: &str, method: &str, body: Option<Own>, to: Option<std::path::PathBu
         Some(Own::File(p)) => { let f = std::fs::File::open(p).map_err(ferr)?; Some((u32::try_from(f.metadata().map_err(ferr)?.len()).map_err(|_| "文件太大")?, Box::new(f) as Box<dyn std::io::Read>)) }
         None => None,
     }.filter(|b| b.0 > 0);
-    let local = p.host.eq_ignore_ascii_case("localhost") || p.host == "127.0.0.1" || p.host == "::1";
-    let access = if local { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+    let local = p.host.eq_ignore_ascii_case("localhost") || p.host == "127.0.0.1" || matches!(p.host.as_str(), "::1" | "[::1]");
+    let hs = session(local)?;
     unsafe {
-        let hs = Handle(WinHttpOpen(w!("DeskGlaze"), access, PCWSTR::null(), PCWSTR::null(), 0));
-        if hs.0.is_null() { return Err(os_err()); }
         let host_w = HSTRING::from(&p.host);
-        let hc = Handle(WinHttpConnect(hs.0, PCWSTR(host_w.as_ptr()), p.port, 0));
+        let hc = Handle(WinHttpConnect(hs, PCWSTR(host_w.as_ptr()), p.port, 0));
         if hc.0.is_null() { return Err(os_err()); }
         let verb_w = HSTRING::from(method);
         let obj_w = HSTRING::from(&p.target);
@@ -195,13 +217,19 @@ fn once(url: &str, method: &str, body: Option<Own>, to: Option<std::path::PathBu
         if raw_hr.is_null() { return Err(os_err()); }
         shared.0.store(raw_hr as usize, std::sync::atomic::Ordering::SeqCst);
 
-        let no_redir = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
-        WinHttpSetOption(Some(shared.get()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&no_redir)).map_err(|e| werr_at("set redirect", e))?;
+        // 会话句柄进程级复用，必须禁用自动 Cookie 缓存以免跨请求/跨账号串 Cookie 或绕过跨域跳转剥离
+        let disable = (WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES).to_ne_bytes();
+        WinHttpSetOption(Some(shared.get()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disable)).map_err(|e| werr_at("set redirect", e))?;
         WinHttpSetTimeouts(shared.get(), stage_cap(5000, left), stage_cap(connect_ms, left), stage_cap(15000, left), stage_cap(if body.as_ref().is_some_and(|b| b.0 as usize > CHUNK) { 120_000 } else { 12000 }, left)).map_err(|e| werr_at("set timeout", e))?;
 
         let mut hstr = String::new();
         for (k, v) in headers {
-            if !k.eq_ignore_ascii_case("Referer") { hstr.push_str(&format!("{k}: {v}\r\n")); }
+            if !k.eq_ignore_ascii_case("Referer") {
+                hstr.push_str(k);
+                hstr.push_str(": ");
+                hstr.push_str(v);
+                hstr.push_str("\r\n");
+            }
         }
         let hw: Vec<u16> = hstr.encode_utf16().collect();
         // 大的内容分块发：发送超时按每次调用算，一次全交出去的话，网慢时传不完就被掐断
@@ -486,5 +514,16 @@ mod tests {
         let r = send(&Req { method: "GET", url: &format!("http://127.0.0.1:{pb}/slow-body"), headers: &[], body: None, max: 1024, connect_ms: 2000, secs: 1, redirects: 0 }, &|_| true);
         assert!(r.is_err() && t.elapsed() < Duration::from_millis(1450), "延迟正文不应突破总时限: {:?} {:?}", r.err(), t.elapsed());
         hb.join().unwrap();
+    }
+
+    #[test]
+    fn crack_single_buffer_edge_cases() {
+        let p = crack("https://example.com:8443/a/b?x=1&y=2#frag").unwrap();
+        assert!(p.secure && p.scheme == "https" && p.host == "example.com" && p.port == 8443 && p.path_only == "/a/b" && p.target == "/a/b?x=1&y=2");
+        let p6 = crack("http://[::1]:1234").unwrap();
+        assert!(!p6.secure && p6.host_disp == "[::1]" && p6.port == 1234 && p6.path_only == "/" && p6.target == "/");
+        assert!(crack("https://user:pass@example.com/").is_err());
+        assert!(crack("ftp://example.com/file").is_err());
+        assert!(crack("").is_err());
     }
 }

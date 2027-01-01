@@ -71,24 +71,37 @@ fn home(root: &Path, s: &Spec) -> Option<PathBuf> {
     (&s.decl.zip, m).hash(&mut h);
     Some(root.join(format!("{}-{:016x}", s.id, h.finish())))
 }
-/// 压缩包里的图片，不管放在第几层文件夹；重名的以先出现的为准
+/// 压缩包里的图片，不管放在第几层文件夹；重名的以先出现的为准。逐项流式解压落盘，避免整包和所有文件同时常驻内存
 fn unzip(z: &Path, to: &Path) -> Result<(), String> {
+    let mut f = std::fs::File::open(z).map_err(|e| e.to_string())?;
     // 不压缩时最大也就是内容加目录
-    let b = crate::update::read_in(z, MAX + (8 << 20)).map_err(|e| if e.kind() == std::io::ErrorKind::FileTooLarge { t!("icons.err.zip").to_string() } else { e.to_string() })?;
-    let v = crate::update::members_in(&b, MAX, COUNT, crate::plugin::zip_name).ok_or(t!("icons.err.zip"))?;
-    drop(b);
+    if f.metadata().map_err(|e| e.to_string())?.len() > (MAX + (8 << 20)) as u64 {
+        return Err(t!("icons.err.zip").to_string());
+    }
+    let members = crate::update::list_in(&mut f, MAX, COUNT, crate::plugin::zip_name).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::FileTooLarge) { t!("icons.err.zip").to_string() } else { e.to_string() }
+    })?;
     let tmp = to.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let put = || {
+    let mut put = || {
         std::fs::create_dir_all(&tmp)?;
         let mut seen = std::collections::HashSet::new();
-        for (n, b) in &v {
-            let n = n.rsplit('/').next().unwrap_or(n);
-            if file_ok(n) && seen.insert(n.to_lowercase()) { std::fs::write(tmp.join(n), b)?; }
+        for m in &members {
+            let n = m.name.rsplit('/').next().unwrap_or(&m.name);
+            if file_ok(n) && seen.insert(n.to_lowercase()) {
+                let w = std::io::BufWriter::new(std::fs::File::create(tmp.join(n))?);
+                crate::update::extract(&mut f, m, w)?;
+            } else {
+                // 跳过项同样校验 CRC，保持损坏包整体拒绝语义
+                crate::update::extract(&mut f, m, std::io::sink())?;
+            }
         }
         std::fs::rename(&tmp, to)
     };
-    put().map_err(|e: std::io::Error| { let _ = std::fs::remove_dir_all(&tmp); e.to_string() })
+    put().map_err(|e: std::io::Error| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::FileTooLarge) { t!("icons.err.zip").to_string() } else { e.to_string() }
+    })
 }
 /// 解好了的文件夹（没有压缩包的是 None）→ 对照表
 fn index(s: &Spec, dir: Option<&Path>) -> Set {

@@ -147,7 +147,7 @@ opts! {
     flag {
         preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
         sound_folded = false, mixer_open = false,
-        recording_mode = false,
+        recording_mode = false, live_wallpaper = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
@@ -251,11 +251,21 @@ impl Opts {
     /// 只有底边 Dock 用 glass_plate 绘制液态玻璃时才折射壁纸。STAND 只缩短底板。
     pub fn dock_bends(&self) -> bool {
         // 与 Gfx::plate 的玻璃分支一致。TILES 的独立小块由 draw_dock 改用磨砂。
-        self.dock_on() && self.dock_pos == 0 && self.style == LIQUID
+        self.dock_on() && self.bending_style()
+    }
+    fn bending_style(&self) -> bool {
+        self.dock_pos == 0 && self.style == LIQUID
             && !matches!(self.finish, BOLD | NEON | BLEND | WIRE | LIFT | FLAT | TILES)
     }
     /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
     pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
+    /// 动态壁纸捕获只在用户主动开启、能显示折射时运行。
+    pub(crate) fn live_lens(&self) -> bool {
+        self.live_enabled() && !self.no_dock
+    }
+    fn live_enabled(&self) -> bool {
+        self.live_wallpaper && self.lens_power > 0.005 && self.dock && self.bending_style()
+    }
     /// 任务栏按窗口显示带标题的按钮
     pub fn listing(&self) -> bool { self.task_names }
     /// 顶栏放在屏幕底边（任务栏样式）
@@ -432,6 +442,9 @@ impl Config {
 
     pub fn view_bar_opts(&self, id: &str) -> Opts {
         Opts { no_bar: !self.on_screen(id).0, ..self.o }
+    }
+    pub(crate) fn live_on_screens<'a>(&self, mut ids: impl Iterator<Item = &'a String>) -> bool {
+        !cfg!(feature = "shot") && self.live_enabled() && ids.any(|id| self.on_screen(id).1)
     }
     pub fn load() -> Self {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
@@ -1081,6 +1094,20 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
+    fn live_device_follows_all_connected_docks_not_the_current_mask() {
+        let mut c = Config::parse("live_wallpaper=1\n");
+        c.style = LIQUID;
+        c.dock = true;
+        c.no_dock = true;
+        let ids = [String::from("home"), String::from("second")];
+        c.screens = vec![(ids[0].clone(), true, false)];
+        assert!(!c.live_lens());
+        assert_eq!(c.live_on_screens(ids.iter()), !cfg!(feature = "shot"));
+        assert!(!c.live_on_screens(ids[..1].iter()));
+        c.style = FROST;
+        assert!(!c.live_on_screens(ids.iter()));
+    }
+    #[test]
     fn dock_refraction_follows_the_painted_plate_on_each_screen() {
         let finishes = [
             (0, true), (BOLD, false), (NEON, false), (BLEND, false), (WIRE, false),
@@ -1095,6 +1122,11 @@ mod tests {
                     let mut c = Opts { finish, style, dock_pos, bar_style: other, panel_style: other, ..Default::default() };
                     assert_eq!(c.dock_bends(), glass && style == LIQUID && dock_pos == 0,
                         "finish={finish} style={style} dock_pos={dock_pos}");
+                    assert!(!c.live_lens());
+                    c.live_wallpaper = true;
+                    assert_eq!(c.live_lens(), c.dock_bends());
+                    c.lens_power = 0.;
+                    assert!(!c.live_lens());
                     c.no_dock = true;
                     assert!(!c.dock_bends());
                     c.no_dock = false;

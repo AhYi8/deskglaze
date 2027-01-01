@@ -977,8 +977,8 @@ pub fn start(ui: HWND) {
         let (mut sys, mut was, mut tries): (Vec<Note>, Option<Vec<Row>>, u8) = (vec![], None, 0);
         // 主人清除过、系统却还在返回的：不再显示
         let mut gone: HashSet<u32> = HashSet::new();
-        // 系统横幅现在是不是由我们关着；已经确认处理过横幅设置的应用；每条通知读取正文的尝试状态
-        let (mut quiet, mut known, mut asked): (bool, HashSet<String>, HashMap<u32, u8>) = (false, HashSet::new(), HashMap::new());
+        // 系统横幅现在是不是由我们关着；已经处理或退避重试的应用（u8::MAX 表示已确认关闭）；每条通知读取正文的尝试状态
+        let (mut quiet, mut known, mut asked): (bool, HashMap<String, (u8, Instant)>, HashMap<u32, u8>) = (false, HashMap::new(), HashMap::new());
         let mut sq: Option<Option<Sq>> = None;
         let (mut header, mut pace) = ([0u8; 48], Pace::default());
         for cmd in std::iter::once(Cmd::Sync).chain(rx) {
@@ -1026,7 +1026,7 @@ pub fn start(ui: HWND) {
             // 没有读取权限就显示不了自己的横幅，系统的必须留着
             let own = ok && OWN.load(Relaxed);
             if own != quiet { banners(own); quiet = own; known.clear(); }
-            else if recheck_banners && quiet { banners(true); }
+            else if recheck_banners && quiet { banners(true); known.clear(); }
             if ok {
                 let got = if ask {
                     #[cfg(test)]
@@ -1043,11 +1043,35 @@ pub fn start(ui: HWND) {
                         was = rows;
                         sys = all.clone();
                     }
-                    // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅；只有确实在注册表里处理过才记入 known，避免键晚写时漏关
-                    if quiet && all.iter().any(|n| !n.aumid.is_empty() && !known.contains(&n.aumid)) {
-                        banners(true);
-                        for n in &all {
-                            if !n.aumid.is_empty() && banner_handled(&n.aumid) { known.insert(n.aumid.clone()); }
+                    // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅；键晚写时按指数退避重试最多 5 次，避免缺失键导致永久全表枚举注册表
+                    if quiet {
+                        let now = Instant::now();
+                        let need_scan = all.iter().any(|n| {
+                            if n.aumid.is_empty() { return false; }
+                            match known.get(&n.aumid) {
+                                None => true,
+                                Some(&(u8::MAX, _)) => false,
+                                Some(&(tries, next_at)) => tries < 5 && now >= next_at,
+                            }
+                        });
+                        if need_scan {
+                            banners(true);
+                            let mut checked = std::collections::HashSet::new();
+                            for n in &all {
+                                if n.aumid.is_empty() || !checked.insert(n.aumid.as_str()) { continue; }
+                                if matches!(known.get(&n.aumid), Some(&(u8::MAX, _)) | Some(&(5.., _))) { continue; }
+                                if let Some(&(_, next_at)) = known.get(&n.aumid) {
+                                    if now < next_at { continue; }
+                                }
+                                if banner_handled(&n.aumid) {
+                                    known.insert(n.aumid.clone(), (u8::MAX, now));
+                                } else {
+                                    let prev = known.get(&n.aumid).map_or(0, |x| x.0);
+                                    let next_tries = prev + 1;
+                                    let wait = Duration::from_secs(2u64 << prev.min(4));
+                                    known.insert(n.aumid.clone(), (next_tries, now + wait));
+                                }
+                            }
                         }
                     }
                     apps.ids.retain(|id, _| all.iter().any(|n| n.id == *id));

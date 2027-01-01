@@ -57,7 +57,10 @@ struct Pending {
     cover_cmd: Option<String>,
     stop: bool,
 }
+const PATCHES: usize = 64;
 struct Mail {
+    // 只在直连读线程遇到积压时等待，不能让 JS 或窗口线程等候对方绘制。
+    space: std::sync::Condvar,
     pending: Mutex<Pending>,
     event: isize,
 }
@@ -69,6 +72,11 @@ impl Drop for Mail {
     }
 }
 impl Mail {
+    fn stop(&self) {
+        self.pending.lock().unwrap().stop = true;
+        self.space.notify_all();
+        self.wake();
+    }
     fn wake(&self) {
         unsafe {
             let _ = SetEvent(HANDLE(self.event as _));
@@ -81,11 +89,58 @@ pub(crate) struct Renderer {
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
-        self.mail.pending.lock().unwrap().stop = true;
-        self.mail.wake();
+        self.mail.stop();
     }
 }
+fn push_patch(q: &mut Pending, mut p: Put) -> bool {
+    if q.patches
+        .iter_mut()
+        .rev()
+        .find(|v| v.name == p.name)
+        .is_some_and(|v| v.join(&mut p))
+    {
+        return true;
+    }
+    if q.patches.len() >= PATCHES {
+        // 删除是顺序屏障，不能跨过删除合并。
+        if p.gone {
+            q.patches.retain(|old| old.name != p.name);
+        }
+        if q.patches.len() >= PATCHES {
+            return false;
+        }
+    }
+    q.patches.push(p);
+    true
+}
+
+/// 交接后，管道故障可能意味着任意个已写入的增量或删除没有送达。
+/// 结束本实例的回复流，让主进程按现有隔离恢复路径重新加载完整状态。
+pub(crate) struct DirectSubmitter(Arc<Mail>);
+impl Drop for DirectSubmitter {
+    fn drop(&mut self) { self.0.stop(); }
+}
+impl DirectSubmitter {
+    pub(crate) fn submit(&self, p: Put) -> bool {
+        let mut q = self.0.pending.lock().unwrap();
+        while !q.stop && q.patches.len() >= PATCHES {
+            q = self.0.space.wait(q).unwrap();
+        }
+        if q.stop { return false; }
+        let accepted = push_patch(&mut q, p);
+        drop(q);
+        self.0.wake();
+        accepted
+    }
+}
+
 impl Renderer {
+    pub(crate) fn direct(&mut self) -> DirectSubmitter {
+        // 主管道首条可能只删除一个不存在的图层，工作线程尚未启动。
+        // 空队列仍由 needs_scene 等待，不为这次交接创建设备。
+        if self.start.is_some() { self.ensure(); }
+        DirectSubmitter(self.mail.clone())
+    }
     pub fn new(
         id: String,
         dir: std::path::PathBuf,
@@ -108,7 +163,7 @@ impl Renderer {
                 files,
                 bridge: Bridge(Box::new(send), repeated_rows),
             }),
-            mail: Arc::new(Mail { pending, event }),
+            mail: Arc::new(Mail { pending, event, space: Default::default() }),
         })
     }
     fn ensure(&mut self) {
@@ -130,28 +185,13 @@ impl Renderer {
         }
         self.mail.wake();
     }
-    pub fn submit(&mut self, mut p: Put) {
+    pub fn submit(&mut self, p: Put) {
         if p.gone && self.start.is_some() { return; }
         {
             let mut q = self.mail.pending.lock().unwrap();
-            if q.patches
-                .iter_mut()
-                .rev()
-                .find(|v| v.name == p.name)
-                .is_some_and(|v| v.join(&mut p))
-            {
+            if !push_patch(&mut q, p) {
                 return;
             }
-            if q.patches.len() >= 64 {
-                // 删除是顺序屏障，不能跨过删除合并。
-                if p.gone {
-                    q.patches.retain(|old| old.name != p.name);
-                }
-                if q.patches.len() >= 64 {
-                    return;
-                }
-            }
-            q.patches.push(p);
         }
         self.ensure();
     }
@@ -657,6 +697,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     size.resume(&scene.g);
     scene.layout(initial, ctl);
     let mut windows = vec![];
+    let mut pending = Pending::default();
     let mut surface = None;
     let mut replay = crate::live::render::PanelReplay::default();
     let mut canvases = std::collections::VecDeque::new();
@@ -680,20 +721,29 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        let pending = std::mem::take(&mut *mail.pending.lock().unwrap());
-        if pending.stop {
-            break;
+        pending.layout = None;
+        pending.cover_cmd = None;
+        pending.stop = false;
+        pending.peers.clear();
+        pending.patches.clear();
+        pending.canvases.clear();
+        pending.commands.clear();
+        {
+            let mut incoming = mail.pending.lock().unwrap();
+            if incoming.stop { break; }
+            std::mem::swap(&mut pending, &mut *incoming);
         }
+        if pending.patches.len() >= PATCHES { mail.space.notify_all(); }
         if pending.layout.is_some() || !pending.patches.is_empty() || scene.g.lost.get() {
             replay = Default::default();
         }
-        if let Some(layout) = pending.layout {
+        if let Some(layout) = pending.layout.take() {
             scene.layout(layout, ctl);
         }
-        if let Some(cover) = pending.cover_cmd {
+        if let Some(cover) = pending.cover_cmd.take() {
             scene.control("@cover", &cover, ctl);
         }
-        for (id, items) in pending.peers {
+        for (id, items) in pending.peers.drain() {
             if items.is_empty() {
                 scene.peers.remove(&id);
             } else {
@@ -703,17 +753,17 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if !pending.patches.is_empty() {
             scene.prepare_glass(&pending.patches);
             let had_wall = scene.layers.iter().any(|l| l.deep || l.glass.is_some());
-            scene.layer_put(pending.patches);
+            scene.layer_put(std::mem::take(&mut pending.patches));
             if !had_wall && scene.layers.iter().any(|l| l.deep || l.glass.is_some()) {
                 scene.wall(ctl);
             }
         }
-        for q in pending.canvases {
+        for q in pending.canvases.drain(..) {
             if canvases.len() < 16 {
                 canvases.push_back(q);
             }
         }
-        for (name, data) in pending.commands {
+        for (name, data) in pending.commands.drain(..) {
             scene.control(&name, &data, ctl);
         }
         while let Some(e) = crate::QUEUE.with(|q| q.borrow_mut().pop_front()) {
@@ -851,6 +901,33 @@ mod tests {
         assert_eq!(frame_rate(playing.game_first, 240), 20);
         assert_eq!(frame_rate(playing.game_first, 60), 20);
         assert_eq!(frame_rate(old.game_first, 360), 240);
+    }
+
+    #[test]
+    fn direct_reader_keeps_deletes_across_full_batches_and_stops_on_disconnect() {
+        let renderer = Renderer::new("p".into(), Default::default(), true, false, test_layout(), true,
+            |_| unreachable!()).unwrap();
+        let mail = &renderer.mail;
+        {
+            let mut q = mail.pending.lock().unwrap();
+            for i in 0..PATCHES {
+                assert!(push_patch(&mut q, Put { name: i.to_string(), ..Default::default() }));
+            }
+        }
+        let reader = DirectSubmitter(mail.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ok = reader.submit(Put { name: "old".into(), gone: true, ..Default::default() });
+            drop(reader);
+            let _ = tx.send(ok);
+        });
+        mail.pending.lock().unwrap().patches.clear();
+        mail.space.notify_all();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let q = mail.pending.lock().unwrap();
+        assert!(q.stop);
+        assert_eq!(q.patches.len(), 1);
+        assert!(q.patches[0].gone && q.patches[0].name == "old");
     }
 
     #[test]

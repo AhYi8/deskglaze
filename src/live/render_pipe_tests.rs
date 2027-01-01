@@ -22,6 +22,33 @@ fn render_config_is_minimal_and_scoped() {
 }
 
 #[test]
+fn interrupted_direct_pipe_ends_only_its_instance_after_the_handoff() {
+    // A removal does not start a renderer. The handoff must still bind a worker
+    // so an EOF can close the reply stream while the control stream stays open.
+    for partial in [false, true] {
+        let (control, mut parent) = pipe().unwrap();
+        let (mut replies, output) = pipe().unwrap();
+        let (direct, mut script) = pipe().unwrap();
+        let server = std::thread::spawn(move || session(control, output, Some(direct)));
+        let init = serde_json::json!({"id":"a","dir":"fixture","layers":true,
+            "files":false,"wide":true,"layout":crate::layer::test_layout(),"repeated_rows":true});
+        writeln!(parent, "{init}").unwrap();
+        writeln!(parent, "{}", r#"{"t":"layer","id":"a","name":"gone","v":null}"#).unwrap();
+        writeln!(parent, "{}", r#"{"t":"direct_go","id":"a"}"#).unwrap();
+        if partial { script.write_all(br#"{"t":"layer","id":"a""#).unwrap(); }
+        drop(script);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = replies.read(&mut [0; 1]);
+            let _ = tx.send(matches!(result, Ok(0)) || result.is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe));
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("reply pipe remained open"));
+        drop(parent);
+        server.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 fn shared_frames_preserve_mixed_pixels_and_legacy_boundaries() {
     use crate::raster::Frame;
     // An odd stride in pixels, a partial final mask byte, transparency, and
@@ -115,8 +142,8 @@ fn blocked_reply_is_private() {
         )
         .unwrap();
     };
-    let (_sa, pid, mut wa, ra) = connect(&exe).unwrap();
-    let (_sb, pid2, mut wb, rb) = connect(&exe).unwrap();
+    let (_sa, pid, mut wa, ra) = connect(&exe, None).unwrap();
+    let (_sb, pid2, mut wb, rb) = connect(&exe, None).unwrap();
     assert_eq!(pid, pid2);
     writeln!(wa, "{init}").unwrap();
     writeln!(wb, "{init}").unwrap();

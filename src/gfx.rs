@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use windows::Graphics::Effects::*;
 use windows::Win32::System::WinRT::*;
@@ -208,10 +208,11 @@ impl Room {
         Slim::Drop
     }
 }
-// 只在独立绘制进程中启用。设备可跨 STA 使用，画布、D2D 上下文和所有窗口资源仍归各自的线程。
+// 只有共享插件设备或启用动态壁纸捕获时，设备才需要跨线程协调。
 struct GraphicsDevice {
     d3d: ID3D11Device,
     d2d: ID2D1Device,
+    lock: Option<ID2D1Multithread>,
 }
 impl std::ops::Deref for GraphicsDevice {
     type Target = ID3D11Device;
@@ -231,14 +232,14 @@ pub(crate) fn share_plugin_devices() -> Result<()> {
 }
 // D2D 在同一个多线程工厂内协调命令提交。绕开它直接调用 D3D / DXGI 时也要持有同一把锁。
 // 只保护提交和回读，不跨越窗口消息、插件回调或管道写入。
-struct GraphicsLock(&'static ID2D1Multithread);
-impl Drop for GraphicsLock {
+struct GraphicsLock<'a>(&'a ID2D1Multithread);
+impl Drop for GraphicsLock<'_> {
     fn drop(&mut self) { unsafe { self.0.Leave(); } }
 }
-fn graphics_lock() -> Option<GraphicsLock> {
-    let shared = PLUGIN_DEVICES.get()?;
-    unsafe { shared.lock.Enter(); }
-    Some(GraphicsLock(&shared.lock))
+fn graphics_lock(lock: Option<&ID2D1Multithread>) -> Option<GraphicsLock<'_>> {
+    let lock = lock?;
+    unsafe { lock.Enter(); }
+    Some(GraphicsLock(lock))
 }
 
 impl Gpu {
@@ -250,19 +251,21 @@ impl Gpu {
         }
         let mut dev = None;
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        if cache.is_none() { flags |= D3D11_CREATE_DEVICE_SINGLETHREADED; }
+        let lock = d2d.cast::<ID2D1Multithread>()?;
+        let shared = lock.GetMultithreadProtected().as_bool();
+        if !shared { flags |= D3D11_CREATE_DEVICE_SINGLETHREADED; }
         D3D11CreateDevice(None, if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE }, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
         let dev = dev.ok_or_else(windows::core::Error::empty)?;
         // 没装显卡驱动时系统给的也是处理器模拟的那一个，不算真显卡
         let who = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
         if !warp && (who.VendorId, who.DeviceId) == (0x1414, 0x8C) { return Err(windows::core::Error::empty()); }
-        if cache.is_some() {
+        if shared {
             let guard = dev.GetImmediateContext()?.cast::<ID3D11Multithread>()?;
             let _ = guard.SetMultithreadProtected(true);
             if !guard.GetMultithreadProtected().as_bool() { return Err(windows::core::Error::empty()); }
         }
         let device = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dev.cast::<IDXGIDevice>()?)?;
-        let dev = std::sync::Arc::new(GraphicsDevice { d3d: dev, d2d: device });
+        let dev = std::sync::Arc::new(GraphicsDevice { d3d: dev, d2d: device, lock: shared.then_some(lock) });
         if let Some(c) = cache.as_mut() {
             c[warp as usize] = std::sync::Arc::downgrade(&dev);
         }
@@ -324,7 +327,7 @@ impl Gpu {
         unsafe {
             self.last_panel.set(None);
             let back = self.back(w, h)?;
-            let _guard = graphics_lock();
+            let _guard = graphics_lock(self.dev.lock.as_ref());
             // 只有大屏 Dock 从空闲恢复的整帧，才尝试对齐纹理的整体复制。
             // 两者都由 desc 创建，同格式、单采样、单子资源。映射仍只读有效像素。
             if cold && Self::whole_copy(&pad.tex, &back, w, h) {
@@ -393,7 +396,7 @@ impl Gpu {
         }
         // 显卡攒着的指令里还引用着它们，交出去才真的释放
         if dropped {
-            let _guard = graphics_lock();
+            let _guard = graphics_lock(self.dev.lock.as_ref());
             unsafe { self.ctx.Flush(); }
             // 上一次 Trim 时大纹理还在用。只在主界面释放长顶栏或安静的大屏画布后归还驱动缓存。
             if dropped_strip && !keep && PLUGIN_DEVICES.get().is_none() { relax(&self.dev); }
@@ -456,13 +459,14 @@ pub struct Gfx {
     pub lost: std::cell::Cell<bool>,
     fails: std::cell::Cell<u8>,
     brush: ID2D1SolidColorBrush,
+    last_brush: std::cell::Cell<[u32; 4]>,
     /// ≤18px 用 DEFAULT 让中英文字体各自遵循内嵌规则（微软雅黑纵向贴像素、Segoe UI Variable 对称平滑），常规字略增对比度、粗体克制防发堵；大字和图标保持默认
     p_text: IDWriteRenderingParams,
     p_bold: IDWriteRenderingParams,
     p_smooth: IDWriteRenderingParams,
     rmode: std::cell::Cell<u8>,
     fmts: RefCell<HashMap<(u32, u32, bool, Al), IDWriteTextFormat>>,
-    /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列
+    /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列；值带二次机会标记避免瞬时全清
     widths: RefCell<HashMap<u64, f32>>,
     /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
     lines: Layouts,
@@ -508,6 +512,8 @@ pub struct Gfx {
     lin_grads: RefCell<HashMap<GradientStops, (ID2D1LinearGradientBrush, bool)>>,
     /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
+    /// 实时折射层已可见时跳过静态壁纸折射并关闭重复白边描边
+    pub lens_active: std::cell::Cell<bool>,
     /// 边缘折射位图，尺寸位置不变时复用
     lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
     /// 折射里与底板宽度无关的部分，见 wall::Bend
@@ -587,12 +593,15 @@ impl Gfx {
         Ok((s.cast()?, Some(s), None, RENDER_OLD))
     }
     /// mode：设置里选的画法（RENDER_*，0 为自动）
-    pub fn new(mode: u8) -> Result<Gfx> {
+    pub fn new(mode: u8) -> Result<Gfx> { Self::desktop(mode, false) }
+    fn factory(shared: bool) -> Result<ID2D1Factory> {
+        if let Some(plugin) = PLUGIN_DEVICES.get() { return Ok(plugin.factory.clone()); }
+        let kind = if shared { D2D1_FACTORY_TYPE_MULTI_THREADED } else { D2D1_FACTORY_TYPE_SINGLE_THREADED };
+        unsafe { D2D1CreateFactory(kind, None) }
+    }
+    pub(crate) fn desktop(mode: u8, live: bool) -> Result<Gfx> {
         unsafe {
-            let d2d: ID2D1Factory = match PLUGIN_DEVICES.get() {
-                Some(shared) => shared.factory.clone(),
-                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
-            };
+            let d2d = Self::factory(live)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let (rt, soft, gpu, kind) = Self::backend(&d2d, mode)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -606,20 +615,26 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, font_name: String::new(), custom_family: None, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, last_brush: std::cell::Cell::new([u32::MAX; 4]), p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, font_name: String::new(), custom_family: None, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
     /// 画布坏了（显卡驱动更新、显卡被停用）：照设置重新建一套。画在旧画布上的图片、画刷都不能再用，调用的人要把自己存的图片也丢掉
-    pub fn revive(&mut self, mode: u8) -> Result<()> {
+    pub fn revive(&mut self, mode: u8) -> Result<()> { self.revive_desktop(mode, false) }
+    pub(crate) fn revive_desktop(&mut self, mode: u8, live: bool) -> Result<()> {
         unsafe {
             // 连着坏：这一次不再碰显卡
             let mode = if self.lost.replace(false) && self.kind == RENDER_GPU && self.fails.replace(self.fails.get() + 1) >= 2 { RENDER_CPU } else { mode };
-            let (rt, soft, gpu, kind) = Self::backend(&self.d2d, mode)?;
+            let d2d = Self::factory(live)?;
+            let (rt, soft, gpu, kind) = Self::backend(&d2d, mode)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             rt.SetTextRenderingParams(Some(&self.p_text));
             self.rmode.set(1);
             self.brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
+            self.last_brush.set([u32::MAX; 4]);
+            self.round_stroke.take();
+            self.charge.take();
+            self.d2d = d2d;
             (self.rt, self.soft, self.gpu, self.kind) = (rt, soft, gpu, kind);
             self.grads = Default::default();
             self.lin_grads.take();
@@ -655,6 +670,14 @@ impl Gfx {
         }
     }
     pub fn has_glass(&self) -> bool { self.comp.is_some() || self.acrylic }
+    /// 锁必须属于本次实际创建的设备，重建后不可复用旧工厂的锁。
+    pub(crate) fn shared_d3d(&self) -> Option<(ID3D11Device, ID2D1Multithread)> {
+        if self.kind != RENDER_GPU { return None; }
+        let gpu = self.gpu.as_ref()?;
+        let dev = gpu.dev.d3d.clone();
+        let lock = gpu.dev.lock.clone()?;
+        Some((dev, lock))
+    }
 
     // 主题色
     pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
@@ -714,7 +737,14 @@ impl Gfx {
     pub fn hover(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.08) } }
     pub fn line(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.10) } }
 
-    fn br(&self, c: C) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&c) }; &self.brush }
+    fn br(&self, c: C) -> &ID2D1SolidColorBrush {
+        let key = [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+        if self.last_brush.get() != key {
+            unsafe { self.brush.SetColor(&c) };
+            self.last_brush.set(key);
+        }
+        &self.brush
+    }
 
     pub fn fill(&self, r: R, rad: f32, c: C) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
@@ -832,13 +862,15 @@ impl Gfx {
         }).as_ref()
     }
     fn linear_brush(&self, r: R, angle_deg: f32, stops: &[(f32, C)]) -> Option<ID2D1LinearGradientBrush> {
-        if stops.len() < 2 || stops.len() > 4 { return None; }
-        let rad = angle_deg.to_radians();
-        let (ux, uy) = (rad.cos(), rad.sin());
+        let (uy, ux) = angle_deg.to_radians().sin_cos();
         let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
         let proj = (r.w * 0.5 * ux.abs() + r.h * 0.5 * uy.abs()).max(0.5);
         let p0 = Vector2 { X: cx - ux * proj, Y: cy - uy * proj };
         let p1 = Vector2 { X: cx + ux * proj, Y: cy + uy * proj };
+        self.linear_brush_pts(p0, p1, stops)
+    }
+    fn linear_brush_pts(&self, p0: Vector2, p1: Vector2, stops: &[(f32, C)]) -> Option<ID2D1LinearGradientBrush> {
+        if !(2..=4).contains(&stops.len()) { return None; }
         let mut ds = [D2D1_GRADIENT_STOP::default(); 4];
         for (dst, &(position, color)) in ds.iter_mut().zip(stops) {
             *dst = D2D1_GRADIENT_STOP { position, color };
@@ -898,6 +930,47 @@ impl Gfx {
             self.rt.SetTransform(&old);
         }
     }
+    pub(crate) fn cached_lin_brush(&self, angle_deg: f32, stops: &[(f32, C)]) -> Option<(ID2D1LinearGradientBrush, f32, f32)> {
+        let (uy, ux) = angle_deg.to_radians().sin_cos();
+        let br = self.linear_brush_pts(Vector2 { X: 0.0, Y: 0.0 }, Vector2 { X: 1.0, Y: 0.0 }, stops)?;
+        Some((br, ux, uy))
+    }
+    pub(crate) fn fill_grad_brush(&self, r: R, rad: f32, br: &ID2D1LinearGradientBrush, ux: f32, uy: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let proj = (r.w * 0.5 * ux.abs() + r.h * 0.5 * uy.abs()).max(0.5);
+        unsafe {
+            br.SetStartPoint(Vector2 { X: cx - ux * proj, Y: cy - uy * proj });
+            br.SetEndPoint(Vector2 { X: cx + ux * proj, Y: cy + uy * proj });
+            if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), br); }
+            else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, br); }
+        }
+    }
+    pub(crate) fn get_transform(&self) -> Matrix3x2 {
+        let mut m = Matrix3x2::default();
+        unsafe { self.rt.GetTransform(&mut m); }
+        m
+    }
+    pub(crate) fn set_transform(&self, m: &Matrix3x2) {
+        unsafe { self.rt.SetTransform(m); }
+    }
+    pub(crate) fn set_rot_in(&self, old: &Matrix3x2, cx: f32, cy: f32, deg: f32) -> bool {
+        let rot = deg.rem_euclid(360.0);
+        if rot <= 0.01 || rot >= 359.99 { return false; }
+        let (sn, cs) = rot.to_radians().sin_cos();
+        let (m11, m12, m21, m22) = (cs, sn, -sn, cs);
+        let (m31, m32) = (cx - cx * m11 - cy * m21, cy - cx * m12 - cy * m22);
+        self.set_transform(&Matrix3x2 {
+            M11: m11 * old.M11 + m12 * old.M21,
+            M12: m11 * old.M12 + m12 * old.M22,
+            M21: m21 * old.M11 + m22 * old.M21,
+            M22: m21 * old.M12 + m22 * old.M22,
+            M31: m31 * old.M11 + m32 * old.M21 + old.M31,
+            M32: m31 * old.M12 + m32 * old.M22 + old.M32,
+        });
+        true
+    }
+    pub(crate) fn fill_rect_raw(&self, r: R, rad: f32, c: C) { self.fill_raw(r, rad, c); }
     pub fn fill_grad(&self, r: R, rad: f32, angle_deg: f32, stops: &[(f32, C)]) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         self.fill_grad_raw(r, rad, angle_deg, stops);
@@ -968,7 +1041,13 @@ impl Gfx {
             let Ok(p) = self.d2d.CreatePathGeometry() else { return };
             let Ok(o) = p.Open() else { return };
             o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-            for q in &v[1..] { o.AddLine(at(q)); }
+            thread_local! { static POLY_PTS: RefCell<Vec<Vector2>> = const { RefCell::new(Vec::new()) }; }
+            POLY_PTS.with(|buf| {
+                let mut pts = buf.borrow_mut();
+                pts.clear();
+                pts.extend(v[1..].iter().map(at));
+                o.AddLines(&pts);
+            });
             o.EndFigure(D2D1_FIGURE_END_OPEN);
             if o.Close().is_ok() {
                 if let Ok(g) = p.cast::<ID2D1Geometry>() {
@@ -997,15 +1076,22 @@ impl Gfx {
                 o.BeginFigure(pt(v[0].0, v[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
             }
             let last = v.len() - 1;
-            for i in 0..last {
-                let p0 = v[i.saturating_sub(1)];
-                let p1 = v[i];
-                let p2 = v[i + 1];
-                let p3 = v[(i + 2).min(last)];
-                let cp1 = pt(p1.0 + (p2.0 - p0.0) * k, p1.1 + (p2.1 - p0.1) * k);
-                let cp2 = pt(p2.0 - (p3.0 - p1.0) * k, p2.1 - (p3.1 - p1.1) * k);
-                o.AddBezier(&D2D1_BEZIER_SEGMENT { point1: cp1, point2: cp2, point3: pt(p2.0, p2.1) });
-            }
+            thread_local! { static CURVE_SEGS: RefCell<Vec<D2D1_BEZIER_SEGMENT>> = const { RefCell::new(Vec::new()) }; }
+            CURVE_SEGS.with(|buf| {
+                let mut segs = buf.borrow_mut();
+                segs.clear();
+                segs.reserve(last);
+                for i in 0..last {
+                    let p0 = v[i.saturating_sub(1)];
+                    let p1 = v[i];
+                    let p2 = v[i + 1];
+                    let p3 = v[(i + 2).min(last)];
+                    let cp1 = pt(p1.0 + (p2.0 - p0.0) * k, p1.1 + (p2.1 - p0.1) * k);
+                    let cp2 = pt(p2.0 - (p3.0 - p1.0) * k, p2.1 - (p3.1 - p1.1) * k);
+                    segs.push(D2D1_BEZIER_SEGMENT { point1: cp1, point2: cp2, point3: pt(p2.0, p2.1) });
+                }
+                o.AddBeziers(&segs);
+            });
             if let Some(by) = close_base_y {
                 o.AddLine(pt(v[last].0, by));
                 o.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -1176,7 +1262,13 @@ impl Gfx {
         unsafe {
             let Some((p, o)) = self.rt.GetFactory().ok().and_then(|f| f.CreatePathGeometry().ok()).and_then(|p| Some((p.clone(), p.Open().ok()?))) else { return };
             o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-            for q in &v[1..] { o.AddLine(at(q)); }
+            thread_local! { static POLY_PTS: RefCell<Vec<Vector2>> = const { RefCell::new(Vec::new()) }; }
+            POLY_PTS.with(|buf| {
+                let mut pts = buf.borrow_mut();
+                pts.clear();
+                pts.extend(v[1..].iter().map(at));
+                o.AddLines(&pts);
+            });
             o.EndFigure(D2D1_FIGURE_END_OPEN);
             if o.Close().is_ok() { if let Ok(p) = p.cast::<ID2D1Geometry>() { self.line_path(&p, c, w); } }
         }
@@ -1184,10 +1276,20 @@ impl Gfx {
     /// 圆弧，从正上方顺时针走 v 圈（0..1）；大小不限，边缘平滑
     pub fn arc(&self, at: (f32, f32), rad: f32, v: f32, c: C, w: f32) {
         if v >= 0.999 { return self.stroke(R::new(at.0 - rad, at.1 - rad, 2.0 * rad, 2.0 * rad), rad, c, w); }
+        thread_local! { static ARC_PTS: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) }; }
         let n = (v * 96.0).ceil().max(1.0);
-        let p: Vec<_> = (0..=n as usize).map(|i| { let a = v * i as f32 / n * std::f32::consts::TAU; (at.0 + rad * a.sin(), at.1 - rad * a.cos()) }).collect();
-        self.poly(&p, c, w);
-        for q in [p[0], p[p.len() - 1]] { self.circle(q.0, q.1, w / 2.0, c); }
+        let steps = n as usize;
+        ARC_PTS.with(|buf| {
+            let mut p = buf.borrow_mut();
+            p.clear();
+            p.reserve(steps + 1);
+            for i in 0..=steps {
+                let a = v * i as f32 / n * std::f32::consts::TAU;
+                p.push((at.0 + rad * a.sin(), at.1 - rad * a.cos()));
+            }
+            self.poly(&p, c, w);
+            for q in [p[0], p[steps]] { self.circle(q.0, q.1, w / 2.0, c); }
+        });
     }
     /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
     pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
@@ -1279,7 +1381,10 @@ impl Gfx {
         }
     }
     /// 画布刚建过、换大过：过一阵该看看还用不用得着这么大。问过就清掉
-    pub fn grew(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.grew.take()) }
+    pub fn grew(&self) -> bool {
+        let scratch = self.bend.borrow_mut().take_scratch_growth();
+        self.gpu.as_ref().is_some_and(|u| u.grew.take()) || scratch
+    }
     /// 嵌入插件的面板只需要 BGRA 数据。直接从读回纹理写进消息，省掉临时窗口、DIB 和桌面提交。
     pub(crate) fn panel_reply(&self, ticket: u64, w: u32, h: u32, scale: f32, rows: bool, draw: impl FnOnce(&Gfx)) -> Option<crate::live::render::Reply> {
         crate::raster::bytes(w, h)?;
@@ -1321,7 +1426,7 @@ impl Gfx {
         let (cw, ch) = c.back_room.get().at;
         if cw < w || ch < h { return None; }
         let back = c.back.borrow();
-        let _guard = graphics_lock();
+        let _guard = graphics_lock(u.dev.lock.as_ref());
         unsafe {
             u.mapped(back.as_ref()?, w, h, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, |data| {
                 crate::live::render::Reply::capture(q.ticket, w, h, true, data.contiguous(), |y| data.row(y))
@@ -1360,7 +1465,10 @@ impl Gfx {
         u.grew.set(false);
     }
     /// 近来用不着的大画布放掉；返回过会儿还要不要再看
-    pub fn slim(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.slim()) }
+    pub fn slim(&self) -> bool {
+        self.bend.borrow_mut().release_scratch();
+        self.gpu.as_ref().is_some_and(|u| u.slim())
+    }
     /// 闲下来了：驱动攒着的内存退回去
     pub fn relax(&self) {
         // 主界面保留近期重复使用的画刷，退出设置页后丢弃一次性渐变。
@@ -1376,7 +1484,7 @@ impl Gfx {
         if let Some(u) = &self.gpu {
             // 设备由几个插件共用时，要等整个进程都不画了才能调用，见 worker.rs 的 quiet
             if PLUGIN_DEVICES.get().is_none() { u.quiet_since.set(Some(std::time::Instant::now())); }
-            let _guard = graphics_lock();
+            let _guard = graphics_lock(u.dev.lock.as_ref());
             unsafe {
                 if PLUGIN_DEVICES.get().is_some() { u.dev.d2d.ClearResources(0); }
                 u.ctx.Flush();
@@ -1463,8 +1571,13 @@ impl Gfx {
         if old.is_some() { TEXT_HITS.with(|hits| hits.touch(k)); }
         let l = old.or_else(|| {
             let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
-            let u: Vec<u16> = s.encode_utf16().collect();
-            let l = unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()?;
+            thread_local! { static UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
+            let l = UTF16.with(|buf| {
+                let mut u = buf.borrow_mut();
+                u.clear();
+                u.extend(s.encode_utf16());
+                unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()
+            })?;
             TEXT_HITS.with(|hits| hits.insert(&mut self.lines.borrow_mut(), LAYOUT_LIMIT, k, l.clone()));
             Some(l)
         });
@@ -1496,13 +1609,18 @@ impl Gfx {
     }
     fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
         let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, Al::L) else { return 0.0 };
-        let u: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let Ok(l) = self.dw.CreateTextLayout(&u, &f, 4000.0, 100.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            let _ = l.GetMetrics(&mut m);
-            m.widthIncludingTrailingWhitespace
-        }
+        thread_local! { static UTF16_M: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
+        UTF16_M.with(|buf| {
+            let mut u = buf.borrow_mut();
+            u.clear();
+            u.extend(s.encode_utf16());
+            unsafe {
+                let Ok(l) = self.dw.CreateTextLayout(&u, &f, 4000.0, 100.0) else { return 0.0 };
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = l.GetMetrics(&mut m);
+                m.widthIncludingTrailingWhitespace
+            }
+        })
     }
 
     pub fn bitmap(&self, size: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
@@ -1525,7 +1643,7 @@ impl Gfx {
         let pitch = w.checked_mul(4)?;
         if w == 0 || h == 0 || px.len() < pitch.checked_mul(h)? as usize { return None; }
         let upload = |u: &Gpu| unsafe {
-            let _guard = graphics_lock();
+            let _guard = graphics_lock(u.dev.lock.as_ref());
             let desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_DYNAMIC,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -1554,24 +1672,27 @@ impl Gfx {
             Some((body, rim))
         }).as_ref()
     }
-    /// 液态玻璃的表面光泽：顶部高光、极细的亮边、外侧加深的轮廓
+    /// 液态玻璃的表面光泽：顶部高光、斜向菲涅尔亮边、外侧极细收边。
+    /// 实时折射着色器激活时（lens_active），仅叠加轻盈顶部穹顶光泽，避免重复描边压住光学边缘。
     pub fn liquid(&self, r: R, rad: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 4.0) { return; }
         let Some((body, rim)) = self.grads() else { return };
         let k = if self.dark { 0.62 } else { 1.0 };
+        let live_lens = self.lens_active.get();
         unsafe {
             body.SetStartPoint(Vector2 { X: r.x, Y: r.y });
             body.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            body.SetOpacity(k);
+            body.SetOpacity(if live_lens { k * 0.42 } else { k });
             self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, body);
+            if live_lens { return; }
             for (d, a) in [(1.5, 0.13), (2.6, 0.06)] { self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, a * k * self.edge), 1.2); }
             let q = r.inset(0.5);
             rim.SetStartPoint(Vector2 { X: r.x, Y: r.y });
-            rim.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            rim.SetOpacity((if self.dark { 0.75 } else { 1.0 } * self.edge).min(1.0));
+            rim.SetEndPoint(Vector2 { X: r.x + r.w * 0.18, Y: r.y + r.h });
+            rim.SetOpacity((if self.dark { 0.78 } else { 1.0 } * self.edge).min(1.0));
             self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: (rad - 0.5).max(0.0), radiusY: (rad - 0.5).max(0.0) }, rim, 1.0, None);
         }
-        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.50 } else { 0.20 }), 0.8);
+        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.50 } else { 0.20 } * self.edge).min(1.0)), 0.8);
     }
     /// 退出液态玻璃或壁纸失效时，同时归还显卡位图和 CPU 折射工作区。
     pub(crate) fn clear_refraction(&self) {
@@ -1580,15 +1701,18 @@ impl Gfx {
     }
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
+        if self.lens_active.get() { return; }
         let Some((ox, oy, s)) = self.origin.get() else { return };
         let Some(w) = crate::wall::get().filter(|w| w.has_refraction()) else { return };
+        if crate::lens::has_external_wallpaper_at(ox + (r.x * s) as i32, oy + (r.y * s) as i32) { return; }
         if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
         let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
         let (pw, ph) = ((r.w * s).ceil() as i32 + 1, (r.h * s).ceil() as i32 + 1);
         let key = [x0 as i32 + ox, y0 as i32 + oy, pw, ph, (rad * s) as i32, std::sync::Arc::as_ptr(&w) as usize as i32];
         let mut c = self.lens.borrow_mut();
         if c.as_ref().is_none_or(|c| c.0 != key) {
-            let o = self.bend.borrow_mut().draw(&w, [r.x * s, r.y * s, r.w * s, r.h * s], rad * s, s, (ox, oy));
+            let mut bend = self.bend.borrow_mut();
+            let o = bend.draw(&w, [r.x * s, r.y * s, r.w * s, r.h * s], rad * s, s, (ox, oy));
             let p = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
             *c = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(o.as_ptr() as _), pw as u32 * 4, &p) }.ok().map(|b| (key, b));
         }
@@ -1821,7 +1945,7 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlassShape { Single([f32; 4], f32), Cards(i32, i32) }
 
-struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>> }
+struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>>, lens: RefCell<Option<(crate::lens::Pane, SpriteVisual, CompositionBrush, ID3D11Device)>>, lens_vis: std::cell::Cell<bool> }
 
 /// 滚动中的大部分卡片只有上下边界改变。缓存上次提交的数值，不缓存像素。
 struct GlassCard {
@@ -2091,7 +2215,7 @@ impl Surface {
     pub(crate) fn rest_overlay(&mut self) -> bool {
         if self.shown.get() { return false; }
         let Some(swap) = self.swap.get_mut() else { return false };
-        let _guard = graphics_lock();
+        let _guard = graphics_lock(PLUGIN_DEVICES.get().map(|s| &s.lock));
         if swap.shrink_hidden().is_err() { return false; }
         (self.w, self.h) = (1, 1);
         true
@@ -2130,7 +2254,7 @@ impl Surface {
     pub(crate) fn trim_minimized_settings(&self, g: &Gfx) {
         if self.shown.get() { return; }
         let Some(u) = &g.gpu else { return };
-        let _guard = graphics_lock();
+        let _guard = graphics_lock(u.dev.lock.as_ref());
         unsafe { u.ctx.Flush(); }
         relax(&u.dev);
     }
@@ -2442,7 +2566,7 @@ impl Surface {
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
         target.SetRoot(&s)?;
-        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
+        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default(), lens: Default::default(), lens_vis: std::cell::Cell::new(false) })
     }
 
     /// 物理像素位置与大小；尺寸变化才重建位图
@@ -2473,6 +2597,9 @@ impl Surface {
             (self.x, self.y, self.w, self.h) = (x, y, w, h);
             let POINT { x, y } = self.pos();
             self.place_under(x, y, w, h);
+            if let Some(gl) = &self.glass {
+                if let Some((p, _, _, _)) = gl.lens.borrow().as_ref() { p.place(x, y, w, h); }
+            }
         }
     }
 
@@ -2530,6 +2657,9 @@ impl Surface {
                 gl.visual.Children()?.RemoveAll()?;
                 gl.cards.borrow_mut().clear();
                 gl.visual.SetBrush(&gl.brush)?;
+                if let Some((_, vis, _, _)) = gl.lens.borrow().as_ref() {
+                    gl.visual.Children()?.InsertAtTop(vis)?;
+                }
             }
             let c = &gl.clip;
             let [left, top, right, bottom] = bounds;
@@ -2553,6 +2683,94 @@ impl Surface {
             IsWindow(Some(self.hwnd)).as_bool()
                 && self.under().is_none_or(|u| IsWindow(Some(u)).as_bool())
         }
+    }
+
+    /// 挂载或卸载实时液态玻璃折射子层（挂在 Glass 窗口内的 SpriteVisual，零额外 HWND）
+    pub fn attach_lens(&self, g: &Gfx, on: bool) {
+        let Some(gl) = &self.glass else { return };
+        if !on {
+            if let Some((_, vis, _, _)) = gl.lens.borrow_mut().take() {
+                if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
+            }
+            return;
+        }
+        let Some((dev, _)) = g.shared_d3d() else {
+            if let Some((_, vis, _, _)) = gl.lens.borrow_mut().take() {
+                if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
+            }
+            return;
+        };
+        if gl.lens.borrow().as_ref().is_some_and(|(_, _, _, old_dev)| *old_dev == dev) { return; }
+        if let Some((_, vis, _, _)) = gl.lens.borrow_mut().take() {
+            if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
+        }
+        let Some(pane) = crate::lens::Pane::new(&dev, self.scale) else { return };
+        let mk = || -> Result<(SpriteVisual, CompositionBrush)> {
+            let c = gl.visual.Compositor()?;
+            let surf = unsafe { c.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&pane.chain)? };
+            let brush = c.CreateSurfaceBrushWithSurface(&surf)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            brush.SetHorizontalAlignmentRatio(0.0)?;
+            brush.SetVerticalAlignmentRatio(0.0)?;
+            let brush: CompositionBrush = brush.cast()?;
+            let vis = c.CreateSpriteVisual()?;
+            vis.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            vis.SetBrush(&brush)?;
+            vis.SetIsVisible(false)?;
+            gl.visual.Children()?.InsertAtTop(&vis)?;
+            Ok((vis, brush))
+        };
+        if let Ok((vis, brush)) = mk() {
+            pane.place(self.x, self.y, self.w, self.h);
+            pane.show(self.shown.get());
+            gl.lens_vis.set(false);
+            *gl.lens.borrow_mut() = Some((pane, vis, brush, dev));
+        } else {
+            drop(pane);
+        }
+    }
+
+    pub fn set_lens_over_win(&self, over: bool) {
+        if let Some(gl) = &self.glass {
+            if let Some((p, _, _, _)) = gl.lens.borrow().as_ref() { p.set_over_win(over); }
+        }
+    }
+
+    pub fn set_lens_shape(&self, r: Option<R>, rad: f32, blur: f32, edge: f32, dark: bool) {
+        let Some(gl) = &self.glass else { return };
+        let lens = gl.lens.borrow();
+        let Some((p, vis, _, _)) = lens.as_ref() else { return };
+        let show_win = self.shown.get();
+        let vis_now = match r {
+            Some(r) if r.w > 8.0 && r.h > 8.0 => {
+                let s = self.scale;
+                p.shape([r.x * s, r.y * s, r.w * s, r.h * s], rad * s, blur, edge, dark);
+                p.show(show_win);
+                show_win && p.is_live() && crate::lens::power() > 0.005
+            }
+            _ => {
+                p.show(false);
+                false
+            }
+        };
+        if gl.lens_vis.replace(vis_now) != vis_now {
+            let _ = vis.SetIsVisible(vis_now);
+        }
+    }
+
+    pub fn sync_lens_visible(&self) {
+        if let Some(gl) = &self.glass {
+            if let Some((p, vis, _, _)) = gl.lens.borrow().as_ref() {
+                let vis_now = self.shown.get() && p.is_live() && crate::lens::power() > 0.005;
+                if gl.lens_vis.replace(vis_now) != vis_now {
+                    let _ = vis.SetIsVisible(vis_now);
+                }
+            }
+        }
+    }
+
+    pub fn lens_live(&self) -> bool {
+        self.glass.as_ref().is_some_and(|gl| gl.lens.borrow().as_ref().is_some_and(|(p, _, _, _)| p.is_live() && crate::lens::power() > 0.005))
     }
 
     /// 多块互相分离的玻璃：底层透明，每块是一个带圆角裁剪的子图层
@@ -2660,6 +2878,9 @@ impl Surface {
         unsafe {
             if (was.1, was.2) != (dx, dy) {
                 self.place_under(at.x, at.y, self.w, self.h);
+                if let Some(gl) = &self.glass {
+                    if let Some((p, _, _, _)) = gl.lens.borrow().as_ref() { p.place(at.x, at.y, self.w, self.h); }
+                }
             }
             if let Some(g) = &self.glass { self.dim(g); }
             if let Some(g) = &self.acrylic { g.fade(self.base.get() * a); }
@@ -2780,7 +3001,7 @@ impl Surface {
             // 直接上屏已有完整画面，在原处裁剪重画。分层窗口才借公共画布，从左上角读回。
             let pad = if let Some(u) = &g.gpu {
                 if let Some(s) = self.swap.borrow_mut().as_mut() {
-                    let _guard = graphics_lock();
+                    let _guard = graphics_lock(u.dev.lock.as_ref());
                     if let Err(e) = s.bind(&u.dev, &u.dc, self.w, self.h, part.is_some()) { g.lost(&e); return false; }
                     None
                 } else {
@@ -2813,7 +3034,7 @@ impl Surface {
                 if let Err(e) = &done { g.lost(e); return false; }
                 let Some(p) = pad else {
                     let result = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| {
-                        let _guard = graphics_lock();
+                        let _guard = graphics_lock(u.dev.lock.as_ref());
                         if let DrawMode::Overlay(busy) = mode {
                             if !s.present_now()? { busy.set(true); }
                             Ok(())
@@ -2895,6 +3116,15 @@ impl Surface {
 
     pub fn show(&self, on: bool) {
         self.shown.set(on);
+        if let Some(gl) = &self.glass {
+            if let Some((p, vis, _, _)) = gl.lens.borrow().as_ref() {
+                p.show(on);
+                let vis_now = on && p.is_live() && crate::lens::power() > 0.005;
+                if gl.lens_vis.replace(vis_now) != vis_now {
+                    let _ = vis.SetIsVisible(vis_now);
+                }
+            }
+        }
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         unsafe {
@@ -3839,7 +4069,10 @@ mod tests {
     /// 缓存后平移的充电图标，和每次在原位现抠的画得一样
     #[test]
     fn cached_charge_matches_fresh() {
-        let g = Gfx::new(RENDER_CPU).unwrap();
+        let mut g = Gfx::new(RENDER_CPU).unwrap();
+        g.charge(20., 15., R::new(-13.75, -7.75, 27.5, 15.5)).unwrap();
+        g.revive_desktop(RENDER_CPU, true).unwrap();
+        assert!(g.charge.borrow().is_none());
         for (scale, cx, cy) in [(1.0, 20.0, 15.0), (1.5, 33.37, 15.0), (1.25, 41.9, 14.6), (2.0, 20.25, 15.5)] {
             let mut s = Surface::bare(w!("STATIC"), false, scale).unwrap();
             s.place(0, 0, 160, 64);
