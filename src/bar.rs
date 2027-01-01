@@ -1269,11 +1269,8 @@ impl App {
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::PluginOverflow(z) => {
-                let menu = self.bar.overflow[z].iter().filter_map(|&i| {
-                    let p = self.plugins.list.get(i)?;
-                    let label = if p.bar.text.is_empty() { p.name.clone() } else { format!("{}   {}", p.name, p.bar.text) };
-                    Some(mi(&label, Act::PlugBar(p.id.clone(), r)))
-                }).collect();
+                let menu = self.bar.overflow[z].iter().filter_map(|&i| self.plugins.list.get(i))
+                    .map(|p| bar_plugin_item(p, r)).collect();
                 self.toggle(Kind::Menu(menu),At::Mid(r.x+r.w/2.));
             }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),

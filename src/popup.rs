@@ -102,8 +102,17 @@ pub enum Act {
 }
 
 #[derive(Clone, Debug)]
-pub struct Mi { text: String, hint: String, pub(crate) act: Act, check: bool, on: bool, kind: u8 }
-pub fn mi(t: &str, a: Act) -> Mi { Mi { text: t.into(), hint: String::new(), act: a, check: false, on: true, kind: 0 } }
+pub struct Mi { text: String, hint: String, pub(crate) act: Act, check: bool, on: bool, kind: u8, icon: u32, color: Option<u32> }
+pub fn mi(t: &str, a: Act) -> Mi { Mi { text: t.into(), hint: String::new(), act: a, check: false, on: true, kind: 0, icon: 0, color: None } }
+/// 与文字一起取本次顶栏输出，包含插件动态设置的图标和颜色。
+pub(crate) fn bar_plugin_item(p: &plugin::Plugin, r: R) -> Mi {
+    let label = if p.bar.text.is_empty() { p.name.clone() } else { format!("{}   {}", p.name, p.bar.text) };
+    Mi { icon: p.bar.icon, color: p.bar.color, ..mi(&label, Act::PlugBar(p.id.clone(), r)) }
+}
+
+fn menu_indent(items: &[Mi], icon_size: f32) -> f32 {
+    if items.iter().any(|i| i.icon != 0) { icon_size + 14. } else { 21. }
+}
 pub fn sep() -> Mi { Mi { kind: 1, ..mi("", Act::None) } }
 fn head(t: &str) -> Mi { Mi { kind: 2, on: false, ..mi(t, Act::None) } }
 impl Mi {
@@ -1907,7 +1916,9 @@ impl App {
         let white = rgba(0xFFFFFF, 1.0);
         match &p.kind {
             Kind::Menu(v) => {
-                let w = v.iter().map(|i| g.width(&i.text, 13.0, false) + if i.hint.is_empty() { 0.0 } else { g.width(&i.hint, 12.0, false) + 28.0 }).fold(150.0f32, f32::max).min(420.0) + 48.0;
+                let icon_size = self.cfg.bar_icon;
+                let indent = menu_indent(v, icon_size);
+                let w = v.iter().map(|i| g.width(&i.text, 13.0, false) + if i.hint.is_empty() { 0.0 } else { g.width(&i.hint, 12.0, false) + 28.0 }).fold(150.0f32, f32::max).min(420.0) + 27.0 + indent;
                 if g.dry.get() { return (w, 0.0, 0.0); } // 高度由目标屏幕上的 menu_view 决定
                 let h = v.iter().map(Mi::height).sum::<f32>() + 10.0 - p.max;
                 let bottom = M + h - 5.0;
@@ -1930,9 +1941,12 @@ impl App {
                         let a = if p.sel > 0 { on as u8 as f32 } else { p.hover_amount(g, r, on) };
                         if a > 0.0 { g.fill(r, g.soft(6.0), crate::gfx::opacity(g.accent, a)); }
                         let c = if i.on || i.kind == 3 { crate::gfx::blend(fg, white, a) } else { rgba(if g.dark { 0xFFFFFF } else { 0 }, 0.30) };
-                        if i.check { g.glyph(0xE73E, R::new(r.x + 3.0, y, 16.0, 25.0), 11.0, c); }
-                        g.text(&i.text, R::new(r.x + 21.0, y, r.w - 28.0, 25.0), 13.0, false, Al::L, c);
-                        g.text(&i.hint, R::new(r.x + 21.0, y, r.w - 32.0, 25.0), 12.0, false, Al::R, crate::gfx::blend(fg2, white, a));
+                        if i.icon != 0 {
+                            let col = i.color.map_or(c, |k| crate::gfx::blend(rgba(k, 1.), white, a));
+                            g.glyph(i.icon, R::new(r.x + 7., y, icon_size, r.h), icon_size - 1., col);
+                        } else if i.check { g.glyph(0xE73E, R::new(r.x + 3.0, y, 16.0, 25.0), 11.0, c); }
+                        g.text(&i.text, R::new(r.x + indent, y, r.w - indent - 7., 25.0), 13.0, false, Al::L, c);
+                        g.text(&i.hint, R::new(r.x + indent, y, r.w - indent - 11., 25.0), 12.0, false, Al::R, crate::gfx::blend(fg2, white, a));
                         if i.on { hits.push((hit, i.act.clone())); }
                     }
                     y += i.height();
@@ -5027,6 +5041,25 @@ mod tests {
         assert!(is_recent_system_note(&sys, now));
         assert!(!is_recent_system_note(&old, now));
         assert!(!is_recent_system_note(&loc, now));
+    }
+    #[test]
+    fn overflow_uses_current_bar_icons_and_aligns_mixed_rows() {
+        let mut p = crate::plugin::test_plugin("timer", "name=Timer\nicon=E916");
+        let anchor = R::new(80., 0., 54., 30.);
+        p.bar.icon = 0xE787;
+        p.bar.color = Some(0x29A86B);
+        let icon = bar_plugin_item(&p, anchor);
+        assert_eq!((icon.icon, icon.color), (0xE787, Some(0x29A86B)));
+        assert!(matches!(&icon.act, Act::PlugBar(id, r) if id == "timer" && *r == anchor));
+        p.bar.icon = 0;
+        p.bar.text = "01:30".into();
+        let plain = bar_plugin_item(&p, anchor);
+        assert_eq!(plain.icon, 0);
+        assert_eq!(menu_indent(std::slice::from_ref(&plain), 22.), 21.);
+        let rows = [plain, icon];
+        assert_eq!(menu_indent(&rows, 15.), 29.);
+        assert_eq!(menu_indent(&rows, 22.), 36.);
+        assert_eq!(menu_indent(&[mi("item", Act::None).check(true)], 22.), 21.);
     }
     #[test]
     fn control_cards_keep_their_anchor_and_separate_icon_actions() {
