@@ -61,8 +61,8 @@ struct Gpu {
     ctx: ID3D11DeviceContext,
     dc: ID2D1DeviceContext,
     canvases: [Canvas; 5],
-    /// 最近一次完整绘制的 Dock。只记窗口标识和物理尺寸，缩容时才选择一张可复用的画布。
-    dock_size: std::cell::Cell<(isize, u32, u32)>,
+    /// 最近一次完整绘制的 Dock。只记窗口标识、物理尺寸及是否保留读回纹理。
+    dock_size: std::cell::Cell<(isize, u32, u32, bool)>,
     warm_dock: std::cell::Cell<bool>,
     grew: std::cell::Cell<bool>,
     /// 空闲清理做过一次，此后没有再借画布。绘制热路径只清标志，不查询时钟。
@@ -310,8 +310,9 @@ impl Gpu {
     fn slim(&self) -> bool {
         // 上次主动归还驱动缓存后整整 20 秒都没有再画，不必因更早的峰值再等一轮。
         let quiet = self.quiet_since.take().is_some_and(|at| at.elapsed().as_secs() >= 20);
-        // 单个 Dock 的绘制目标最多保温 2.5 MiB。读回纹理另行释放，不让多屏叠加预算。
-        let (_, w, h) = self.dock_size.get();
+        // 只为最近的一个 Dock 保留目标。2K 分层窗口可连同等尺寸读回纹理一起复用，
+        // 每张最多 2.5 MiB。不新建纹理，也不把其他屏或其他尺寸的读回画布留下。
+        let (_, w, h, readback) = self.dock_size.get();
         let warm = if Room::strip(w, h) || Room::strip(h, w) {
             let c = self.canvas(w, h, false);
             let at = c.room.get().at;
@@ -326,10 +327,15 @@ impl Gpu {
             if quiet { a.peak = (0, 0); b.peak = (0, 0); }
             let slim = if i == 0 { Room::slim } else { Room::slim_strip };
             let old = a.at;
+            let paired = readback && b.at == old;
             let mut v = [slim(&mut a), slim(&mut b)];
             if warm.is_some_and(|d| std::ptr::eq(d, c)) {
                 a.at = old;
                 v[0] = Slim::Small;
+                if paired {
+                    b.at = old;
+                    v[1] = Slim::Small;
+                }
             }
             dropped_strip |= i != 0 && old.0.max(old.1) > 2560 && v[0] == Slim::Drop
                 && (old.0.min(old.1) <= 128 || (quiet && warm.is_none()));
@@ -1193,13 +1199,15 @@ impl Gfx {
         self.panel_reply(0, w, h, scale, false, draw).map(|f| f.raw_pixels())
     }
     /// 多屏共用一个目标。关闭其他屏不影响保温，也不能在多屏交替绘制时反复推迟回收。
-    pub(crate) fn dock_size(&self, hwnd: HWND, w: i32, h: i32) {
+    pub(crate) fn dock_size(&self, hwnd: HWND, w: i32, h: i32, screen_long: i32) {
+        let (w, h) = if screen_long <= 2560 { (w, h) } else { (0, 0) };
         let Some(u) = &self.gpu else { return };
         let key = hwnd.0 as isize;
         if (w <= 0 || h <= 0) && u.dock_size.get().0 != key { return; }
-        let next = (key, w.max(0) as u32, h.max(0) as u32);
-        let (_, a, b) = u.dock_size.replace(next);
-        if (a, b) != (next.1, next.2) && u.warm_dock.take() { u.grew.set(true); }
+        let paired = (2048..=2560).contains(&screen_long) && w > 0 && h > 0;
+        let next = (key, w.max(0) as u32, h.max(0) as u32, paired);
+        let (_, a, b, keep_back) = u.dock_size.replace(next);
+        if (a, b, keep_back) != (next.1, next.2, next.3) && u.warm_dock.take() { u.grew.set(true); }
     }
     /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
@@ -1207,7 +1215,7 @@ impl Gfx {
         let Some(u) = &self.gpu else { return };
         // 面板退出后不再持有最多 96 个不同色标的设备画刷。保留字体和共享设备。
         self.lin_grads.borrow_mut().clear();
-        u.dock_size.set((0, 0, 0));
+        u.dock_size.set((0, 0, 0, false));
         u.warm_dock.set(false);
         for c in &u.canvases {
             *c.pad.borrow_mut() = None;
@@ -3279,33 +3287,65 @@ mod tests {
         };
         draw(2560, 60);
         draw(1910, 214);
-        g.dock_size(HWND::default(), 1910, 214);
+        g.dock_size(HWND::default(), 1910, 214, 1920);
         let idle = || {
             u.quiet_since.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(21)));
             assert!(!u.slim());
             assert!(u.canvases.iter().all(|c| c.back.borrow().is_none()));
             u.canvases.iter().filter_map(|c| c.pad.borrow().as_ref().map(|_| c.room.get().at)).collect::<Vec<_>>()
         };
-        g.dock_size(HWND(1 as _), 0, 0);
+        g.dock_size(HWND(1 as _), 0, 0, 1920);
         assert_eq!(idle(), [(2560, 256)]);
         g.grew();
         unsafe { drop(u.pad(1910, 214).unwrap()); }
         assert!(!g.grew());
         draw(214, 1910);
-        g.dock_size(HWND::default(), 214, 1910);
+        g.dock_size(HWND::default(), 214, 1910, 1920);
         assert!(g.grew());
-        g.dock_size(HWND(1 as _), 1910, 214);
-        g.dock_size(HWND::default(), 214, 1910);
+        g.dock_size(HWND(1 as _), 1910, 214, 1920);
+        g.dock_size(HWND::default(), 214, 1910, 1920);
         assert!(!g.grew());
         assert_eq!(idle(), [(256, 2048)]);
         draw(3840, 60);
         draw(2546, 286);
-        g.dock_size(HWND::default(), 2546, 286);
+        g.dock_size(HWND::default(), 2546, 286, 1920);
         assert!(idle().is_empty());
         draw(1910, 214);
-        g.dock_size(HWND::default(), 1910, 214);
-        g.dock_size(HWND::default(), 0, 0);
+        g.dock_size(HWND::default(), 1910, 214, 1920);
+        g.dock_size(HWND::default(), 0, 0, 1920);
         assert!(idle().is_empty());
+    }
+    #[test]
+    fn qhd_dock_reuses_one_existing_pair_until_the_monitor_changes() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let u = g.gpu.as_ref().unwrap();
+        let draw = |w, h| unsafe {
+            drop(u.pad(w, h).unwrap());
+            drop(u.back(w, h).unwrap());
+        };
+        let idle = || {
+            u.quiet_since.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(21)));
+            assert!(!u.slim());
+            u.canvases.iter().filter_map(|c| c.back.borrow().as_ref().map(|_| c.back_room.get().at)).collect::<Vec<_>>()
+        };
+        draw(2560, 60);
+        draw(1910, 214);
+        g.dock_size(HWND::default(), 1910, 214, 2560);
+        assert_eq!(idle(), [(2560, 256)]);
+        g.grew();
+        draw(1910, 214);
+        assert!(!g.grew());
+        draw(214, 1910);
+        g.dock_size(HWND::default(), 214, 1910, 2560);
+        assert_eq!(idle(), [(256, 2048)]);
+        g.grew();
+        g.dock_size(HWND::default(), 214, 1910, 1920);
+        assert!(g.grew());
+        assert!(idle().is_empty());
+        draw(1910, 214);
+        g.dock_size(HWND::default(), 1910, 214, 3840);
+        assert!(idle().is_empty());
+        assert!(u.canvases.iter().all(|c| c.pad.borrow().is_none()));
     }
     #[test]
     fn quiet_period_is_cancelled_by_even_one_new_draw() {

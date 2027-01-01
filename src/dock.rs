@@ -1033,7 +1033,7 @@ impl App {
         if self.cfg.has("tasks") { self.bar.dirty = true; }
         let mut c = self.cfg.o;
         self.dock.pos = c.dock_pos;
-        if !c.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0); self.dock.release_disabled(); self.dock.dirty = true; return; }
+        if !c.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0, 0); self.dock.release_disabled(); self.dock.dirty = true; return; }
         // 沿着哪条边、从哪里开始、有多长
         let (a0, sw) = self.dock_span();
         let extra = |c: &Opts| if c.magnify { (c.mag_scale - 1.0) * c.icon * 4.0 } else { 0.0 };
@@ -1119,7 +1119,7 @@ impl App {
         if self.full || !self.cfg.dock_on() {
             self.dock.carry = None;
             self.dock.sweep.set(vec![], (0, 0), 1.0);
-            if !self.cfg.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0); return self.dock.release_disabled(); }
+            if !self.cfg.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0, 0); return self.dock.release_disabled(); }
         }
         let spotted = !self.dock.spots.is_empty();
         self.dock.spots.clear();
@@ -1502,8 +1502,7 @@ impl App {
         if part.is_none() {
             // 4K 屏在较低缩放下也可能只有一条很短的 Dock，仍按大屏的空闲策略回收。
             let long = (self.screen.right - self.screen.left).max(self.screen.bottom - self.screen.top);
-            let (w, h) = if long <= 2560 { (surf.w, surf.h) } else { (0, 0) };
-            self.g.dock_size(surf.hwnd, w, h);
+            self.g.dock_size(surf.hwnd, surf.w, surf.h, long);
         }
         self.dock.buffers = buffers;
         self.dock.spots = spots;
