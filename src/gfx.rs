@@ -305,14 +305,6 @@ impl Gpu {
         }
         Ok(std::cell::RefMut::map(p, |p| p.as_mut().unwrap()))
     }
-    /// 大屏 Dock 首次唤醒只为实际像素分配读回纹理。只初始化已空的槽，
-    /// 不缩放绘制目标、不替换仍可用的纹理，也不改变 2K 的保留策略。
-    fn cold_back(&self, w: u32, h: u32) {
-        let c = self.canvas(w, h, true);
-        if c.back.borrow().is_none() && c.back_room.get().at == (0, 0) {
-            c.back_room.set(Room { at: (w, h), ..Default::default() });
-        }
-    }
     /// 读回用的，至少 w×h；真要读回时才建
     unsafe fn back(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
         self.quiet_since.set(None);
@@ -328,16 +320,30 @@ impl Gpu {
         Ok(t)
     }
     /// 在有界的复制期间共享设备，离开后才可写入插件管道。
-    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
+    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, cold: bool, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
         unsafe {
             self.last_panel.set(None);
             let back = self.back(w, h)?;
             let _guard = graphics_lock();
-            self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
+            // 只有大屏 Dock 从空闲恢复的整帧，才尝试对齐纹理的整体复制。
+            // 两者都由 desc 创建，同格式、单采样、单子资源。映射仍只读有效像素。
+            if cold && Self::whole_copy(&pad.tex, &back, w, h) {
+                self.ctx.CopyResource(&back, &pad.tex);
+            } else {
+                self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
+            }
             self.mapped(&back, w, h, 0, copy)
         }
     }
 
+    // 复用更大画布时允许至多 15% 的额外面积。不能只凭请求大小推断底层纹理大小。
+    unsafe fn whole_copy(src: &ID3D11Texture2D, dst: &ID3D11Texture2D, w: u32, h: u32) -> bool {
+        let (mut a, mut b) = (D3D11_TEXTURE2D_DESC::default(), D3D11_TEXTURE2D_DESC::default());
+        src.GetDesc(&mut a);
+        dst.GetDesc(&mut b);
+        (a.Width, a.Height) == (b.Width, b.Height)
+            && Room::area((a.Width, a.Height)) * 20 <= Room::area((w, h)) * 23
+    }
     // 调用者持有设备锁，且已确认读回纹理内的有效矩形。
     unsafe fn mapped<T>(&self, back: &ID3D11Texture2D, w: u32, h: u32, flags: u32, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1265,7 +1271,7 @@ impl Gfx {
                 u.dc.SetTarget(None);
                 result?;
             }
-            u.readback(&pad, w, h, |data| {
+            u.readback(&pad, w, h, false, |data| {
                 if rows { u.last_panel.set(Some((ticket, w, h))); }
                 crate::live::render::Reply::capture(ticket, w, h, rows, data.contiguous(), |y| data.row(y))
             })
@@ -1815,7 +1821,7 @@ pub struct Surface {
     stock: HGDIOBJ,
     /// 调整尺寸时可能还握着旧位图，不能只看句柄判断新画布已就绪。
     dib_failed: bool,
-    /// 大屏 Dock 空闲回收后，第一次完整读回不再预留连续调节尺寸的余量。
+    /// 大屏 Dock 首次整帧恢复，允许使用尺寸匹配的整体读回。
     cold_dib: std::cell::Cell<bool>,
     pub x: i32,
     pub y: i32,
@@ -2745,10 +2751,10 @@ impl Surface {
                     if reveal && !self.shown.get() { self.show(true); }
                     return true;
                 };
-                if self.cold_dib.take() && part.is_none() { u.cold_back(pw, ph); }
+                let cold = self.cold_dib.take() && part.is_none();
                 // 读回这一块，写进窗口的位图
                 let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
-                let ok = u.readback(&p, pw, ph, |data| self.bits(|to, _| {
+                let ok = u.readback(&p, pw, ph, cold, |data| self.bits(|to, _| {
                     for y in 0..ph as usize {
                         to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
                     }
@@ -3477,24 +3483,17 @@ mod tests {
         assert!(u.canvases[1].pad.borrow().is_none() && u.canvases[1].back.borrow().is_none());
     }
     #[test]
-    fn cold_dock_readback_only_seeds_an_empty_staging_texture() {
+    fn cold_dock_whole_copy_requires_matching_targets_and_bounds_padding() {
         let g = Gfx::new(RENDER_CPU).unwrap();
         let gpu = g.gpu.as_ref().unwrap();
-        let dims = (2546, 286);
-        let room = gpu.canvas(dims.0, dims.1, true);
-        assert!(Room::area(Room::up(dims)) > Room::area(dims));
-        gpu.cold_back(dims.0, dims.1);
-        assert_eq!(room.back_room.get().at, dims);
-        assert!(room.back.borrow().is_none() && room.pad.borrow().is_none());
+        let (w, h) = (2546, 286);
         unsafe {
-            let tex = gpu.back(dims.0, dims.1).unwrap();
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            tex.GetDesc(&mut d);
-            assert_eq!((d.Width, d.Height), dims);
-            gpu.cold_back(2480, 284);
-            assert_eq!(gpu.back(2480, 284).unwrap().as_raw(), tex.as_raw());
-            let bigger = gpu.back(2546, 295).unwrap();
-            assert_ne!(bigger.as_raw(), tex.as_raw());
+            let src = gpu.pad(w, h).unwrap();
+            let dst = gpu.back(w, h).unwrap();
+            assert!(Gpu::whole_copy(&src.tex, &dst, w, h));
+            assert!(!Gpu::whole_copy(&src.tex, &dst, w, 270));
+            let bigger = gpu.back(2816, h).unwrap();
+            assert!(!Gpu::whole_copy(&src.tex, &bigger, w, h));
         }
     }
 
