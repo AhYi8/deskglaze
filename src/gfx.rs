@@ -247,6 +247,38 @@ pub const RENDER_GPU: u8 = 1;
 pub const RENDER_CPU: u8 = 2;
 pub const RENDER_OLD: u8 = 3;
 
+type Layouts = RefCell<HashMap<u64, IDWriteTextLayout>>;
+
+/// 排版跟随切换器窗口，短时间重开复用，切换布局或字体时丢弃旧尺寸。
+#[derive(Default)]
+pub(crate) struct SwitcherText {
+    key: std::cell::Cell<(u8, u8)>,
+    lines: Layouts,
+}
+
+impl SwitcherText {
+    pub(crate) fn paint<T>(&self, g: &Gfx, view: u8, draw: impl FnOnce() -> T) -> T {
+        #[cfg(all(test, not(feature = "shot")))]
+        if *switcher_handles::SHARED_TEXT { return draw(); }
+        let key = (view, g.font);
+        // 最大网格 8×6。留足常规、选中、页脚与翻页的空间，限制动态标题的累积。
+        if self.key.replace(key) != key || self.lines.borrow().len() > 192 {
+            self.lines.borrow_mut().clear();
+        }
+        // 只在绘制期间换入，避免每次画字都判断是哪种面板。展开栈时也要归还公共缓存。
+        struct Restore<'a>(&'a Layouts, &'a Layouts);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.swap(self.1); }
+        }
+        self.lines.swap(&g.lines);
+        let _restore = Restore(&self.lines, &g.lines);
+        draw()
+    }
+
+    #[cfg(all(test, not(feature = "shot")))]
+    pub(crate) fn len(&self) -> usize { self.lines.borrow().len() }
+}
+
 pub struct Gfx {
     dw: IDWriteFactory,
     /// 画到哪里都经过它：有显卡时是显卡上的画布，否则是软件画布
@@ -269,7 +301,7 @@ pub struct Gfx {
     /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列
     widths: RefCell<HashMap<u64, f32>>,
     /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
-    lines: RefCell<HashMap<u64, IDWriteTextLayout>>,
+    lines: Layouts,
     /// 以原点为中心的充电闪电和它周围的镂空。抠一次要几毫秒，形状又不变，用时只平移
     charge: RefCell<Option<(ID2D1Geometry, ID2D1Geometry)>>,
     /// 当前生效的裁剪区，完全落在外面的不画
@@ -1151,6 +1183,29 @@ impl Gfx {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
         };
         unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as _), w * 4, &p).ok() }
+    }
+
+    /// 概览一帧上传大量备用截图时，用短期动态纹理减少上传后留下的内存。
+    /// 和普通位图共用 BGRA 预乘格式、96 DPI 和同一图形设备。
+    pub(crate) fn switcher_bitmap(&self, w: u32, h: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+        let pitch = w.checked_mul(4)?;
+        if w == 0 || h == 0 || px.len() < pitch.checked_mul(h)? as usize { return None; }
+        let upload = |u: &Gpu| unsafe {
+            let _guard = graphics_lock();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Gpu::desc((w, h))
+            };
+            let src = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: pitch, SysMemSlicePitch: 0 };
+            let mut tex = None;
+            u.dev.CreateTexture2D(&desc, Some(&src), Some(&mut tex)).ok()?;
+            let surface = tex?.cast::<IDXGISurface>().ok()?;
+            Some(u.dc.CreateBitmapFromDxgiSurface(&surface, None).ok()?.into())
+        };
+        self.gpu.as_ref().filter(|_| self.kind == RENDER_GPU).and_then(upload)
+            .or_else(|| self.bitmap_wh(w, h, px))
     }
 
     fn grads(&self) -> Option<&(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)> {

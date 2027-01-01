@@ -1345,6 +1345,7 @@ impl App {
             self.switcher_cancel_any(0);
         }
         crate::winkey::set_alt_tab_skip_full(self.cfg.alt_tab_skip_full);
+        admin::switcher(self.alt_tab_reg && !cfg!(feature = "shot"), self.cfg.alt_tab_skip_full);
     }
 
     fn hotkeys(&mut self) {
@@ -1697,6 +1698,7 @@ impl App {
         }
         if n.alt_tab_skip_full != old.alt_tab_skip_full {
             crate::winkey::set_alt_tab_skip_full(n.alt_tab_skip_full);
+            admin::switcher(self.alt_tab_reg && !cfg!(feature = "shot"), n.alt_tab_skip_full);
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
@@ -3647,6 +3649,7 @@ impl App {
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_HELPER => {
                 admin::keys_again();
+                admin::switcher(self.alt_tab_reg && !cfg!(feature = "shot"), self.cfg.alt_tab_skip_full);
                 fx::helper_back();
                 self.draw_prefs();
             }

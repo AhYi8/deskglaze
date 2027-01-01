@@ -78,7 +78,8 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | App panel → File search in Spotlight | Off by default. Type two or more characters to look up local files and folders by name. Auto tries a running Everything instance first, then Windows Search. Select a result with the arrow keys and press Enter to open it |
 | Windows & hotkeys → Hotkeys → Win + number for Dock apps | Off by default. Win + 1 through Win + 0 select the first ten apps or groups on the pointer’s screen. Press again to cycle an app’s windows. The launcher, separators and plugins don’t count |
-| Windows & hotkeys → Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
+| Windows & hotkeys → Window switcher | Enable custom `Alt+Tab` and choose a layout and material. Off by default. You can keep the Windows switcher for full-screen apps |
+| Windows & hotkeys → Layouts | Select a preview to change layouts. Adjust the size, spacing and grid dimensions for Classic cards or choose which side to place the Sidebar on |
 | Appearance → Materials & panels | Adjust glass, opacity, shadow direction and distance. Liquid glass uses system blur, highlights and wallpaper refraction along the Dock edges. |
 | System → Animations & performance | Adjust animation speed, the Genie effect and window wobble. Turn on **Recording compatibility** to pause window effects and background preview capture, then turn it off after recording |
 | System → Displays | With multiple monitors connected, toggle the Dock and top bar per display and choose where the tray, island and alerts appear |
@@ -90,6 +91,17 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 **Control center** lets you manage Wi-Fi, Bluetooth, brightness, volume and audio output. Press `Esc` or click another window to close it. Open Resource monitor to sort apps by CPU or memory usage and end a task after confirmation.
 
 **Notification center** groups alerts by app. Reading Windows notifications requires permission in Windows privacy settings. When DeskGlaze shows its own banners, it temporarily disables the corresponding Windows banners and restores them when you turn the option off or quit.
+
+**Alt+Tab window switcher**
+
+With the display delay enabled, tap to switch immediately. Hold Alt or press Tab again to show the switcher. Release Alt to confirm or press Esc to cancel. Type letters to filter by title, app name or pinyin. Use Backspace to delete a letter or press 1–9 to activate the corresponding window.
+
+- **Classic cards** keeps the scrolling grid. **App icons** groups windows by app. Use Left and Right to change apps, Up and Down to choose a window in the same app. Tab and Shift+Tab always cycle through individual windows in recent order.
+- **Compact list** shows icons and titles. **Sidebar** arranges live previews along one edge of the screen.
+- **Stage** enlarges the selection next to a strip of previews on the left. **Overview** fits previews to the screen. **Activities** adds a search prompt and a clickable app bar. These three layouts cover the current display only while switching and leave the original windows in place.
+- In the six new layouts, scroll the mouse wheel to change the selection. Overview and Activities show up to 24 windows at a time and follow the selection across pages.
+
+To switch from elevated windows such as Task Manager, enable Admin Helper under System → General and update it to version 4. Windows asks for confirmation during installation or update. Ctrl+Alt+Tab always opens the Windows switcher.
 
 **Chat previews**
 

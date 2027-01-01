@@ -364,6 +364,14 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
         WM_NOTE if wp.0 == NOTE_SEAM => seam::check(),
         WM_NOTE => emit(Ev::Note(wp.0)),
+        WM_ALTTAB if wp.0 == 1 => {
+            match winkey::receive_helper_switch() {
+                Some(winkey::AltTabEv::Step { delta, sid, is_new, .. }) => emit(Ev::AltTabStep(delta, sid, is_new)),
+                Some(winkey::AltTabEv::Up(sid)) => emit(Ev::AltTabUp(sid)),
+                Some(winkey::AltTabEv::Cancel(sid)) => emit(Ev::AltTabCancel(sid)),
+                None => {}
+            }
+        }
         WM_ALTTAB => {
             while let Some(ev) = winkey::pop_alttab_event() {
                 match ev {

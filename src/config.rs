@@ -172,7 +172,8 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
+        switcher_style = 0, 5; switcher_view = 0, 7; switcher_side = 0, 2;
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
         lang = 0, crate::lang::OPTIONS.len() as u8; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
@@ -1081,6 +1082,14 @@ mod tests {
         assert!(!look_ok("switcher_here", "1"));
         assert_eq!((d.switcher_w, d.switcher_cols, d.switcher_rows, d.switcher_gap), (208.0, 5.0, 3.0, 10.0));
         assert_eq!((d.switcher_style, d.switcher_alpha, d.switcher_radius), (0, 0.80, 0.0));
+        assert_eq!((d.switcher_view, d.switcher_side), (0, 0));
+        for i in 0..7 {
+            let cfg = Config::parse(&format!("switcher_view={i}\nswitcher_side=1\nswitcher_style=2\n"));
+            let cfg = Config::parse(&cfg.text());
+            assert_eq!((cfg.switcher_view, cfg.switcher_side, cfg.switcher_style), (i, 1, 2));
+        }
+        let invalid = Config::parse("switcher_view=7\nswitcher_side=2");
+        assert_eq!((invalid.switcher_view, invalid.switcher_side), (0, 0));
         // 旧配置中残留的 switcher_h 会被自动忽略，不影响解析
         let c = Config::parse("alt_tab=1\nalt_tab_skip_full=1\nswitcher_delay_on=0\nswitcher_delay=240\nswitcher_here=1\nswitcher_w=260\nswitcher_h=180\nswitcher_cols=6\nswitcher_rows=4\nswitcher_gap=14\nswitcher_style=2\nswitcher_alpha=0.65\nswitcher_radius=18\n");
         let rt = Config::parse(&c.text());

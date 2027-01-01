@@ -447,6 +447,7 @@ pub struct Popup {
     /// 按住了展开的分组里的一个：(哪个, 从哪里)，拖开就拖回 Dock 上
     pub pull: Option<crate::fan::Pull>,
     thumbs: Vec<crate::preview::Live>,
+    pub(crate) switcher_text: std::cell::OnceCell<Box<crate::gfx::SwitcherText>>,
     pub(crate) preview_bitmaps: crate::wincard::ShotBitmaps,
     pub fade: crate::fade::Fade,
     /// 面板里的过渡：滚动、换页、滑动、高亮。设置窗口有自己的一份（App::glide）
@@ -550,7 +551,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -1596,6 +1597,7 @@ impl App {
         let own = self.cfg.panel_radius;
         match k {
             Kind::Apps if self.view() == 2 => 0.0,
+            Kind::Switcher if crate::switcher::views::View::from_id(self.cfg.switcher_view).full() => 0.0,
             Kind::Apps if self.cfg.apps_radius > 0.0 => self.cfg.apps_radius,
             Kind::Switcher if self.cfg.switcher_radius > 0.0 => self.cfg.switcher_radius,
             Kind::Settings => if soft { 18.0 } else { 11.0 },
@@ -1691,8 +1693,9 @@ impl App {
         let hang = |x: f32, gap: f32| if self.cfg.low() {
             (x, sh - self.cfg.bar_bot() - gap - h - M)
         } else { from_top(x, gap) };
-        // 全屏的应用面板铺满屏幕
-        let full = matches!(p.kind, Kind::Apps) && self.view() == 2;
+        let switch_view = matches!(p.kind, Kind::Switcher).then(|| crate::switcher::views::View::from_id(self.cfg.switcher_view));
+        let full = matches!(p.kind, Kind::Apps) && self.view() == 2
+            || switch_view.is_some_and(|v| v.full());
         let spot = matches!(p.kind, Kind::Apps) && self.view() == 6;
         let apps_pos = if matches!(p.kind, Kind::Apps) && !full { self.cfg.apps_pos } else { 0 };
         let apps_box = (apps_pos > 0).then(|| self.apps_bounds());
@@ -1704,6 +1707,8 @@ impl App {
         } else {
             match if full { At::Center } else { at } {
                 _ if spot => ((sw - fw) / 2.0, sh * 0.20),
+                _ if switch_view == Some(crate::switcher::views::View::Sidebar) =>
+                    (if self.cfg.switcher_side == 1 { sw - fw } else { 0. }, (sh - fh) / 2.),
                 At::Below(x) => hang(x - M, if matches!(p.kind, Kind::Notes) { 6. } else { 4. }),
                 At::BelowRight(x) => hang(x - w - M, 6.),
                 At::Mid(x) => hang(x - fw / 2.0, 6.),
@@ -1761,10 +1766,12 @@ impl App {
                 && p.surf.shown.get()
                 && (p.surf.x, p.surf.y, p.surf.w, p.surf.h) == (dst_x, dst_y, dst_w, dst_h)
         });
+        let rad = self.pop_rad(&p.kind);
+        let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
+        let mut look = self.pop_look(&p.kind);
+        // 铺满时没有边缘，液态玻璃的亮边和折射没有意义。局部重画也要保持相同材质。
+        if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; }
         if let Some(parts) = fast_parts {
-            let rad = self.pop_rad(&p.kind);
-            let plate = R::new(M, M, w, h);
-            let look = self.pop_look(&p.kind);
             hits.clear();
             let all_ok = p.surf.draw_parts(&self.g, &parts, |g, idx, clip| {
                 self.switcher.paint_clip.set(Some(clip));
@@ -1788,11 +1795,6 @@ impl App {
         p.surf.place(dst_x, dst_y, dst_w, dst_h);
         // 大小变了是一张新的空画布，必须整个画
         let part = self.glide.part.get().filter(|_| matches!(p.kind, Kind::Settings) && was == (p.surf.w, p.surf.h));
-        let rad = self.pop_rad(&p.kind);
-        let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
-        let mut look = self.pop_look(&p.kind);
-        // 铺满时没有边缘，液态玻璃的亮边和折射没有意义
-        if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; }
         let (blur, op) = (look.0 < crate::config::CLEAR, if look.0 == crate::config::LIQUID { self.g.blur.max(0.75) } else { 1.0 });
         // 通知中心由一张张分离的卡片组成，没有整块底板
         let loose = matches!(p.kind, Kind::Notes);
@@ -1952,6 +1954,8 @@ impl App {
             Kind::Notes => self.notes(g, p, hits),
             Kind::Apps => self.apps(g, p, hits),
             Kind::Settings => self.settings(g, p, hits),
+            Kind::Switcher if !g.dry.get() => p.switcher_text.get_or_init(Default::default)
+                .paint(g, self.cfg.switcher_view, || self.switcher_content(g, p, hits, thumbs)),
             Kind::Switcher => self.switcher_content(g, p, hits, thumbs),
             Kind::Tray => {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻

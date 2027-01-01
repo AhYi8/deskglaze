@@ -377,6 +377,7 @@ static DOUBLE_SIG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DOUBLE_VIA_HK: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static DOUBLE_GEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static ALTTAB_ON: AtomicBool = AtomicBool::new(false);
+static HELPER: AtomicBool = AtomicBool::new(false);
 static SKIP_FULL: AtomicBool = AtomicBool::new(false);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
@@ -540,7 +541,8 @@ fn is_ui_hung_now() -> bool {
     let hung_api = unsafe { IsHungAppWindow(target) }.as_bool();
     is_ui_unresponsive(
         unsafe { GetTickCount64() },
-        UI_ALIVE_MS.load(SeqCst),
+        // 助手和 UI 不在一个进程，UI 的周期心跳不可见。只看目标窗口和队列应答超时。
+        if HELPER.load(SeqCst) { 0 } else { UI_ALIVE_MS.load(SeqCst) },
         PENDING_STEP_AT.load(SeqCst),
         hung_api,
     )
@@ -915,7 +917,7 @@ fn push_alttab_ev(ev: AltTabEv) -> bool {
     let mut q = ALT_QUEUE.lock().unwrap();
     if !q.push(ev) { return false; }
     PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
-    let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(0), LPARAM(0)).is_ok() };
+    let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(HELPER.load(SeqCst) as usize), LPARAM(0)).is_ok() };
     if !ok {
         q.rollback_back(ev);
         PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
@@ -1078,8 +1080,12 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let prev_mode = ALT_MODE.get();
                 let fg_snap = if fresh_alt_tab && alt_seen_down && !ui_hung { FgSnap::capture() } else { None };
                 let sys_switcher_fg = fg_snap.as_ref().is_some_and(FgSnap::is_system_switcher);
+                // 助手不参与普通窗口的切换。面板取得前台后，原来的助手会话继续到 Alt 松开。
+                let helper_pass = fresh_alt_tab && prev_mode == AltMode::Idle && HELPER.load(SeqCst)
+                    && (k.flags.0 & LLKHF_INJECTED.0 != 0 || !fg_snap.as_ref().is_some_and(|s| crate::admin::elevated_window(s.hwnd)));
                 let yield_system = fresh_alt_tab
                     && (!alt_seen_down
+                        || helper_pass
                         || ui_hung
                         || sys_switcher_fg
                         || (SKIP_FULL.load(SeqCst) && prev_mode == AltMode::Idle && is_fg_fullscreen_for(fg_snap.as_ref())));
@@ -1332,7 +1338,7 @@ pub fn set_winv_open(on: bool) {
 /// 开关 Alt+Tab 窗口切换监听
 pub fn set_alt_tab(on: bool, quiet: bool) {
     clear_alttab_queue();
-    if on { ui_heartbeat(); }
+    if on && !HELPER.load(SeqCst) { ui_heartbeat(); }
     let prev = ALTTAB_ON.swap(on, SeqCst);
     if prev != on {
         ALT_GEN.fetch_add(1, SeqCst);
@@ -1342,6 +1348,56 @@ pub fn set_alt_tab(on: bool, quiet: bool) {
 
 pub fn set_alt_tab_skip_full(on: bool) { SKIP_FULL.store(on, SeqCst); }
 pub fn set_target(ctl: HWND) { TARGET.store(ctl.0 as isize, SeqCst); }
+
+pub fn helper_target(main: HWND) {
+    HELPER.store(true, SeqCst);
+    set_target(main);
+}
+
+pub fn helper_switch(on: bool, skip_full: bool) {
+    set_alt_tab_skip_full(skip_full);
+    if ALTTAB_ON.load(SeqCst) != on { set_alt_tab(on, true); }
+}
+
+// 进程间只约定六种操作。主程序自己分配会话编号，和普通快切共用去重及取消逻辑。
+fn switch_code(ev: AltTabEv) -> usize {
+    match ev {
+        AltTabEv::Step { delta, is_new, .. } => 1 + usize::from(delta < 0) + 2 * usize::from(!is_new),
+        AltTabEv::Up(_) => 5,
+        AltTabEv::Cancel(_) => 6,
+    }
+}
+
+pub fn take_helper_switch() -> usize {
+    let Some(ev) = pop_alttab_event() else { return 0 };
+    finish_alttab_event();
+    switch_code(ev)
+}
+
+fn helper_event(active: &mut u64, code: usize) -> Option<AltTabEv> {
+    match code {
+        1..=4 => {
+            if code > 2 && *active == 0 { return None; }
+            let is_new = code <= 2 || is_session_ended(*active);
+            if is_new { *active = next_session_id(); }
+            Some(AltTabEv::Step { sid: *active, is_new, delta: if code % 2 == 1 { 1 } else { -1 }, at: now_ms() })
+        }
+        5 | 6 if *active != 0 => {
+            let sid = std::mem::take(active);
+            Some(if code == 5 { AltTabEv::Up(sid) } else { AltTabEv::Cancel(sid) })
+        }
+        _ => None,
+    }
+}
+
+pub fn receive_helper_switch() -> Option<AltTabEv> {
+    thread_local! { static ACTIVE: Cell<u64> = const { Cell::new(0) }; }
+    if !ALTTAB_ON.load(SeqCst) { ACTIVE.set(0); return None; }
+    let mut active = ACTIVE.get();
+    let ev = helper_event(&mut active, crate::admin::take_switch());
+    ACTIVE.set(active);
+    ev
+}
 
 /// 退出前关闭所有监听并结束钩子线程
 pub fn stop() {
@@ -1491,6 +1547,20 @@ mod tests {
         assert_eq!(run(&[(Some(0), true, false, 0), (Some(0), false, false, 40), (Some(0), true, false, 100), (Some(0), false, false, 140), (Some(0), true, false, 200), (Some(0), false, false, 240), (Some(0), true, false, 300), (Some(0), false, false, 340)], 1), [0, 0]);
         // Ctrl 后接 Alt 不触发
         assert!(run(&[(Some(0), true, false, 0), (Some(0), false, false, 40), (Some(1), true, false, 100), (Some(1), false, false, 140)], 0b11).is_empty());
+    }
+
+    #[test]
+    fn helper_switch_actions_are_scoped_to_a_local_session() {
+        let mut active = 0;
+        for code in [0, 3, 4, 5, 6, 7, usize::MAX] { assert!(helper_event(&mut active, code).is_none()); }
+        for code in [1, 4, 3, 5, 2, 6] {
+            let old = active;
+            let ev = helper_event(&mut active, code).unwrap();
+            assert_eq!(switch_code(ev), code);
+            assert_ne!(ev.sid(), 0);
+            if code > 2 { assert_eq!(ev.sid(), old); }
+            assert_eq!(active == 0, code >= 5);
+        }
     }
 
     #[test]

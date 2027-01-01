@@ -2550,6 +2550,8 @@ impl App {
     }
 
     fn tab_switcher(&self, r: &mut Rows) {
+        use crate::switcher::views::{View, NAMES};
+        let view = View::from_id(self.cfg.switcher_view);
         if r.sec == 0 {
             r.head_badge(t!("set.apps.open"), t!("set.experimental"));
             self.switcher_hotkey(r);
@@ -2563,9 +2565,41 @@ impl App {
                 r.switch(t!("set.switcher.skip_full"), t!("set.switcher.skip_full.sub"), self.cfg.alt_tab_skip_full, Act::Toggle("alt_tab_skip_full"));
             }
             r.head(t!("set.apps.view"));
+            r.dropdown(t!("set.switcher.view"), "switcher_view", &NAMES);
             r.pick(t!("set.material"), "switcher_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
             if self.cfg.switcher_style != 0 { r.slide(t!("set.tint"), "switcher_alpha", pc); }
-            r.slide(t!("set.radius"), "switcher_radius", auto_px);
+            if !view.full() { r.slide(t!("set.radius"), "switcher_radius", auto_px); }
+            return;
+        }
+        r.head(t!("set.switcher.view"));
+        r.seen(t!("set.switcher.view"), &NAMES.map(tr).join(" "));
+        r.bind("switcher_view");
+        let cols = if r.w >= 540. { 4 } else { 3 };
+        let width = (r.w - 36. - 8. * (cols - 1) as f32) / cols as f32;
+        let height = (width * 0.56).clamp(56., 90.) + 32.;
+        for (i, key) in NAMES.iter().enumerate() {
+            let q = R::new(r.cx + 18. + (i % cols) as f32 * (width + 8.),
+                r.y + (i / cols) as f32 * (height + 8.), width, height);
+            if !r.g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
+                let selected = i == self.cfg.switcher_view as usize;
+                let g = r.g;
+                g.fill(q, 10., if selected { opacity(g.accent, 0.16) } else if r.over(q) { g.hover() } else { g.card() });
+                if selected { g.stroke(q.inset(0.8), 9., g.accent, 1.6); }
+                crate::switcher::views::sample(g, View::from_id(i as u8),
+                    R::new(q.x + 6., q.y + 6., width - 12., height - 34.), self.cfg.switcher_side == 1);
+                let label = tr(key);
+                let size = if g.width(label, 12., selected) > width - 6. { 10.5 } else { 12. };
+                g.text(label, R::new(q.x + 2., q.y + height - 27., width - 4., 24.), size, selected, Al::C, g.fg());
+            }
+            r.hit(q, Act::Pick("switcher_view", i as u8));
+        }
+        r.y += NAMES.len().div_ceil(cols) as f32 * (height + 8.);
+        if view == View::Sidebar {
+            r.pick(t!("set.position"), "switcher_side", &[t!("set.left.side"), t!("set.right.side")]);
+        }
+        if view == View::Icons { r.note(t!("set.switcher.icons.note")); }
+        if view != View::Grid {
+            r.note(t!("set.switcher.note"));
             return;
         }
         r.slide(t!("set.switcher.size"), "switcher_w", px);
