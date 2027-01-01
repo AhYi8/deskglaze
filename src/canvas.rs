@@ -51,15 +51,20 @@ pub enum Op {
     CurveU([f32; 7], Paint, Option<Paint>, Vec<f32>),
 }
 
+const B64_LUT: [i8; 128] = {
+    let mut t = [-1i8; 128];
+    let mut i = 0;
+    while i < 26 { t[(b'A' + i) as usize] = i as i8; t[(b'a' + i) as usize] = (i + 26) as i8; i += 1; }
+    let mut d = 0;
+    while d < 10 { t[(b'0' + d) as usize] = (d + 52) as i8; d += 1; }
+    t[b'-' as usize] = 62;
+    t[b'_' as usize] = 63;
+    t
+};
 fn u64_b64_val(b: u8) -> Option<u32> {
-    Some(match b {
-        b'A'..=b'Z' => (b - b'A') as u32,
-        b'a'..=b'z' => (b - b'a' + 26) as u32,
-        b'0'..=b'9' => (b - b'0' + 52) as u32,
-        b'-' => 62,
-        b'_' => 63,
-        _ => return None,
-    })
+    if b >= 128 { return None; }
+    let v = B64_LUT[b as usize];
+    (v >= 0).then_some(v as u32)
 }
 fn decode_u12_vals(s: &str, signed: bool, max_n: usize) -> Option<Vec<f32>> {
     let b = s.as_bytes();
@@ -118,18 +123,55 @@ fn ink_alpha(s: &str) -> Option<(Ink, f32)> {
     }
 }
 
+fn fast_f32(s: &str) -> Option<f32> {
+    let b = s.as_bytes();
+    if b.is_empty() { return None; }
+    let (neg, mut i) = if b[0] == b'-' { (true, 1) } else { (false, 0) };
+    if i >= b.len() { return None; }
+    let mut int_part = 0u64;
+    let mut digits = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        digits += 1;
+        if digits > 9 { return s.parse::<f32>().ok(); }
+        int_part = int_part * 10 + (b[i] - b'0') as u64;
+        i += 1;
+    }
+    let mut frac_part = 0u64;
+    let mut flen = 0usize;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            digits += 1;
+            if digits > 9 || flen >= 7 { return s.parse::<f32>().ok(); }
+            frac_part = frac_part * 10 + (b[i] - b'0') as u64;
+            flen += 1;
+            i += 1;
+        }
+    }
+    if i != b.len() || digits == 0 { return s.parse::<f32>().ok(); }
+    const POW10: [f64; 8] = [1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7];
+    let v = (int_part as f64 + frac_part as f64 * POW10[flen]) as f32;
+    Some(if neg { -v } else { v })
+}
+
 fn paint(s: &str) -> Option<Paint> {
+    if s.as_bytes().first() == Some(&b'#') && matches!(s.len(), 7 | 9) {
+        // #RRGGBB@1 与 #RRGGBBAA 等长，前者仍需交给 ink_alpha。
+        if let Some(c) = ink(s) { return Some(Paint::Solid(c, 1.0)); }
+    }
     if let Some(inner) = s.strip_prefix("g(").and_then(|t| t.strip_suffix(')')) {
         let mut parts = inner.split(',');
-        let deg = parts.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?.rem_euclid(360.0);
-        let mut colors = Vec::with_capacity(4);
+        let deg = fast_f32(parts.next()?).filter(|n| n.is_finite())?.rem_euclid(360.0);
+        let mut colors = [(Ink::Fg, 1.0f32); 4];
+        let mut len = 0usize;
         for p in parts {
-            if colors.len() >= 4 { return None; }
-            colors.push(ink_alpha(p)?);
+            if len >= 4 { return None; }
+            colors[len] = ink_alpha(p)?;
+            len += 1;
         }
-        if colors.len() < 2 { return None; }
-        let last = (colors.len() - 1) as f32;
-        return Some(Paint::Grad(deg, colors.into_iter().enumerate().map(|(i, (c, a))| (i as f32 / last, c, a)).collect()));
+        if len < 2 { return None; }
+        let last = (len - 1) as f32;
+        return Some(Paint::Grad(deg, colors[..len].iter().enumerate().map(|(i, &(c, a))| (i as f32 / last, c, a)).collect()));
     }
     let (c, a) = ink_alpha(s)?;
     Some(Paint::Solid(c, a))
@@ -147,8 +189,8 @@ pub(crate) fn op(s: &str) -> Option<Op> {
         r = rest;
         (!token.is_empty()).then_some(token)
     };
-    fn num(s: Option<&str>) -> Option<f32> { s?.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(-4000.0, 4000.0)) }
-    fn glow_of(s: Option<&str>) -> f32 { s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 24.0)).unwrap_or(0.0) }
+    fn num(s: Option<&str>) -> Option<f32> { fast_f32(s?).filter(|n| n.is_finite()).map(|n| n.clamp(-4000.0, 4000.0)) }
+    fn glow_of(s: Option<&str>) -> f32 { s.and_then(fast_f32).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 24.0)).unwrap_or(0.0) }
     macro_rules! nums { ($n:expr) => {{ let mut a = [0f32; $n]; for x in &mut a { *x = num(word())?; } a }} }
     Some(match word()? {
         "rect" => {
@@ -322,6 +364,27 @@ fn sample_grad(rg: &ResolvedGrad, t: f32) -> C {
     let i = (u.floor() as usize).min(rg.len - 2);
     lerp_c(rg.stops[i].1, rg.stops[i + 1].1, u - i as f32)
 }
+// 镜像频谱按柱序离散采样，渐变角度不改变柱子的排列方向。
+fn mirror_bar_colors(grad: Option<&ResolvedGrad>, base: C, n: usize) -> impl Iterator<Item = C> + '_ {
+    let step = if n > 1 { 1.0 / (n - 1) as f32 } else { 0.0 };
+    (0..n).map(move |i| grad.map_or(base, |g| sample_grad(g, i as f32 * step)))
+}
+
+#[derive(Debug, PartialEq)]
+enum GridDot { Lit, Peak, Dim }
+
+// 相邻点的光晕可覆盖其他列或其他行。按列从底部往上画，保留半透明叠加顺序。
+#[inline]
+fn grid_dots(vals: &[f32], peaks: &[f32], rows: usize, mut dot: impl FnMut(usize, usize, GridDot)) {
+    for (col, (&value, &peak)) in vals.iter().zip(peaks).enumerate() {
+        let lit = (value * rows as f32).round() as usize;
+        let peak_row = if peak > 0.08 { ((peak * rows as f32).floor() as usize).min(rows - 1) } else { rows };
+        for row in 0..rows {
+            let kind = if row < lit { GridDot::Lit } else if row == peak_row { GridDot::Peak } else { GridDot::Dim };
+            dot(col, row, kind);
+        }
+    }
+}
 fn resolve_paint(g: &Gfx, p: &Paint, mul_a: f32) -> (C, Option<ResolvedGrad>) {
     match p {
         Paint::Solid(i, a) => {
@@ -338,6 +401,24 @@ fn resolve_paint(g: &Gfx, p: &Paint, mul_a: f32) -> (C, Option<ResolvedGrad>) {
             (out[0].1, Some(ResolvedGrad { deg: *deg, len: n, stops: out }))
         }
     }
+}
+
+// 面板空闲后调色盘已归还。先连续建立色标和画刷，再按原顺序填充，避免交替创建和提交。
+// 只处理能完整放进缓存的冷帧。热帧和混合图形沿用逐条路径。
+fn cold_rects(g: &Gfx, r: R, k: f32, ops: &[Op]) -> bool {
+    if !g.cold_palette(ops.len()) || !ops.iter().all(|op|
+        matches!(op, Op::RectEx(_, Paint::Grad(..), glow) if *glow <= 0.0)) { return false; }
+    let mut batch = Vec::with_capacity(ops.len());
+    for op in ops {
+        let Op::RectEx([a, b, w, h, rad], paint, _) = op else { return false };
+        let q = R::new(r.x + a * k, r.y + b * k, w * k, h * k);
+        if q.w <= 0.0 || q.h <= 0.0 || g.out(q, 1.0) { continue; }
+        let Some(rg) = resolve_paint(g, paint, 1.0).1 else { return false };
+        let Some(brush) = g.cached_lin_brush(rg.deg, &rg.stops[..rg.len]) else { return false };
+        batch.push((q, (rad * k).clamp(0.0, (q.w.min(q.h) / 2.0).max(0.0)), brush));
+    }
+    for (q, rad, (br, ux, uy)) in batch { g.fill_grad_brush(q, rad, &br, ux, uy); }
+    true
 }
 
 /// 兼容原有 6 参数调用（面板/灵动岛等）
@@ -364,6 +445,7 @@ pub fn draw_with_cover(
     let thick = |n: f32| (n * k).clamp(0.3, 100.0);
     let mut pts_buf: Vec<(f32, f32)> = Vec::new();
     g.clip(Some(r));
+    if cold_rects(g, r, k, v) { g.clip(None); return; }
     for o in v {
         match o {
             Op::Rect([a, b, w, h, rad], i) => g.fill(R::new(x(*a), y(*b), w * k, h * k), (rad * k).clamp(0.0, (w.min(*h) * k / 2.0).max(0.0)), c(*i)),
@@ -492,16 +574,16 @@ pub fn draw_with_cover(
                 let bx0 = x(*x0);
                 let gs = if *glow > 0.0 { *glow * k } else { 0.0 };
                 let (base_c, grad) = resolve_paint(g, p, 1.0);
-                let inv_n = if n > 1 { 1.0 / (n - 1) as f32 } else { 0.0 };
                 if *mode == b'm' {
                     let mdh = mh * 0.8;
-                    for (i, &v) in vals.iter().enumerate() {
+                    // 即便同色，前一柱的倒影也可能与后一柱的光晕重叠，不能拆成多次批绘。
+                    let colors = mirror_bar_colors(grad.as_ref(), base_c, n);
+                    for ((i, &v), col) in vals.iter().enumerate().zip(colors) {
                         let px = bx0 + i as f32 * (bw + gp);
                         let uh = (v * um).max(mh);
                         let dh = (v * dm).max(mdh);
                         let rad = bw.min(uh) * *rad_k;
                         let drad = bw.min(dh) * *rad_k;
-                        let col = if let Some(ref rg) = grad { sample_grad(rg, i as f32 * inv_n) } else { base_c };
                         let rr = R::new(px, by - uh, bw, uh);
                         if gs > 0.0 {
                             for (pad, mul) in [(gs, 0.12), (gs * 0.45, 0.24)] {
@@ -512,22 +594,26 @@ pub fn draw_with_cover(
                         g.fill(R::new(px, by + 2.0 * k, bw, dh), drad, C { a: col.a * 0.24, ..col });
                     }
                 } else {
-                    let gp0 = (gs > 0.0).then(|| (gs, resolve_paint(g, p, 0.12)));
-                    let gp1 = (gs > 0.0).then(|| (gs * 0.45, resolve_paint(g, p, 0.24)));
+                    let hoist = |g: &Gfx, sc: C, gr: &Option<ResolvedGrad>| {
+                        gr.as_ref().and_then(|rg| g.cached_lin_brush(rg.deg, &rg.stops[..rg.len])).map(|b| (sc, Some(b))).unwrap_or((sc, None))
+                    };
+                    let gp0 = (gs > 0.0).then(|| { let (sc, gr) = resolve_paint(g, p, 0.12); (gs, hoist(g, sc, &gr)) });
+                    let gp1 = (gs > 0.0).then(|| { let (sc, gr) = resolve_paint(g, p, 0.24); (gs * 0.45, hoist(g, sc, &gr)) });
+                    let core = hoist(g, base_c, &grad);
                     for (i, &v) in vals.iter().enumerate() {
                         let px = bx0 + i as f32 * (bw + gp);
                         let bh = (v * um).max(mh);
                         let rad = bw.min(bh) * *rad_k;
                         let rr = R::new(px, by - bh, bw, bh);
                         for gp_opt in [&gp0, &gp1] {
-                            if let Some((pad, (sc, ref gr))) = gp_opt {
+                            if let Some((pad, (sc, ref br))) = gp_opt {
                                 let g_rect = R::new(rr.x - *pad, rr.y - *pad, rr.w + *pad * 2.0, rr.h + *pad * 2.0);
-                                if let Some(ref rg) = gr { g.fill_grad(g_rect, rad + *pad, rg.deg, &rg.stops[..rg.len]); }
+                                if let Some((b, ux, uy)) = br { g.fill_grad_brush(g_rect, rad + *pad, b, *ux, *uy); }
                                 else { g.fill(g_rect, rad + *pad, *sc); }
                             }
                         }
-                        if let Some(ref rg) = grad { g.fill_grad(rr, rad, rg.deg, &rg.stops[..rg.len]); }
-                        else { g.fill(rr, rad, base_c); }
+                        if let Some((b, ux, uy)) = &core.1 { g.fill_grad_brush(rr, rad, b, *ux, *uy); }
+                        else { g.fill(rr, rad, core.0); }
                     }
                 }
             }
@@ -545,31 +631,44 @@ pub fn draw_with_cover(
                 let (base_c, grad) = resolve_paint(g, p, 1.0);
                 let inv_h = if half > 1 { 1.0 / (half - 1) as f32 } else { 0.0 };
                 let step_deg = 360.0 / n as f32;
+                let old_tf = g.get_transform();
+                let mut touched_tf = false;
                 for i in 0..n {
                     let idx = if i < half { i } else { n - 1 - i };
                     let v = half_vals[idx];
-                    let angle_deg = i as f32 * step_deg - 90.0;
-                    let rad = angle_deg.to_radians();
-                    let (ca, sa) = (rad.cos(), rad.sin());
+                    // 与 rrect_passes 一致，零高和负高的柱子也不绘制光晕。
                     let bh = mh + v * sp;
+                    if bw <= 0.0 || bh <= 0.0 { continue; }
+                    let angle_deg = i as f32 * step_deg - 90.0;
+                    let (sa, ca) = angle_deg.to_radians().sin_cos();
                     let dist = rr0 + bh * 0.5;
                     let bx = pcx + ca * dist;
                     let by = pcy + sa * dist;
                     let col = if let Some(ref rg) = grad { sample_grad(rg, idx as f32 * inv_h) } else { base_c };
                     let gg = if v > 0.42 { gs } else { 0.0 };
-                    g.rrect_passes(bx, by, bw, bh, angle_deg + 90.0, gg, |draw_one| {
-                        if gg > 0.0 {
-                            for (pad, mul) in [(gg, 0.12), (gg * 0.45, 0.24)] {
-                                draw_one(bw + pad * 2.0, bh + pad * 2.0, brad + pad, C { a: col.a * mul, ..col }, None);
-                            }
+                    let reach = (bw + gg * 2.0).hypot(bh + gg * 2.0) * 0.5 + 1.0;
+                    if g.out(R::new(bx - reach, by - reach, reach * 2.0, reach * 2.0), 1.0) { continue; }
+                    let deg = angle_deg + 90.0;
+                    if g.set_rot_in(&old_tf, bx, by, deg) {
+                        touched_tf = true;
+                    } else if touched_tf {
+                        g.set_transform(&old_tf);
+                        touched_tf = false;
+                    }
+                    if gg > 0.0 {
+                        for (pad, mul) in [(gg, 0.12), (gg * 0.45, 0.24)] {
+                            let (pw, ph) = (bw + pad * 2.0, bh + pad * 2.0);
+                            g.fill_rect_raw(R::new(bx - pw * 0.5, by - ph * 0.5, pw, ph), brad + pad, C { a: col.a * mul, ..col });
                         }
-                        draw_one(bw, bh, brad, col, None);
-                    });
+                    }
+                    g.fill_rect_raw(R::new(bx - bw * 0.5, by - bh * 0.5, bw, bh), brad, col);
                 }
+                if touched_tf { g.set_transform(&old_tf); }
             }
             Op::MGrid([x0, y0, w, h, cols_f, rows_f], peak_p, p, vals, peaks) => {
                 let cols = cols_f.floor() as usize;
                 let rows = rows_f.floor() as usize;
+                if vals.len() != cols || peaks.len() != cols || !(1..=32).contains(&rows) { continue; }
                 let pad_x = 12.0 * k;
                 let pad_y = 10.0 * k;
                 let bx = x(*x0);
@@ -586,36 +685,26 @@ pub fn draw_with_cover(
                 let peak_col = if let Some(ref rg) = peak_g { rg.stops[0].1 } else { peak_c };
                 let (base_c, grad) = resolve_paint(g, p, 1.0);
                 let inv_r = if rows > 1 { 1.0 / (rows - 1) as f32 } else { 0.0 };
-                let mut row_cols = [rgba(0, 0.0); 32];
-                for (row, dst) in row_cols.iter_mut().take(rows).enumerate() {
-                    *dst = if let Some(ref rg) = grad { sample_grad(rg, row as f32 * inv_r) } else { base_c };
+                let mut dots = [(0.0, rgba(0, 0.0)); 32];
+                for (row, (cy, color)) in dots.iter_mut().take(rows).enumerate() {
+                    *cy = by + bh - pad_y - (row as f32 + 0.5) * cell_h;
+                    *color = grad.as_ref().map_or(base_c, |g| sample_grad(g, row as f32 * inv_r));
                 }
-                for col in 0..cols {
+                let gs = 3.0 * k;
+                grid_dots(vals, peaks, rows, |col, row, kind| {
                     let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
-                    let lit = (vals[col] * rows as f32).round() as usize;
-                    let pk_v = peaks[col];
-                    let has_pk = pk_v > 0.08;
-                    let pk_row = ((pk_v * rows as f32).floor() as usize).min(rows - 1);
-                    for row in 0..rows {
-                        let cy = by + bh - pad_y - (row as f32 + 0.5) * cell_h;
-                        if row < lit {
-                            let rc = row_cols[row];
-                            if row + 2 >= rows {
-                                let gs = 3.0 * k;
-                                g.circle(cx, cy, rad + gs, C { a: rc.a * 0.12, ..rc });
-                                g.circle(cx, cy, rad + gs * 0.45, C { a: rc.a * 0.26, ..rc });
-                            }
-                            g.circle(cx, cy, rad, rc);
-                        } else if has_pk && row == pk_row {
-                            let gs = 3.0 * k;
-                            g.circle(cx, cy, r_peak + gs, C { a: peak_col.a * 0.12, ..peak_col });
-                            g.circle(cx, cy, r_peak + gs * 0.45, C { a: peak_col.a * 0.26, ..peak_col });
-                            g.circle(cx, cy, r_peak, peak_col);
-                        } else {
-                            g.circle(cx, cy, r_dim, dim_c);
-                        }
+                    let (cy, color) = dots[row];
+                    let (radius, ink, glow) = match kind {
+                        GridDot::Lit => (rad, color, row + 2 >= rows),
+                        GridDot::Peak => (r_peak, peak_col, true),
+                        GridDot::Dim => (r_dim, dim_c, false),
+                    };
+                    if glow {
+                        g.circle(cx, cy, radius + gs, C { a: ink.a * 0.12, ..ink });
+                        g.circle(cx, cy, radius + gs * 0.45, C { a: ink.a * 0.26, ..ink });
                     }
-                }
+                    g.circle(cx, cy, radius, ink);
+                });
             }
             Op::CurveU([w, x0, step, base_y, amp, tension, glow], stroke_p, fill_p, vals) => {
                 pts_buf.clear();
@@ -698,6 +787,10 @@ mod tests {
         assert_eq!(ink_alpha("accent@0.5"), Some((Ink::Accent, 0.5)));
         assert_eq!(ink_alpha("fg@9"), Some((Ink::Fg, 1.0)));
         assert_eq!(ink_alpha("#12345678@0.5"), None);
+        assert_eq!(parse("rect 0 0 20 20 0 #ff0000@1"), [Op::Rect([0., 0., 20., 20., 0.], Ink::Rgb(0xff0000))]);
+        assert_eq!(paint("#ff0000@0"), Some(Paint::Solid(Ink::Rgb(0xff0000), 0.0)));
+        assert_eq!(paint("#ff0000ff"), Some(Paint::Solid(Ink::Rgba(0xff0000ff), 1.0)));
+        assert!(paint("#ff0000@x").is_none());
         assert!(matches!(paint("g(0,#FF0000,#00FF00,#0000FF80)"), Some(Paint::Grad(d, v)) if d == 0.0 && v.len() == 3));
         assert!(paint("g(0,#FF0000)").is_none());
         assert!(matches!(&parse("rect 0 0 10 20 5 #FF2E97 6")[..], [Op::RectEx(_, Paint::Solid(Ink::Rgb(0xFF2E97), 1.0), 6.0)]));
@@ -718,5 +811,57 @@ mod tests {
         assert!(parse("mgrid 0 0 480 112 2 8 #FF2E97 #38D3F5 AA __AA").is_empty());
         assert!(matches!(&parse("curveu 2.6 0 8 60 48 0.92 6 g(0,#FF2E97,#38D3F5) none 1 AA__")[..], [Op::CurveU(_, _, None, v)] if (v[0] + 1.0).abs() < 1e-4 && (v[1] - 1.0).abs() < 1e-4));
         assert!(parse("bars m 6 66 1900 1.8 5.6 52 37 3 0 0.5 #FFFFFF AAA").is_empty());
+    }
+    #[test]
+    fn mirror_gradient_samples_columns_in_order_at_every_angle() {
+        let red = rgba(0xff0000, 1.0);
+        let blue = rgba(0x0000ff, 0.5);
+        assert_eq!(mirror_bar_colors(None, blue, 2).map(|c| (c.b, c.a)).collect::<Vec<_>>(), [(1.0, 0.5); 2]);
+        for deg in [0.0, 90.0, 180.0] {
+            let grad = ResolvedGrad { deg, len: 2, stops: [(0.0, red), (1.0, blue), (0.0, red), (0.0, red)] };
+            let colors = |n| mirror_bar_colors(Some(&grad), red, n).map(|c| (c.r, c.b, c.a)).collect::<Vec<_>>();
+            assert_eq!(colors(1), [(1.0, 0.0, 1.0)]);
+            assert_eq!(colors(3), [(1.0, 0.0, 1.0), (0.5, 0.5, 0.75), (0.0, 1.0, 0.5)]);
+        }
+    }
+    #[test]
+    fn overlapping_grid_preserves_column_order_and_lit_priority() {
+        use GridDot::*;
+        let mut dots = Vec::new();
+        grid_dots(&[0.0, 0.5, 1.0], &[1.0, 0.08, 0.75], 2, |x, y, kind| dots.push((x, y, kind)));
+        assert_eq!(dots, [(0, 0, Dim), (0, 1, Peak), (1, 0, Lit), (1, 1, Dim), (2, 0, Lit), (2, 1, Lit)]);
+    }
+    #[test]
+    fn fast_f32_matches_std_parse() {
+        for s in ["0", "-0", "0.0", "123.4", "-45.678", "1920", "0.0001", "99999.999", "1e-5", "1234567890", "NaN", "inf", "", "-", ".", "12."] {
+            let a = fast_f32(s);
+            let b = s.parse::<f32>().ok();
+            match (a, b) {
+                (Some(x), Some(y)) if (x.is_nan() && y.is_nan()) || x == y => {}
+                (Some(x), Some(y)) => assert!((x - y).abs() <= 1e-5 * y.abs().max(1.0), "{s}: fast={x} std={y}"),
+                (None, None) => {}
+                _ => panic!("{s}: fast={a:?} std={b:?}"),
+            }
+        }
+    }
+    #[test]
+    #[ignore = "性能基准：测量典型 dock-beats 340 指令帧的 canvas::parse 吞吐"]
+    fn parse_dock_beats_bench() {
+        let cmds: Vec<String> = (0..340).map(|i| {
+            if i % 5 == 0 {
+                format!("circle {:.1} {:.1} 2.4 #70F6FF39", 10.0 + i as f32 * 3.5, 42.0 + (i % 17) as f32)
+            } else {
+                format!("rect {:.1} {:.1} 4.2 {:.1} 2.1 #FFA7CF", 8.0 + i as f32 * 3.5, 22.0 + (i % 9) as f32, 6.0 + (i % 35) as f32)
+            }
+        }).collect();
+        let joined = cmds.join(";");
+        let n = 2000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            sink = sink.wrapping_add(parse(&joined).len());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("CANVAS_BEATS_PARSE n={n} bytes={} ops=340 avg_us={us:.2} sink={sink}", joined.len());
     }
 }

@@ -3,6 +3,12 @@
 const { parse, stringify } = JSON, S = String;
 const i = parse(info), on = new Map(), timers = new Map(), calls = new Map();
 let seq = 0;
+// Ignore built-in handlers installed by extend. Once a plugin registers a
+// callback keep the process warm, even if it later changes subscriptions.
+let trackCallbacks = false;
+function interactive() {
+  if (trackCallbacks) { n.interactive(); trackCallbacks = false; }
+}
 const data = Object.create(null);
 try { Object.assign(data, parse(n.saved)); } catch {}
 const has = k => Object.prototype.hasOwnProperty.call(data, k);
@@ -91,7 +97,7 @@ let tree, overlay, actions, elements;
 const pages=new Map();
 function renderPanel() {
   actions=new Map(); elements=new Map();
-  const action=fn=>{const k="@ui/"+actions.size;actions.set(k,fn);return k;};
+  const action=fn=>{interactive();const k="@ui/"+actions.size;actions.set(k,fn);return k;};
   const visit=(node,depth=0)=>{
     if(depth>12) throw RangeError("UI depth");
     if(Array.isArray(node))return node.flatMap(x=>visit(x,depth+1));
@@ -210,12 +216,14 @@ const desk = {
   events: {emit:(name,data)=>sendBus("event","*",name,data), on:(name,fn)=>desk.on("bus:"+name,fn)},
   plugins: { call:invoke, expose(name,allow,fn,version=1) {
     if(!Array.isArray(allow) || typeof fn!=="function") throw TypeError("service requires caller ids and function");
+    interactive();
     const entry={allow:[...allow],fn,version}; services.set(name,entry); return ()=>services.get(name)===entry&&services.delete(name);
   }},
   id: i.id, instance: i.id.split('~')[1] ?? '',
   commands: {
     register(id,opts,fn) {
       if (!/^[a-zA-Z0-9._-]{1,48}$/.test(id) || typeof fn!=='function' || commands.size>=32) throw new TypeError('command');
+      interactive();
       commands.set(id,fn); extra.commands[id]=S(opts.title??id); publish();
       return () => {commands.delete(id); delete extra.commands[id]; publish();};
     }
@@ -223,7 +231,7 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: (...a) => put(0, a.at(-1)), sub: v => put(1, text(v)), menu: v => list(2, v), panel, island: (...a) => put(4, a.at(-1)), control: v => put(5, v),
   layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
+    const m = i.bridge || v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
   islandHost: {focus:id=>rpc("islandFocus",id), render: frame => {extra.frame=frame; publish();}, onChange: fn => desk.on("islandState",fn) },
@@ -236,6 +244,7 @@ const desk = {
   set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
+    interactive();
     if (name === 'peers') n.wantPeers(true);
     if (!on.has(name)) on.set(name, []);
     on.get(name).push(fn);
@@ -310,9 +319,28 @@ Object.assign(globalThis, {
       ...(extend && {arrayBuffer:async()=>n.bytes(r.body,binary)})};
   }),
 });
-if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes});
+let specHandler;
+if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,registerSpectrum:fn=>{
+  specHandler=fn;
+  desk.on('spectrum.detail',fn);
+}});
+trackCallbacks = true;
 return {
-  event(name, json) {
+  event(name, json, pre, scaled) {
+    if (name === 'spectrum.detail') {
+      const list = on.get(name);
+      // 退订替换数组，订阅追加元素。固定本帧长度，回调中新加的监听器从下一帧接收原始整数。
+      const count = list?.length ?? 0;
+      if (!count) return true;
+      if (scaled && (count !== 1 || list[0] !== specHandler)) return false;
+      const d = scaled ? pre : parse(json);
+      for (let k = 0; k < count; k++) try {
+        const f = list[k];
+        if (f === specHandler) f(d, !!scaled, count > 1);
+        else f(d);
+      } catch (e) { n.fail(e); }
+      return;
+    }
     const d = parse(json);
     if (name==="response") {
       const q=requests.get(d.seq);

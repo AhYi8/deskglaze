@@ -133,8 +133,25 @@ impl Shop {
         if !ok_tab { return false; }
         let q = find.trim();
         if q.is_empty() { return true; }
-        let all = format!("{} {} {} {} {} {} {} {}", e.name, e.desc, e.about.join(" "), e.notes.join(" "), e.by, e.id, e.kind, self.label(&e.kind)).to_lowercase();
-        q.to_lowercase().split_whitespace().all(|w| all.contains(w))
+        let label = self.label(&e.kind);
+        let has = |hay: &str, needle: &str| {
+            if hay.is_ascii() && needle.is_ascii() {
+                hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            } else {
+                hay.to_lowercase().contains(needle)
+            }
+        };
+        let q_low = q.to_lowercase();
+        q_low.split_whitespace().all(|w| {
+            has(&e.name, w)
+                || has(&e.desc, w)
+                || has(&e.by, w)
+                || has(&e.id, w)
+                || has(&e.kind, w)
+                || has(&label, w)
+                || e.about.iter().any(|s| has(s, w))
+                || e.notes.iter().any(|s| has(s, w))
+        })
     }
 }
 
@@ -220,18 +237,34 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
 
 pub fn sha(b: &[u8]) -> String {
     use windows::Win32::Security::Cryptography::*;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut o = [0u8; 32];
     if unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut o) }.is_err() { return String::new(); }
-    o.iter().map(|b| format!("{b:02x}")).collect()
+    let mut hex = [0u8; 64];
+    for (i, &x) in o.iter().enumerate() {
+        hex[i * 2] = HEX[(x >> 4) as usize];
+        hex[i * 2 + 1] = HEX[(x & 0x0f) as usize];
+    }
+    String::from_utf8(hex.to_vec()).unwrap_or_default()
 }
 
 /// 文件的内容对不对。只是换行写成了 Windows 的样子也算对：内容一样，不必更新
 pub fn fits(f: &Path, want: &str) -> bool {
     let Ok(b) = std::fs::read(f) else { return false };
-    sha(&b) == want || b.windows(2).any(|w| w == b"\r\n") && {
-        let v: Vec<u8> = b.iter().enumerate().filter(|(i, c)| **c != b'\r' || b.get(i + 1) != Some(&b'\n')).map(|x| *x.1).collect();
-        sha(&v) == want
+    if sha(&b) == want { return true; }
+    if !b.windows(2).any(|w| w == b"\r\n") { return false; }
+    let mut v = Vec::with_capacity(b.len());
+    let (mut start, mut i) = (0, 0);
+    while i + 1 < b.len() {
+        if b[i] == b'\r' && b[i + 1] == b'\n' {
+            v.extend_from_slice(&b[start..i]);
+            i += 1;
+            start = i;
+        }
+        i += 1;
     }
+    v.extend_from_slice(&b[start..]);
+    sha(&v) == want
 }
 /// 已装的与清单是否一致
 fn check(e: &mut Entry) -> Have {
@@ -391,17 +424,41 @@ pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> b
 fn pics(mut left: Vec<Want>) {
     let d = pic_dir();
     let _ = std::fs::create_dir_all(&d);
-    let mark = |v: &mut Vec<Want>| v.retain(|w| {
-        let ok = std::fs::read(pic(&w.file)).is_ok_and(|b| sha(&b) == w.file.sha);
-        if ok { touch(&pic(&w.file)); Arc::make_mut(&mut SHOP.lock().unwrap().pics).push(w.file.sha.clone()); }
-        !ok
+    let mark_done = |p: &Path, sha_hex: &str| {
+        touch(p);
+        Arc::make_mut(&mut SHOP.lock().unwrap().pics).push(sha_hex.to_owned());
+    };
+    let old = old_pics();
+    let same_dir = d == old;
+    left.retain(|w| {
+        let p = pic(&w.file);
+        if std::fs::read(&p).is_ok_and(|b| sha(&b) == w.file.sha) {
+            mark_done(&p, &w.file.sha);
+            return false;
+        }
+        // 旧缓存里有同一张就不用下载；已校验内存字节直接写盘并登记，避免二次读盘重算哈希
+        if !same_dir {
+            if let Some(b) = p.file_name().and_then(|n| std::fs::read(old.join(n)).ok()).filter(|b| sha(b) == w.file.sha) {
+                if dist::write(&p, &b).is_ok() {
+                    mark_done(&p, &w.file.sha);
+                    return false;
+                }
+            }
+        }
+        true
     });
-    // 旧缓存里有同一张就不用下载
-    if d != old_pics() { for w in &left { let p = pic(&w.file); if let Some(b) = p.file_name().and_then(|n| std::fs::read(old_pics().join(n)).ok()).filter(|b| sha(b) == w.file.sha) { let _ = dist::write(&p, &b); } } }
-    mark(&mut left);
-    // 新目录的地址里有作者写的内容，不能拼成命令行
-    for w in &left { if let Some(own) = &w.own { if let Ok(b) = dist::take(&w.urls, w.file.size, 12, own, |b| b.len() == w.file.size && sha(b) == w.file.sha) { let _ = dist::write(&pic(&w.file), &b); } } }
-    mark(&mut left);
+    // 新目录的地址里有作者写的内容，不能拼成命令行；dist::take 内部已核对长度和 SHA-256
+    left.retain(|w| {
+        let Some(own) = &w.own else { return true };
+        let p = pic(&w.file);
+        if let Ok(b) = dist::take(&w.urls, w.file.size, 12, own, |b| b.len() == w.file.size && sha(b) == w.file.sha) {
+            if dist::write(&p, &b).is_ok() {
+                mark_done(&p, &w.file.sha);
+                return false;
+            }
+        }
+        true
+    });
     for k in 0..6 {
         let v: Vec<(String, &File)> = left.iter().filter(|w| w.own.is_none()).filter_map(|w| Some((w.urls.get(k)?.clone(), &w.file))).collect();
         if v.is_empty() { break; }
@@ -411,10 +468,17 @@ fn pics(mut left: Vec<Want>) {
             let hs: Vec<_> = v.iter().map(|(u, _)| s.spawn(move || crate::net::send(&crate::net::Req { method: "GET", url: u, headers: &[], body: None, max: PIC, connect_ms: 4000, secs: 12, redirects: 5 }, &|s| crate::net::is_https(s)).ok().filter(|r| (200..300).contains(&r.status)).map(|r| r.body))).collect();
             hs.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
+        let mut done: Vec<String> = Vec::new();
         for ((_, f), b) in v.iter().zip(got) {
-            if let Some(b) = b.filter(|b| b.len() == f.size && sha(b) == f.sha) { let _ = dist::write(&pic(f), &b); }
+            if let Some(b) = b.filter(|b| b.len() == f.size && sha(b) == f.sha) {
+                let p = pic(f);
+                if dist::write(&p, &b).is_ok() {
+                    mark_done(&p, &f.sha);
+                    done.push(f.sha.clone());
+                }
+            }
         }
-        mark(&mut left);
+        if !done.is_empty() { left.retain(|w| !done.contains(&w.file.sha)); }
     }
     let mut s = SHOP.lock().unwrap();
     let fail = Arc::make_mut(&mut s.fail);
@@ -423,11 +487,12 @@ fn pics(mut left: Vec<Want>) {
 }
 /// 删掉清单里已经没有的图片
 fn tidy(list: &[Entry]) {
-    let keep: Vec<PathBuf> = list.iter().flat_map(|e| [&e.icon, &e.preview]).flatten().map(pic).collect();
+    let keep: std::collections::HashSet<PathBuf> = list.iter().flat_map(|e| [&e.icon, &e.preview]).flatten().map(pic).collect();
     for f in std::fs::read_dir(pic_dir()).into_iter().flatten().flatten() { if f.file_name() != INDEX && !f.path().extension().is_some_and(|e| e == "part") && !keep.contains(&f.path()) { let _ = std::fs::remove_file(f.path()); } }
     // 图片越来越多时只留最近看过的，再看到时重新下载
     let gone = thin(&pic_dir(), PICS_MAX, is_sum);
-    Arc::make_mut(&mut SHOP.lock().unwrap().pics).retain(|s| !gone.iter().any(|g| g.starts_with(s.as_str())));
+    let gone_shas: std::collections::HashSet<&str> = gone.iter().filter_map(|g| g.get(..64)).collect();
+    Arc::make_mut(&mut SHOP.lock().unwrap().pics).retain(|s| !gone_shas.contains(s.as_str()));
     if pic_dir() != old_pics() { drop_old(&old_pics(), &pic_dir(), &keep.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>()); }
 }
 /// 商店图片一共最多占多少
@@ -437,9 +502,10 @@ fn is_sum(n: &str) -> bool { n.len() == 68 && n.as_bytes()[64] == b'.' && n.byte
 /// 旧版商店的图片缓存：现在的清单里没有的、新缓存里已经有了的都用不着了。清单和还没搬过来的留着
 fn drop_old(old: &Path, new: &Path, list: &[&str]) {
     if linked(old) { return; }
+    let kept: std::collections::HashSet<&str> = list.iter().copied().collect();
     for f in std::fs::read_dir(old).into_iter().flatten().flatten() {
         let Ok(n) = f.file_name().into_string() else { continue };
-        if is_sum(&n) && f.file_type().is_ok_and(|t| t.is_file()) && (!list.contains(&n.as_str()) || new.join(&n).is_file()) { let _ = std::fs::remove_file(f.path()); }
+        if is_sum(&n) && f.file_type().is_ok_and(|t| t.is_file()) && (!kept.contains(n.as_str()) || new.join(&n).is_file()) { let _ = std::fs::remove_file(f.path()); }
     }
 }
 /// 指向别处的文件夹、文件
@@ -990,6 +1056,12 @@ mod tests {
     #[test]
     fn sources() {
         assert_eq!(sha(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let tmp = std::env::temp_dir().join(format!("deskglaze-fits-{}.txt", std::process::id()));
+        std::fs::write(&tmp, b"a\r\r\nb\r\nc\r\n\r\nd").unwrap();
+        assert!(fits(&tmp, &sha(b"a\r\nb\nc\n\nd")));
+        assert!(fits(&tmp, &sha(b"a\r\r\nb\r\nc\r\n\r\nd")));
+        assert!(!fits(&tmp, &sha(b"a\nb\nc\n\nd")));
+        let _ = std::fs::remove_file(&tmp);
         for i in 0..SOURCES.len() { let v = urls(i, "", "v1", "a/plugin.ini"); assert!(v.len() >= 2 && v.iter().all(|u| u.starts_with("https://") && u.ends_with("a/plugin.ini")), "{i}"); }
         assert_eq!(urls(3, "", "v1", "p")[0], format!("https://gh-proxy.com/https://raw.githubusercontent.com/{REPO}/v1/p"));
         assert_eq!(urls(5, "https://x.example.org", "v1", "p")[0], format!("https://x.example.org/https://raw.githubusercontent.com/{REPO}/v1/p"));

@@ -1578,6 +1578,7 @@ impl App {
         self.material(r);
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
         if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
+        if self.cfg.dock_bends() || self.cfg.live_wallpaper { r.flip(t!("set.lens.live"), "live_wallpaper"); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
         r.head(t!("set.edge"));
         r.dropdown(t!("set.finish"), "finish", &crate::config::FINISHES);

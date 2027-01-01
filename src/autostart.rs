@@ -25,13 +25,16 @@ static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 /// 迁移在后台线程，别和界面上的开关同时改
 static LOCK: Mutex<()> = Mutex::new(());
 
+fn current_exe_str() -> Option<&'static str> {
+    static EXE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned())).as_deref()
+}
 pub fn on() -> bool {
     let mut s = SEEN.lock().unwrap();
     if let Some((t, v)) = *s { if t.elapsed() < Duration::from_secs(3) { return v; } }
-    let v = std::env::current_exe().is_ok_and(|p| {
-        let cur = p.to_string_lossy();
-        run_info(NAME).is_some_and(|(on, cmd)| on && exe_of(&cmd).is_some_and(|e| crate::install::same_path(e, &cur)))
-            || task_on(&cur)
+    let v = current_exe_str().is_some_and(|cur| {
+        run_info(NAME).is_some_and(|(on, cmd)| on && exe_of(&cmd).is_some_and(|e| crate::install::same_path(e, cur)))
+            || task_on(cur)
     });
     *s = Some((Instant::now(), v));
     v
@@ -437,7 +440,7 @@ mod tests {
     }
     /// 使用独立任务名、仅按需运行，不触碰用户的登录触发器和注册表。
     #[test]
-    #[ignore]
+    #[ignore = "需要 Windows 任务计划程序权限，会注册、运行并删除独立测试任务"]
     fn live() {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         let sid = sid().unwrap();

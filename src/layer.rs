@@ -33,6 +33,17 @@ const REST: u64 = 30;
 const LOOK: u32 = 120;
 const VERIFY: u32 = 1500;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DockSig {
+    risen: bool,
+    area: [i32; 4],
+    plate: Option<([i32; 4], i32)>,
+    items: usize,
+    first_x: i32,
+    last_x: i32,
+    rects_hash: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct LayoutWatch {
     enabled: bool,
@@ -40,6 +51,9 @@ pub(crate) struct LayoutWatch {
     windows: bool,
     sampled: Option<Instant>,
     bounds: Vec<(usize, isize, RECT)>,
+    dock_sig: Vec<DockSig>,
+    dock_pushed: Option<Instant>,
+    cached_wins: Vec<(isize, String)>,
 }
 impl LayoutWatch {
     /// 已经安排的快照不延后，否则持续拖动时会一直等到松手。
@@ -260,7 +274,11 @@ impl Layer {
     /// 看不见又放了很久：位图换成一个点的，下次显示时按记着的内容重画
     fn rest(&mut self, g: &Gfx) {
         if self.surf.w.saturating_mul(self.surf.h) <= 1 { return; }
-        if self.surf.direct() { return self.renew(g, self.surf.scale); }
+        if self.surf.direct() {
+            if !self.surf.rest_overlay() { return self.renew(g, self.surf.scale); }
+            (self.dirty, self.reel) = (true, Reel::default());
+            return;
+        }
         let (x, y) = (self.surf.x, self.surf.y);
         self.surf.place(x, y, 1, 1);
         // 系统手里也留着一份，一起换掉；这样不会让窗口露出来
@@ -345,6 +363,7 @@ fn tall(slots: bool, bar: f32, scale: f32) -> i32 { if slots { (bar * scale).cei
 fn rect(x: f32, y: f32, w: f32, h: f32) -> String { format!("\"x\":{x:.0},\"y\":{y:.0},\"w\":{w:.0},\"h\":{h:.0}") }
 
 // 贴着底板运动的图层需要保留缩放后的亚像素坐标。
+#[cfg(test)]
 fn dock_plate(x: f32, y: f32, plate: Option<(R, f32)>) -> String {
     let Some((r, radius)) = plate else { return String::new() };
     format!(",\"plate\":{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"radius\":{radius:.2}}}", x + r.x, y + r.y, r.w, r.h)
@@ -490,7 +509,7 @@ impl App {
     pub fn layer_sync(&mut self) {
         self.layer_watch = LayoutWatch { enabled: self.plugins.layered(), ..Default::default() };
         if self.layer_watch.enabled { self.timer(T_LAYER, VERIFY); self.layer_tick(); }
-        else { self.untimer(T_LAYER); self.layers.clear(); }
+        else { self.untimer(T_LAYER); self.untimer(T_DOCK_SYNC); self.layers.clear(); }
     }
     pub(crate) fn layer_changed(&mut self, window_only: bool) {
         if self.layer_watch.request(window_only) { self.timer(T_LAYER, LOOK); }
@@ -498,6 +517,7 @@ impl App {
     pub fn layer_tick(&mut self) {
         if self.away() { return self.home(|a| a.layer_tick()); }
         if !self.layer_watch.enabled { return; }
+        self.untimer(T_DOCK_SYNC);
         if std::mem::take(&mut self.layer_watch.pending) { self.timer(T_LAYER, VERIFY); }
         self.layer_clean();
         let ([basic, parts, names], layout) = self.plugins.layer_needs();
@@ -518,20 +538,115 @@ impl App {
         // 老插件收到的和以前一样；要名字的另写一份
         let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
         let wins = if layout { self.space_wins() } else { String::new() };
+        if !layout {
+            self.layer_watch.cached_wins.clear();
+        } else {
+            self.layer_watch.cached_wins.clear();
+            self.layer_watch.cached_wins.push((self.mon, wins.clone()));
+        }
         // 要看所有屏的插件：主位在前，其余从左到右
         let mut areas = vec![];
         if parts || names {
             let head = |a: &App| format!("\"id\":\"{}\",\"home\":{},\"left\":{},\"top\":{}", crate::view::tag(&a.id), !a.away(), a.screen.left, a.screen.top);
             areas.push(Area { head: head(self), now: [now[1].clone(), now[2].clone()], wins: wins.clone() });
             for i in 0..self.rest.len() {
-                areas.push(self.at_view(Some(i), |a| Area {
-                    head: head(a), now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
-                    wins: if layout { a.space_wins() } else { String::new() },
+                let (mon, area, rest_wins) = self.at_view(Some(i), |a| {
+                    let rw = if layout { a.space_wins() } else { String::new() };
+                    let ar = Area {
+                        head: head(a), now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
+                        wins: rw.clone(),
+                    };
+                    (a.mon, ar, rw)
+                });
+                if layout { self.layer_watch.cached_wins.push((mon, rest_wins)); }
+                areas.push(area);
+            }
+        }
+        self.layer_watch.dock_sig.clear();
+        self.record_dock_sig();
+        self.layer_watch.dock_pushed = Some(at);
+        self.plugins.space(&now, &wins, &areas);
+        if self.layers.iter().any(|l| l.pick.is_some_and(|t| t.elapsed().as_secs() >= PICKED)) { self.layer_unpick(); }
+    }
+    fn dock_sig_of(&self) -> DockSig {
+        let a = self.dock_area();
+        let q = |v: f32| (v * 100.0).round() as i32;
+        let plate = self.dock.painted_plate.map(|(r, rad)| ([q(r.x), q(r.y), q(r.w), q(r.h)], q(rad)));
+        let (items, first_x, last_x, rects_hash) = self.dock.rect_span();
+        DockSig {
+            risen: self.dock.risen(),
+            area: [a.left, a.top, a.right, a.bottom],
+            plate,
+            items,
+            first_x,
+            last_x,
+            rects_hash,
+        }
+    }
+    fn record_dock_sig(&mut self) {
+        let mut sigs = std::mem::take(&mut self.layer_watch.dock_sig);
+        sigs.clear();
+        sigs.push(self.dock_sig_of());
+        for i in 0..self.rest.len() {
+            sigs.push(self.at_view(Some(i), |a| a.dock_sig_of()));
+        }
+        self.layer_watch.dock_sig = sigs;
+    }
+    /// Dock 悬停放大或滑出时立刻同步位置给图层插件，避免卡在 LOOK(120ms) 的 8Hz 刷新间隔上。
+    /// 复用缓存的窗口边界，不触发 publish_displays / HWND 遍历 / 遮挡采样。
+    pub(crate) fn layer_dock_sync(&mut self) {
+        if self.away() || !self.layer_watch.enabled { return; }
+        let ([basic, parts, names], layout) = self.plugins.layer_needs();
+        if !basic && !parts && !names { return; }
+        let mut sigs = Vec::with_capacity(1 + self.rest.len());
+        sigs.push(self.dock_sig_of());
+        for i in 0..self.rest.len() {
+            sigs.push(self.at_view(Some(i), |a| a.dock_sig_of()));
+        }
+        if sigs == self.layer_watch.dock_sig { return; }
+        let now_at = Instant::now();
+        let mut max_hz = if self.layer_watch.dock_sig.first() != sigs.first() { self.hz } else { 0 };
+        for (i, r) in self.rest.iter().enumerate() {
+            if self.layer_watch.dock_sig.get(i + 1) != sigs.get(i + 1) { max_hz = max_hz.max(r.hz); }
+        }
+        if max_hz == 0 { max_hz = self.hz; }
+        let min_gap = Duration::from_millis((1000 / max_hz.clamp(60, 120) as u64).saturating_sub(2));
+        if let Some(prev) = self.layer_watch.dock_pushed {
+            let elapsed = now_at.saturating_duration_since(prev);
+            if elapsed < min_gap {
+                // 使用独立定时器补发停稳帧，不缩短完整 T_LAYER 的 120ms 合并窗口
+                let rem = (min_gap - elapsed).as_millis().max(4) as u32;
+                self.timer(T_DOCK_SYNC, rem);
+                return;
+            }
+        }
+        self.untimer(T_DOCK_SYNC);
+        let cached_wins = if layout { self.layer_watch.cached_wins.clone() } else { Vec::new() };
+        let cached_for = |mon: isize| cached_wins.iter().find(|x| x.0 == mon).map(|x| x.1.clone());
+        let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
+        let wins = if layout {
+            cached_for(self.mon).unwrap_or_else(|| self.space_wins())
+        } else {
+            String::new()
+        };
+        let mut areas = vec![];
+        if parts || names {
+            let head = |a: &App| format!("\"id\":\"{}\",\"home\":{},\"left\":{},\"top\":{}", crate::view::tag(&a.id), !a.away(), a.screen.left, a.screen.top);
+            areas.push(Area { head: head(self), now: [now[1].clone(), now[2].clone()], wins: wins.clone() });
+            for i in 0..self.rest.len() {
+                areas.push(self.at_view(Some(i), |a| {
+                    let cached = if layout { cached_for(a.mon) } else { None };
+                    Area {
+                        head: head(a),
+                        now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
+                        wins: if layout { cached.unwrap_or_else(|| a.space_wins()) } else { String::new() },
+                    }
                 }));
             }
         }
+        self.layer_watch.dock_sig = sigs;
+        self.layer_watch.dock_pushed = Some(now_at);
         self.plugins.space(&now, &wins, &areas);
-        if self.layers.iter().any(|l| l.pick.is_some_and(|t| t.elapsed().as_secs() >= PICKED)) { self.layer_unpick(); }
     }
     pub(crate) fn layer_clean(&mut self) {
         let born = std::mem::take(&mut self.plugins.born);
@@ -615,45 +730,65 @@ impl App {
     }
     /// 周围的布局。看不见的不写：全屏、自动隐藏收起了的。more：0 只有大块，1 加上每一块的位置，2 再加上名字
     fn space(&self, more: u8) -> String {
-        let part = |key: &str, kind: &str, name: &str, at: String| {
-            let name = if more > 1 && !name.is_empty() { format!(",\"name\":{}", crate::live::quote(&name.chars().take(80).collect::<String>())) } else { String::new() };
-            format!("{{\"id\":{},\"kind\":\"{kind}\",{at}{name}}}", crate::dock::tag_of(key))
+        use std::fmt::Write as _;
+        let write_part = |o: &mut String, key: &str, kind: &str, name: &str, px: f32, py: f32, pw: f32, ph: f32| {
+            let _ = write!(o, "{{\"id\":{},\"kind\":\"{kind}\",\"x\":{px:.0},\"y\":{py:.0},\"w\":{pw:.0},\"h\":{ph:.0}", crate::dock::tag_of(key));
+            if more > 1 && !name.is_empty() {
+                let name_cut: String = name.chars().take(80).collect();
+                let _ = write!(o, ",\"name\":{}", crate::live::quote(&name_cut));
+            }
+            o.push('}');
         };
         let (s, q, c) = (self.scale, self.screen, &self.cfg);
         let (sw, sh) = ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s);
-        let mut o = format!("\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"hz\":{},\"full\":{},\"saver\":{},\"idle\":{}", self.hz, self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
+        let mut o = String::with_capacity(if more > 0 { 1024 } else { 256 });
+        let _ = write!(o, "\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"hz\":{},\"full\":{},\"saver\":{},\"idle\":{}", self.hz, self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
         if self.full { return o; }
         if c.bar_on() && self.bar.hide < 0.02 {
             let a = self.bar_area();
             let y = if c.low() { sh - c.bar_gap - c.bar_h } else { c.bar_gap };
             // 有内容的几段：图标、文字、插件。空着的地方插件可以用
             let used = busy(self.bar.hits.iter().filter(|h| h.1 != crate::bar::Hit::Gap).map(|h| (h.0.x, h.0.x + h.0.w)).collect());
-            let used: Vec<String> = used.iter().map(|(a, b)| format!("{{\"x\":{:.0},\"w\":{:.0}}}", a.floor(), (b - a).ceil())).collect();
-            o += &format!(",\"bar\":{{{},\"low\":{},\"items\":[{}]}}", rect((a.left - q.left) as f32 / s, y, (a.right - a.left) as f32 / s, c.bar_h), c.low(), used.join(","));
-            if more > 0 {
-                o.pop();
-                let x = (a.left - q.left) as f32 / s;
-                let v: Vec<String> = self.bar_parts().into_iter().map(|(k, kind, name, r)| part(&k, kind, name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
-                o += &format!(",\"parts\":[{}]}}", v.join(","));
+            let _ = write!(o, ",\"bar\":{{{},\"low\":{},\"items\":[", rect((a.left - q.left) as f32 / s, y, (a.right - a.left) as f32 / s, c.bar_h), c.low());
+            for (idx, (a0, b0)) in used.iter().enumerate() {
+                if idx > 0 { o.push(','); }
+                let _ = write!(o, "{{\"x\":{:.0},\"w\":{:.0}}}", a0.floor(), (b0 - a0).ceil());
             }
+            o.push(']');
+            if more > 0 {
+                let x = (a.left - q.left) as f32 / s;
+                o.push_str(",\"parts\":[");
+                for (idx, (k, kind, name, r)) in self.bar_parts().into_iter().enumerate() {
+                    if idx > 0 { o.push(','); }
+                    write_part(&mut o, &k, kind, name, x + r.x, y + r.y, r.w, r.h);
+                }
+                o.push(']');
+            }
+            o.push('}');
         }
         if c.dock_on() && self.dock.risen() {
             let a = self.dock_area();
             // 底边的 Dock 用底板真正的上沿：占用的高度里还包含间隙
             let top = if c.dock_pos == 0 { (self.dock.surf.y - q.top) as f32 / s + self.dock.plate.y } else { (a.top - q.top) as f32 / s };
-            o += &format!(",\"dock\":{{{},\"pos\":{}}}", rect((a.left - q.left) as f32 / s, top, (a.right - a.left) as f32 / s, (a.bottom - q.top) as f32 / s - top), c.dock_pos);
+            let _ = write!(o, ",\"dock\":{{{},\"pos\":{}", rect((a.left - q.left) as f32 / s, top, (a.right - a.left) as f32 / s, (a.bottom - q.top) as f32 / s - top), c.dock_pos);
             if more > 0 {
-                o.pop();
                 let (x, y) = ((self.dock.surf.x - q.left) as f32 / s, (self.dock.surf.y - q.top) as f32 / s);
-                o += &dock_plate(x, y, self.dock.painted_plate);
-                let v: Vec<String> = self.dock.spots().into_iter().map(|(it, kind, r)| part(&it.key, kind, &it.name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
-                o += &format!(",\"items\":[{}]}}", v.join(","));
+                if let Some((r, radius)) = self.dock.painted_plate {
+                    let _ = write!(o, ",\"plate\":{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"radius\":{radius:.2}}}", x + r.x, y + r.y, r.w, r.h);
+                }
+                o.push_str(",\"items\":[");
+                for (idx, (it, kind, r)) in self.dock.spots().into_iter().enumerate() {
+                    if idx > 0 { o.push(','); }
+                    write_part(&mut o, &it.key, kind, &it.name, x + r.x, y + r.y, r.w, r.h);
+                }
+                o.push(']');
             }
+            o.push('}');
         }
         // 灵动岛只在主位上
         if let Some(i) = self.island.as_ref().filter(|i| !self.away() && i.visible()) {
             let (w, h) = i.size();
-            o += &format!(",\"island\":{{{},\"open\":{}}}", rect((i.surf.x - q.left) as f32 / s + (i.surf.w as f32 / s - w) / 2., (i.surf.y - q.top) as f32 / s, w, h), i.open || i.flash.is_some());
+            let _ = write!(o, ",\"island\":{{{},\"open\":{}}}", rect((i.surf.x - q.left) as f32 / s + (i.surf.w as f32 / s - w) / 2., (i.surf.y - q.top) as f32 / s, w, h), i.open || i.flash.is_some());
         }
         o
     }
@@ -1046,17 +1181,33 @@ impl Scene {
                 l.dirty = false;
                 continue;
             }
-            // 同一张精灵图可能出现多次，查缓存、等解码和实际绘制共享一次路径解析。
-            let mut files = std::collections::HashMap::new();
-            for (f, _) in canvas::pics(&l.draw, 1.0, s) {
-                files.entry(f).or_insert_with(|| self.pic_path(f));
+            // 同一张精灵图可能出现多次，只遍历一次 canvas::pics 并复用路径与图标查询结果；纯矢量图层跳过遍历与分配。
+            let has_pics = l.draw.iter().any(|o| matches!(o, Op::Img(a, _) if a[2] > 0.0 && a[3] > 0.0) || matches!(o, Op::Sprite(..)));
+            let mut pic_hits: Vec<(&str, i32, Option<String>, AppIcon)> = Vec::new();
+            if has_pics {
+                for (f, n) in canvas::pics(&l.draw, 1.0, s) {
+                    let path = if let Some(prev) = pic_hits.iter().find(|x| x.0 == f) {
+                        prev.2.clone()
+                    } else {
+                        self.pic_path(f)
+                    };
+                    let icon = if let Some(prev) = pic_hits.iter().find(|x| x.0 == f && x.1 == n) {
+                        match &prev.3 {
+                            AppIcon::Ready(b) => AppIcon::Ready(b.clone()),
+                            AppIcon::Wait => AppIcon::Wait,
+                            AppIcon::Missing => AppIcon::Missing,
+                        }
+                    } else {
+                        path.as_deref().map_or(AppIcon::Missing, |p| self.icons.picture(p, n, true))
+                    };
+                    pic_hits.push((f, n, path, icon));
+                }
             }
-            let file = |f: &str| files.get(f).and_then(Option::as_deref);
-            let pic = |f: &str, n: i32| file(f).map_or(AppIcon::Missing, |path| self.icons.picture(path, n, true));
             let (x, y) = pos(q, s, l.follow.display.unwrap_or(l.at));
             let size = ((l.size.0 * s).ceil() as i32, l.high(s, tall));
             let was_shown = l.surf.shown.get();
-            let reel = (!l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| file(f).map_or(0, |path| self.icons.pic_stamp(path).0)).collect::<Vec<_>>());
+            let reel = (has_pics && !l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size))
+                .then(|| pic_hits.iter().map(|(_, _, path, _)| path.as_deref().map_or(0, |p| self.icons.pic_stamp(p).0)).collect::<Vec<_>>());
             if let Some(px) = reel.as_ref().and_then(|t| l.reel.get(&l.draw, t, size)) {
                 l.surf.place(x, y, size.0, size.1);
                 l.surf.poke(|to, _, _| if to.len() == px.len() { to.copy_from_slice(px) });
@@ -1066,8 +1217,8 @@ impl Scene {
             // 只为仍在加载的图保留上一帧。缺图时画其余内容，不把残缺帧放进缓存。
             let mut wait = false;
             let mut complete = true;
-            for (f, n) in canvas::pics(&l.draw, 1.0, s) {
-                match pic(f, n) {
+            for (_, _, _, icon) in &pic_hits {
+                match icon {
                     AppIcon::Ready(_) => {}
                     AppIcon::Wait => wait = true,
                     AppIcon::Missing => complete = false,
@@ -1120,7 +1271,7 @@ impl Scene {
                     else { g.plate(full, r, look); }
                 }
                 g.ink.set(ink);
-                g.transformed(full,l.zoom,l.rotation,||canvas::draw_with_cover(g, full, 1.0, s, &l.draw, |f, n| match pic(f, n) { AppIcon::Ready(b) => Some(b), _ => None }, cover));
+                g.transformed(full,l.zoom,l.rotation,||canvas::draw_with_cover(g, full, 1.0, s, &l.draw, |f, n| pic_hits.iter().find(|x| x.0 == f && x.1 == n).and_then(|x| match &x.3 { AppIcon::Ready(b) => Some(b.clone()), _ => None }), cover));
                 g.ink.set(0);
                 if pick {
                     let r = glass.unwrap_or(12.0);
@@ -1148,7 +1299,10 @@ impl Scene {
         let mut known = self.paths.borrow_mut();
         if let Some((_, p)) = known.get(f).filter(|v| v.0.elapsed().as_millis() < 1000) { return Some(p.clone()); }
         let p = crate::panel::pic_file(&self.id, &self.dir, f).map(|p| p.to_string_lossy().into_owned());
-        if known.len() > 256 { known.clear(); }
+        if known.len() > 256 {
+            known.retain(|_, v| v.0.elapsed().as_millis() < 1000);
+            if known.len() > 256 { known.clear(); }
+        }
         match &p { Some(p) => { known.insert(f.into(), (Instant::now(), p.clone())); } None => { known.remove(f); } }
         p
     }
@@ -1159,12 +1313,13 @@ impl Scene {
         for k in 0..self.layers.len() {
             let p = self.spot_or(&self.layers[k].screen);
             let m = in_rect(c, p.rect).then(|| p.local(c));
-            let more = if self.layers[k].near > 0.0 || self.layers[k].met.is_some() { self.layer_over(&self.layers[k].plug, &p, c) } else { continue };
-            let l = &mut self.layers[k];
+            if self.layers[k].near <= 0.0 && self.layers[k].met.is_none() { continue; }
             // 拖着的时候不说 far，松手后再看
-            if l.down { continue; }
-            let now = m.filter(|m| l.near > 0.0 && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
-            if now == l.met { continue; }
+            if self.layers[k].down { continue; }
+            let now = m.filter(|m| self.layers[k].near > 0.0 && self.layers[k].surf.shown.get() && gap(*m, self.layers[k].at, self.layers[k].size) <= self.layers[k].near);
+            if now == self.layers[k].met { continue; }
+            let more = self.layer_over(&self.layers[k].plug, &p, c);
+            let l = &mut self.layers[k];
             // 移到别的屏时只发一次 far，沿用上次在这块屏上的坐标。
             let Some((x, y)) = m.or(l.met) else { continue };
             l.met = now;
@@ -1290,10 +1445,12 @@ fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
     // 太小的不判断，照常告诉插件
     if inner.right - inner.left < 12 || inner.bottom - inner.top < 12 { return false; }
     let mut pieces = vec![inner];
+    let mut next = Vec::new();
     for f in front {
         if pieces.is_empty() { return true; }
-        let mut next = Vec::with_capacity(pieces.len() + 3);
-        for p in pieces {
+        next.clear();
+        next.reserve(pieces.len() + 3);
+        for &p in &pieces {
             if f.right <= p.left || f.left >= p.right || f.bottom <= p.top || f.top >= p.bottom {
                 next.push(p);
                 continue;
@@ -1316,7 +1473,7 @@ fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
             }
         }
         next.retain(|q| q.right - q.left >= 12 && q.bottom - q.top >= 12);
-        pieces = next;
+        std::mem::swap(&mut pieces, &mut next);
         if pieces.len() > 128 { break; }
     }
     pieces.is_empty()
@@ -1567,7 +1724,7 @@ mod tests {
         }
     }
 
-    fn test_layer() -> Layer {
+    pub(super) fn test_layer() -> Layer {
         Layer {
             takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
             draw: canvas::parse("circle 1 1 1 fg"), hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: false, down: false, over: false, moved: Instant::now(), down_at: Instant::now(),

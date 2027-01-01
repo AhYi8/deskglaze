@@ -52,7 +52,50 @@ fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_contro
 /// 图片只能写文件名：先找插件的数据目录，再找插件文件夹
 pub(crate) fn name_ok(s: &str) -> bool { !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':']) && crate::tasks::is_image(s) }
 pub(crate) fn pic_file(id: &str, dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    name_ok(name).then(|| [crate::plugin::data_dir(id), dir.to_path_buf()].into_iter().map(|d| d.join(name)).find(|f| f.is_file())).flatten()
+    if !name_ok(name) { return None; }
+    // 面板/灵动岛 30fps 重绘会反复查同一张图，1 秒内缓存路径，避免每帧磁盘 stat；按 name 借用查找，命中零分配。
+    type Entry = (String, std::path::PathBuf, std::time::Instant, Option<std::path::PathBuf>);
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, Vec<Entry>>> = Default::default();
+    }
+    let now = std::time::Instant::now();
+    if let Some(hit) = CACHE.with(|c| {
+        let c = c.borrow();
+        let list = c.get(name)?;
+        list.iter()
+            .find(|(cid, cdir, t, _)| cid == id && cdir == dir && now.saturating_duration_since(*t).as_millis() < 1000)
+            .map(|(_, _, _, p)| p.clone())
+    }) {
+        return hit;
+    }
+    let found = [crate::plugin::data_dir(id), dir.to_path_buf()].into_iter().map(|d| d.join(name)).find(|f| f.is_file());
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if found.is_none() {
+            // 不缓存未命中结果，确保图片稍后创建后即使在无定时器静态面板中也能立即可见
+            if let Some(v) = c.get_mut(name) {
+                v.retain(|(cid, cdir, _, _)| !(cid == id && cdir == dir));
+                if v.is_empty() { c.remove(name); }
+            }
+            return;
+        }
+        if c.len() > 256 {
+            c.retain(|_, v| {
+                v.retain(|(_, _, t, _)| now.saturating_duration_since(*t).as_millis() < 1000);
+                !v.is_empty()
+            });
+            if c.len() > 256 { c.clear(); }
+        }
+        let v = c.entry(name.to_owned()).or_default();
+        if let Some(e) = v.iter_mut().find(|(cid, cdir, _, _)| cid == id && cdir == dir) {
+            e.2 = now;
+            e.3 = found.clone();
+        } else {
+            if v.len() >= 16 { v.remove(0); }
+            v.push((id.to_owned(), dir.to_path_buf(), now, found.clone()));
+        }
+    });
+    found
 }
 
 pub fn el(s: &str) -> Option<El> {

@@ -465,7 +465,7 @@ pub mod tests {
     }
     /// 实机：真的从 CNB 跳转下载（用别的公开项目的小文件）。cargo test dist::tests::live -- --ignored
     #[test]
-    #[ignore]
+    #[ignore = "联网验证 CNB 跳转下载，依赖外部公开项目在线"]
     fn live() {
         let b = "https://cnb.cool/lcstp/WinShun/-/releases/download/plugin-library/";
         assert!(pull(&format!("{b}mirror-status.json"), 1 << 20, 10, "*/*", "").unwrap().starts_with(b"{"));

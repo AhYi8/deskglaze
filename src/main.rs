@@ -47,6 +47,7 @@ mod jshost;
 mod jump;
 mod launcher;
 mod layout;
+mod lens;
 mod lunar;
 mod media;
 mod migrate;
@@ -191,6 +192,7 @@ pub const NOTE_BAR_EDGE: usize = 89;
 pub const NOTE_OPEN_READY: usize = 90;
 pub const NOTE_NOTIFY_ICON: usize = 91;
 pub const NOTE_FOLDER: usize = 92;
+pub const NOTE_LENS: usize = 93;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -255,6 +257,8 @@ pub enum Ev {
 
 thread_local! {
     static APP: RefCell<Option<app::App>> = const { RefCell::new(None) };
+    // 只有活跃帧处理消息时才有截止时间。插件绘制线程使用各自的消息循环。
+    static FRAME_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
     static MSGS: RefCell<(u32, u32)> = const { RefCell::new((0, 0)) };
 }
@@ -454,6 +458,7 @@ fn shutdown_clean(keep_shots: bool) {
     }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     fade::stop();
+    lens::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     // 灵动岛等插件的线程局部缓存持有 Direct2D 位图，先于 App 的图形设备释放。
     raster::reset();
@@ -589,17 +594,25 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
     Ok(h)
 }
 
+/// 消息处理跟随实际刷新率，与动画积分的时间步长分开。
+fn message_budget(hz: u32) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(0.4 / hz.clamp(60, 360) as f64)
+}
+
 /// 活跃帧给消息处理留一部分时间，避免持续输入饿死动画。其余消息保持原有顺序。
 unsafe fn pump_frame(m: &mut MSG) -> bool {
     let start = std::time::Instant::now();
-    let budget = glide::first_dt() * 0.4;
+    let deadline = start + message_budget(view::HZ.load(std::sync::atomic::Ordering::Relaxed));
+    FRAME_DEADLINE.set(Some(deadline));
+    let mut running = true;
     while PeekMessageW(m, None, 0, 0, PM_REMOVE).as_bool() {
-        if m.message == WM_QUIT { return false; }
+        if m.message == WM_QUIT { running = false; break; }
         let _ = TranslateMessage(m);
         DispatchMessageW(m);
-        if start.elapsed().as_secs_f32() >= budget { break; }
+        if std::time::Instant::now() >= deadline { break; }
     }
-    true
+    FRAME_DEADLINE.set(None);
+    running
 }
 
 /// 毛玻璃窗口：只用来垫底，不处理任何消息

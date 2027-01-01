@@ -640,14 +640,41 @@ fn bring_back(h: HWND) {
         // 下面几步都要等窗口自己处理，没响应的不碰
         if IsHungAppWindow(h).as_bool() { return; }
         // 正在还原的窗口有一瞬间已经不算最小化、坐标却还停在屏幕外，大小也还是最小化时的一小条。
-        // 这时照着搬，窗口就被改成那么小。还原后的位置在屏幕里的，过一会儿再看一眼是不是真丢了
+        // 这时照着搬，窗口就被改成那么小。改为后台延时复核，避免同步 sleep 阻塞 UI 线程 120ms
         if !IsIconic(h).as_bool() {
             let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             if GetWindowPlacement(h, &mut p).is_ok() && !MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL).is_invalid() {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                if !lost(h) { return; }
+                static PENDING: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+                let raw = h.0 as isize;
+                let pid = crate::taskbar::pid_of(h);
+                if pid == 0 { return; }
+                {
+                    let mut v = PENDING.lock().unwrap();
+                    if v.contains(&raw) { return; }
+                    v.push(raw);
+                }
+                struct DropPending(isize);
+                impl Drop for DropPending {
+                    fn drop(&mut self) { PENDING.lock().unwrap().retain(|x| *x != self.0); }
+                }
+                let ok = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                    let _guard = DropPending(raw);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let h = hw(raw);
+                    if IsWindow(Some(h)).as_bool() && crate::taskbar::pid_of(h) == pid && !IsIconic(h).as_bool() && !IsHungAppWindow(h).as_bool() && lost(h) {
+                        bring_back_now(h);
+                    }
+                });
+                if ok.is_err() {
+                    PENDING.lock().unwrap().retain(|x| *x != raw);
+                }
+                return;
             }
         }
+        bring_back_now(h);
+    }
+}
+unsafe fn bring_back_now(h: HWND) {
         let Some(normal) = place_of(h) else { return };
         let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
         if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
@@ -666,7 +693,6 @@ fn bring_back(h: HWND) {
         }
         if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
         let _ = SetWindowPos(h, None, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
 }
 /// 用 WM_SYSCOMMAND 让应用自己处理；管理员窗口会被系统拒绝，转交助手
 fn command(h: isize, c: u32, op: Op) {
@@ -3862,10 +3888,17 @@ fn put_shot(h: isize, gen: u32, s: (u32, u32, Vec<u8>)) -> bool {
 
 pub fn shots_enabled() -> bool { SHOTS_ON.load(std::sync::atomic::Ordering::SeqCst) }
 pub fn can_capture() -> bool { shots_enabled() && !SHOTS_PAUSED.load(std::sync::atomic::Ordering::SeqCst) }
+/// 发起取景时先记录代次。关闭或暂停前的像素不能在恢复后以新代次入库。
+pub(crate) fn capture_generation() -> Option<u32> {
+    let gen = shots_gen();
+    can_capture().then_some(gen)
+}
 
 /// 暂停时撤掉排队的任务，已经在等目标窗口重画的旧请求即使在恢复后返回也不能覆盖缓存。
 pub fn pause_shots(paused: bool) {
     use std::sync::atomic::Ordering::SeqCst;
+    // 与 put_shot 的代次校验、缓存写入互斥，杜绝校验通过后才暂停又恢复的竞态。
+    let _guard = SHOTS.lock().unwrap();
     if SHOTS_PAUSED.swap(paused, SeqCst) == paused || !paused { return; }
     SHOTS_GEN.fetch_add(1, SeqCst);
 }
@@ -3897,9 +3930,8 @@ fn who_of(h: isize) -> Who {
 }
 
 /// 直接接收 WGC 捕获到的 GPU 纹理字节（按 row_pitch 裁掉透明外边并均值缩小后入库）
-pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
-    let gen = shots_gen();
-    if !can_capture() { return false; }
+pub(crate) fn store_bgra_pitch(h: isize, gen: u32, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
+    if capture_generation() != Some(gen) { return false; }
     if h == 0 || sw < 16 || sh < 16 || row_pitch < (sw * 4) as usize || src.len() < (sh as usize - 1) * row_pitch + (sw * 4) as usize { return false; }
     let (mut opaque, mut min_x, mut max_x, mut min_y, mut max_y) = (0usize, sw, 0u32, sh, 0u32);
     for y in 0..sh {
@@ -4206,7 +4238,7 @@ mod tests {
 
     /// 真的切换桌面、打开截图录屏和投屏，会影响当前桌面，只手动运行：cargo test live_system -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "会切换真实桌面并打开截图、录屏和投屏界面"]
     fn live_system() {
         let front = || class_of(unsafe { GetForegroundWindow() });
         let desk = |c: &str| matches!(c, "Progman" | "WorkerW");
@@ -4254,7 +4286,7 @@ mod tests {
 
     /// 真的往回收站放一个小文件，看通知多久到；之后只删掉自己放的这一个。只手动运行
     #[test]
-    #[ignore]
+    #[ignore = "需要真实回收站，会放入并清理测试文件"]
     fn bin_watch_live() {
         use std::time::{Duration, Instant};
         unsafe {
@@ -4289,18 +4321,22 @@ mod tests {
 
     /// 与系统自己的统计对一遍；回收站东西多时很慢，只手动运行
     #[test]
-    #[ignore]
+    #[ignore = "需要读取系统回收站统计，实际耗时随条目数量变化"]
     fn bin_full_matches_system() {
         let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
         unsafe { SHQueryRecycleBinW(None, &mut i).unwrap(); }
         assert_eq!(bin_full(), { i.i64NumItems } > 0);
     }
 
+    /// cargo test --locked --release --bin deskglaze -- tasks::tests::bin_full_is_fast --exact --ignored --nocapture
     #[test]
+    #[ignore = "真实磁盘性能测试，受可移动磁盘和系统负载影响，单独运行"]
     fn bin_full_is_fast() {
         let t = std::time::Instant::now();
         let _ = bin_full();
-        assert!(t.elapsed() < std::time::Duration::from_secs(2), "bin_full took {:?}", t.elapsed());
+        let elapsed = t.elapsed();
+        println!("bin_full_us={}", elapsed.as_micros());
+        assert!(elapsed < std::time::Duration::from_secs(2), "bin_full took {elapsed:?}");
     }
 
     fn r(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
@@ -4344,7 +4380,7 @@ mod tests {
 
     /// 真的打开一下开始菜单，会影响当前桌面，只手动运行：cargo test live_start -- --ignored
     #[test]
-    #[ignore]
+    #[ignore = "会在交互式桌面上打开和关闭开始菜单"]
     fn live_start() {
         let wait = |want: bool| (0..30).any(|_| { std::thread::sleep(std::time::Duration::from_millis(50)); start_rect().is_some() == want });
         assert!(start_rect().is_none());
@@ -4409,7 +4445,7 @@ mod tests {
         let prev = shots_enabled();
         SHOTS_ON.store(true, std::sync::atomic::Ordering::SeqCst);
         let fake_h = 0x7FFF_0001isize;
-        assert!(store_bgra_pitch(fake_h, &pitched, pitch, 40, 32));
+        assert!(store_bgra_pitch(fake_h, shots_gen(), &pitched, pitch, 40, 32));
         assert_eq!(shot_size(fake_h), Some((32, 24)));
         keep_shots(|h| h != fake_h);
         SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
@@ -4478,14 +4514,18 @@ mod tests {
         let _guard = SHOT_TEST_LOCK.lock().unwrap();
         let prev = SHOTS_ON.swap(true, SeqCst);
         let id = -837;
-        let old = shots_gen();
+        let old = capture_generation().unwrap();
         seed_preview(id, 1, 1, vec![7; 4]);
         pause_shots(true);
         assert!(shots_enabled() && !can_capture());
+        assert_eq!(capture_generation(), None);
         assert!(!put_shot(id, shots_gen(), (1, 1, vec![8; 4])));
         pause_shots(false);
+        let pixels = [64, 128, 192, 255].repeat(32 * 24);
+        assert!(!store_bgra_pitch(id, old, &pixels, 32 * 4, 32, 24));
         assert!(!put_shot(id, old, (1, 1, vec![9; 4])));
         assert_eq!(shot(id).map(|(_, _, p)| p[0]), Some(7));
+        assert!(store_bgra_pitch(id, capture_generation().unwrap(), &pixels, 32 * 4, 32, 24));
         assert!(put_shot(id, shots_gen(), (1, 1, vec![10; 4])));
         keep_shots(|h| h != id);
         SHOTS_ON.store(prev, SeqCst);
@@ -4533,7 +4573,7 @@ mod tests {
         clear_shots();
         std::fs::write(&cache, b"stale").unwrap();
         std::fs::write(&tmp, b"stale-tmp").unwrap();
-        assert!(!store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
+        assert!(!store_bgra_pitch(id, shots_gen(), &bgra, 32 * 4, 32, 24));
         assert!(!has_shot(id));
         save_shots_to(&cache);
         assert!(!cache.exists() && !tmp.exists());
@@ -4545,7 +4585,7 @@ mod tests {
 
         // 2. 预览开启时：退出保存后重启恢复，并在 load_shots_from 读取后立即删除磁盘文件
         SHOTS_ON.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
+        assert!(store_bgra_pitch(id, shots_gen(), &bgra, 32 * 4, 32, 24));
         assert!(has_shot(id));
         save_shots_to(&cache);
         assert!(cache.exists());
@@ -4569,7 +4609,7 @@ mod tests {
         assert!(!cache.exists(), "load_shots 读取无效缓存后也必须立即删盘");
 
         // 内容有效但大得不对的文件不读，照样删掉
-        assert!(store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
+        assert!(store_bgra_pitch(id, shots_gen(), &bgra, 32 * 4, 32, 24));
         save_shots_to(&cache);
         let mut big = std::fs::read(&cache).unwrap();
         big.resize(SHOT_FILE as usize + 1, 0);
@@ -4612,7 +4652,7 @@ mod tests {
         // 5. 运行中由开转关：清空内存缓存且退出不再写盘
         assert!(!put_shot(id, shots_gen().wrapping_sub(1), (32, 24, bgra.clone())), "开关动过，旧的不要");
         assert!(!has_shot(id));
-        assert!(store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
+        assert!(store_bgra_pitch(id, shots_gen(), &bgra, 32 * 4, 32, 24));
         assert!(has_shot(id));
         SHOTS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
         clear_shots();
@@ -4791,7 +4831,7 @@ mod prog_tests {
     }
     /// 实机：列出开着的 Java / Python 程序和再次打开的办法
     #[test]
-    #[ignore]
+    #[ignore = "需要本机运行 Java 或 Python 窗口程序，会输出窗口标题和启动信息"]
     fn live_hosted_windows() {
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
         for w in Tasks::new().list().iter().filter(|w| host(&w.exe).is_some()) { println!("{} | {} | {:?}", w.title, w.key, w.open); }

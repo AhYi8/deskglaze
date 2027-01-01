@@ -103,6 +103,7 @@ impl Host {
     pub fn spectrum_detail(&mut self, s: &crate::beat::Spectrum) {
         self.silent_seq = s.silent.then_some(s.seq);
         let now = std::time::Instant::now();
+        let mut messages = SpectrumMessages { frame: s, first: None, others: Vec::new() };
         for p in &mut self.list {
             let Some(r) = p.spectrum_request() else { continue };
             let state = p.state();
@@ -110,7 +111,7 @@ impl Host {
             // 切换订阅时，队列里可能还剩上一种分辨率的帧。
             if !s.silent && (s.bands.len() < r.bands as usize || r.wave && s.wave.is_empty()) { continue; }
             if !state.frame_due(now, r.fps, s.silent) { continue; }
-            self.live.event(&p.id, "spectrum.detail", &spectrum_message(s, r));
+            self.live.event(&p.id, "spectrum.detail", messages.get(r));
         }
     }
     /// 复用每秒的宿主时钟，切歌、暂停、跳转及首次订阅立即投递。
@@ -148,21 +149,78 @@ impl Instance {
         true
     }
 }
+/// 同一帧按授权后的频带数和波形开关共享正文。帧率只影响各插件是否到期。
+/// 最常见的单种订阅不分配额外容器，下一帧不保留任何波形数据。
+type SpectrumBody = ((u16, bool), String);
+struct SpectrumMessages<'a> {
+    frame: &'a crate::beat::Spectrum,
+    first: Option<SpectrumBody>,
+    others: Vec<SpectrumBody>,
+}
+impl SpectrumMessages<'_> {
+    fn get(&mut self, req: crate::beat::SpecReq) -> &str {
+        let key = (req.bands, req.wave);
+        let first = self.first.get_or_insert_with(|| (key, spectrum_message(self.frame, req)));
+        if first.0 == key { return &first.1; }
+        let index = self.others.iter().position(|body| body.0 == key).unwrap_or_else(|| {
+            self.others.push((key, spectrum_message(self.frame, req)));
+            self.others.len() - 1
+        });
+        &self.others[index].1
+    }
+}
 fn spectrum_message(s: &crate::beat::Spectrum, r: crate::beat::SpecReq) -> String {
     let nb = r.bands as usize;
-    let mut msg = String::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
-    let push_i32 = |out: &mut String, mut v: i32| {
-        if v < 0 { out.push('-'); v = -v; }
-        let mut buf = [0u8; 10];
+    let mut out = Vec::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
+    #[inline]
+    fn push_i32(out: &mut Vec<u8>, mut v: i32) {
+        if v < 0 { out.push(b'-'); v = -v; }
+        if v < 10 {
+            out.push(b'0' + v as u8);
+        } else if v < 100 {
+            out.push(b'0' + (v / 10) as u8);
+            out.push(b'0' + (v % 10) as u8);
+        } else if v < 1000 {
+            let hi = v / 100;
+            let rem = v % 100;
+            out.push(b'0' + hi as u8);
+            out.push(b'0' + (rem / 10) as u8);
+            out.push(b'0' + (rem % 10) as u8);
+        } else if v == 1000 {
+            out.extend_from_slice(b"1000");
+        } else {
+            let mut buf = [0u8; 10];
+            let mut n = 0usize;
+            while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+            while n > 0 { n -= 1; out.push(buf[n]); }
+        }
+    }
+    #[inline]
+    fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+        if v == 0 { out.push(b'0'); return; }
+        let mut buf = [0u8; 20];
         let mut n = 0usize;
-        if v == 0 { out.push('0'); return; }
         while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
-        while n > 0 { n -= 1; out.push(buf[n] as char); }
-    };
-    use std::fmt::Write as _;
-    let _ = write!(msg, "{{\"seq\":{},\"bands\":[", s.seq);
+        while n > 0 { n -= 1; out.push(buf[n]); }
+    }
+    #[inline]
+    fn push_fixed3(out: &mut Vec<u8>, x: f32) {
+        // 与原来的 {:.3} 一致。先提升到 f64，避免 f32 乘法把临界值提前舍入到半整数。
+        let mut m = (f64::from(x.max(0.0)) * 1000.0).round_ties_even() as u32;
+        if m == 0 { out.extend_from_slice(b"0.000"); return; }
+        let whole = m / 1000;
+        m %= 1000;
+        if whole == 0 { out.push(b'0'); } else { push_u64(out, whole as u64); }
+        out.push(b'.');
+        out.push(b'0' + (m / 100) as u8);
+        out.push(b'0' + ((m / 10) % 10) as u8);
+        out.push(b'0' + (m % 10) as u8);
+    }
+    out.extend_from_slice(br#"{"seq":"#);
+    push_u64(&mut out, s.seq);
+    out.extend_from_slice(br#","bands":["#);
     for i in 0..nb {
-        if i > 0 { msg.push(','); }
+        if i > 0 { out.push(b','); }
         let v = if s.silent { 0.0 } else if nb == s.bands.len() {
             s.bands[i]
         } else {
@@ -170,26 +228,31 @@ fn spectrum_message(s: &crate::beat::Spectrum, r: crate::beat::SpecReq) -> Strin
             let b = ((i + 1) * s.bands.len() / nb).max(a + 1).min(s.bands.len());
             s.bands[a..b].iter().copied().fold(0.0f32, f32::max)
         };
-        push_i32(&mut msg, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
+        push_i32(&mut out, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
     }
-    msg.push_str("],\"wave\":[");
+    out.extend_from_slice(br#"],"wave":["#);
     if r.wave && s.silent {
         for i in 0..crate::beat::WAVE_N {
-            if i > 0 { msg.push(','); }
-            msg.push('0');
+            if i > 0 { out.push(b','); }
+            out.push(b'0');
         }
     } else if r.wave {
         for (i, &w) in s.wave.iter().enumerate() {
-            if i > 0 { msg.push(','); }
-            push_i32(&mut msg, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
+            if i > 0 { out.push(b','); }
+            push_i32(&mut out, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
         }
     }
-    let _ = write!(
-        msg,
-        "],\"bass\":{:.3},\"mid\":{:.3},\"high\":{:.3},\"peak\":{:.3},\"silent\":{}}}",
-        s.bass, s.mid, s.high, s.peak, s.silent
-    );
-    msg
+    out.extend_from_slice(br#"],"bass":"#);
+    push_fixed3(&mut out, s.bass);
+    out.extend_from_slice(br#","mid":"#);
+    push_fixed3(&mut out, s.mid);
+    out.extend_from_slice(br#","high":"#);
+    push_fixed3(&mut out, s.high);
+    out.extend_from_slice(br#","peak":"#);
+    push_fixed3(&mut out, s.peak);
+    out.extend_from_slice(if s.silent { br#","silent":true}"# } else { br#","silent":false}"# });
+    // SAFETY: only ASCII bytes are pushed above.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 impl Host {
     pub fn signal(&mut self, name: &str, data: &str) {
@@ -545,6 +608,43 @@ mod tests {
     }
 
     #[test]
+    fn spectrum_scalars_match_three_decimal_wire_format() {
+        let frame = crate::beat::Spectrum {
+            bands: vec![0.0625; 8], wave: vec![-0.0625],
+            bass: 0.0625, mid: 0.1875, high: 0.0005, peak: 0.9995, ..Default::default()
+        };
+        let req = crate::beat::SpecReq { bands: 8, fps: 60, wave: true };
+        let expected = format!(
+            r#"{{"seq":0,"bands":[63,63,63,63,63,63,63,63],"wave":[-63],"bass":{:.3},"mid":{:.3},"high":{:.3},"peak":{:.3},"silent":false}}"#,
+            frame.bass, frame.mid, frame.high, frame.peak
+        );
+        assert_eq!(spectrum_message(&frame, req), expected);
+    }
+
+    #[test]
+    fn spectrum_shares_only_matching_authorized_shapes_in_one_frame() {
+        use crate::beat::{SpecReq, Spectrum};
+        let frame = Spectrum { seq: 9, bands: vec![0.25; 32], wave: vec![0.5, -0.5], ..Default::default() };
+        let mut messages = SpectrumMessages { frame: &frame, first: None, others: Vec::new() };
+        let full = SpecReq { bands: 32, fps: 60, wave: true };
+        let plain = SpecReq { wave: false, ..full };
+        let low = SpecReq { bands: 8, ..plain };
+        let first = messages.get(full).as_ptr();
+        assert_eq!(messages.get(SpecReq { fps: 24, ..full }).as_ptr(), first);
+        assert!(messages.others.is_empty());
+        let other = messages.get(plain).as_ptr();
+        for req in [low, full, plain] {
+            let body = messages.get(req);
+            assert_eq!(body, spectrum_message(&frame, req));
+            let parsed: V = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["bands"].as_array().unwrap().len(), req.bands as usize);
+            assert_eq!(parsed["wave"], if req.wave { json!([500, -500]) } else { json!([]) });
+        }
+        assert_eq!(messages.get(SpecReq { fps: 30, ..plain }).as_ptr(), other);
+        assert_eq!(messages.others.len(), 2);
+    }
+
+    #[test]
     fn silent_snapshot_is_per_subscriber_and_keeps_requested_shape() {
         let mut state = Instance::default();
         let req = crate::beat::SpecReq { bands: 256, fps: 24, wave: true };
@@ -564,12 +664,12 @@ mod tests {
     #[test]
     fn cover_is_cleared_when_session_ends() {
         let mut host = Host::default();
-        assert!(host.set_cover(Some(2), Some((1, vec![1;4]))));
+        assert!(host.set_cover(Some(2), Some(std::sync::Arc::new((1, vec![1;4])))));
         let first = host.cover_msg.clone();
         assert!(host.set_cover(None, None));
         assert_eq!(host.cover_msg, r#"{"rev":0,"size":0,"b64":""}"#);
         assert!(!host.set_cover(None, None));
-        assert!(host.set_cover(Some(2), Some((1, vec![2;4]))));
+        assert!(host.set_cover(Some(2), Some(std::sync::Arc::new((1, vec![2;4])))));
         assert_ne!(host.cover_msg, first);
     }
 }

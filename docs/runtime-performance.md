@@ -1,12 +1,41 @@
 # 运行时性能回归
 
-在有硬件显卡的 Windows 桌面从仓库根目录运行。第一条命令会编译发布版测试程序并创建临时数据目录。后两条命令单独验证插件渲染进程。
+在有硬件显卡的 Windows 桌面从仓库根目录运行。第一条命令会编译发布版测试程序并创建临时数据目录。插件渲染隔离和静音播放重启分别用独立的插件宿主验证。
 
 ```powershell
 python tests/runtime_perf.py
 cargo build --locked --bin deskglaze
 python tests/plugin_render_isolation.py target/debug/deskglaze.exe
+python tests/plugin_sound_restart.py target/debug/deskglaze.exe
 ```
+
+## 对照两个版本
+
+使用同一份 `src/app/switcher_bench.rs` 和 `tests/runtime_perf.py`，在两个独立工作树里分别编译 Release 测试程序。比对老版本时，可以把这两个测试文件放入该版本的临时副本。每个工作树使用独立的构建目录，保留各自的测试程序。避免在计时期间编译。默认测 125%，下例覆盖五档缩放。
+
+```powershell
+# 在基线工作树运行
+python tests/runtime_perf.py --scales 1 1.25 1.5 2 2.5 --json "$env:TEMP/dg-before.json"
+# 在候选工作树运行
+python tests/runtime_perf.py --scales 1 1.25 1.5 2 2.5 --baseline "$env:TEMP/dg-before.json" --json "$env:TEMP/dg-after.json"
+```
+
+- 用 `--exe` 指定 `cargo test --locked --release --bin deskglaze --no-run` 输出的测试程序可跳过编译。每个场景单独启动进程。脚本对数据目录、配置和临时目录做隔离。
+- Dock 和 Alt+Tab 使用 2560 × 1600 的模拟桌面。每档缩放包括 20 个图标的 300 帧连续放大、6 张预览、最多 100 个窗口及 1,000 次开关。每档检查 3 个 Dock 固定位置和 4 个 Alt+Tab 状态。Dock 摘要包含像素和命中矩形，另按图标中心检查目标，覆盖交换和删除。Alt+Tab 记录像素、尺寸及命中项数量。绘制后抽样，摘要计算不计入用时。
+- 同机固定显卡、驱动、字体、玻璃效果、电源模式和显示器。脚本要求架构、构建模式、绘制后端、缩放和测量项一致。摘要变化、缺少样本或关闭后仍留有预览位图时测试失败。JSON 保留 P50、P95、P99、进程 CPU 时间、进程 I/O 计数和分阶段内存、句柄、DXGI 用量。I/O 包含管道，DXGI 读数也不等同于独占显存峰值。
+- 先重复基线估计波动，再交替运行至少五组，分别比较各档缩放的中位数及长帧。应用提交耗时和实际呈现间隔分开统计。真机验收使用普通 Release 和实际刷新率，另测 4K 横竖屏、跨屏拖动、快速反向最小化、熄屏唤醒、输入到显示延迟及每屏超预算占比。截图构建固定为 60 Hz。
+
+## 资源策略与验证
+
+| 路径 | 约束 | 回归测试 |
+| --- | --- | --- |
+| 应用图标 | 上传队列与滚动回看共享像素。磁盘按 64 MiB 预算比较实际写入内容，过期、样式或像素有变更时仍更新 | `app_icon_frames_bound_long_scroll_and_keep_dragged_items`、`cache_writes_only_material_changes_within_budget` |
+| 消息与上传 | 活跃帧按 60 至 360 Hz 留出 40% 的消息时间，每批上传最多使用其中剩余的 3 ms。至少处理一项，单次上传可能超过预算 | `uploads_respect_remaining_message_budget_without_delaying_idle_work` |
+| 窗口捕获 | 首次扩到足以容纳目标的单屏容量，必要时再扩到双轴上限。保留原有缩放、标记和采样 | `mixed_orientation_pool_grows_only_when_both_axes_are_needed` |
+| 备用预览 | 原图积压达到 8 MiB 时，在有余量的活跃帧最多排一条带，无法等比分段的图延后处理。只在空闲路径映射读回。已生成的备用帧另有 8 MiB 预算 | `pending_previews_stage_one_band_per_frame_and_keep_unaligned_sources`、`pause_keeps_cache_and_rejects_late_shots` |
+| 常驻资源 | 保留高频标签，空闲分批回收冷项。通知索引由后台检查，采样线程可中止等待，频谱按授权参数共享单帧正文 | `text_cache_retains_frequent_labels_and_invalidates_on_reset`、`pending_index_checks_coalesce_without_losing_commands`、`cached_monitor_rows_match_stable_sort_for_both_tabs`、`spectrum_shares_only_matching_authorized_shapes_in_one_frame` |
+
+默认套件继续覆盖 DPI、动画、缓存失效和插件权限。依赖真实设备、桌面状态或计时阈值的测试按忽略原因逐项运行。不要在工作的桌面批量执行所有忽略项，有些会操作系统窗口、通知设置或输入。
 
 ## 同机对照
 

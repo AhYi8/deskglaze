@@ -546,7 +546,7 @@ mod tests {
     }
     /// 本机才能跑：读列表；各种加密的配置都让系统校验一遍，用的是不存在的网络名，存完立刻删掉。不连接、不断开
     #[test]
-    #[ignore]
+    #[ignore = "需要本机无线网卡，会创建并删除临时 Wi-Fi 配置"]
     fn live() {
         unsafe {
             let (mut h, mut v) = (HANDLE::default(), 0);

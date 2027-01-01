@@ -1,8 +1,8 @@
 //! 桌面壁纸采样：顶栏按壁纸明暗选择黑 / 白文字，Dock 的玻璃边缘折射壁纸。
-//! 只在启动和更换壁纸时解码一次，之后只留底部一条半分辨率像素（约 1 MB）。
+//! 各屏常驻缩略图和配色。只有底部液态玻璃 Dock 需要额外的半分辨率折射像素。
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -16,6 +16,7 @@ pub fn set_power(v: f32) { POWER.store((v * 100.0).round() as u32, Relaxed); }
 fn power() -> f32 { POWER.load(Relaxed) as f32 / 100.0 }
 
 pub type Pic = (u32, u32, Vec<u8>);
+#[derive(Clone)]
 pub struct Wall {
     /// 所在屏的左上角
     org: (i32, i32),
@@ -24,10 +25,13 @@ pub struct Wall {
     h: i32,
     /// 第一行对应的半分辨率纵坐标
     y0: i32,
-    px: Vec<u8>,
+    /// 空路径代表纯色桌面。换样式时从相同缩放、相同裁剪位置补取底边。
+    source: String,
+    active: bool,
+    px: Option<Arc<Vec<u8>>>,
     /// 整张壁纸的缩略图、模糊过的（BGRX）：(宽, 高, 像素)，设置里的小样用
-    pub mini: Pic,
-    pub fog: Pic,
+    pub mini: Arc<Pic>,
+    pub fog: Arc<Pic>,
     /// 顶栏区域的平均亮度 0..1
     pub top: f32,
     /// 屏幕底边同样高度的平均亮度
@@ -57,27 +61,52 @@ pub fn tone(px: &[u8]) -> u32 {
     let q = |v: f32| ((((v - lo) / (hi - lo).max(0.001) * 0.72 + 0.28) * 0.92) * 255.0) as u32;
     q(c[0]) << 16 | q(c[1]) << 8 | q(c[2])
 }
-/// 每块屏一份，按显示器句柄存
-static WALL: Mutex<Option<HashMap<isize, Arc<Wall>>>> = Mutex::new(None);
+/// 切换样式只改各屏对折射的需求，不能覆盖正在载入的新壁纸。
+#[derive(Default)]
+struct Cache {
+    walls: HashMap<isize, Arc<Wall>>,
+    wanted: Vec<isize>,
+    generation: u64,
+    waiting: Vec<isize>,
+    filling: Vec<isize>,
+    retry: bool,
+    changed: bool,
+}
+static WALL: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 /// 界面线程正在画哪块屏
 static CUR: AtomicIsize = AtomicIsize::new(0);
 pub fn pick(mon: isize) { CUR.store(mon, Relaxed); }
-pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().as_ref()?.get(&CUR.load(Relaxed)).cloned() }
+pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().walls.get(&CUR.load(Relaxed)).cloned() }
+/// 只有整张壁纸更新时才重算主题和重绘顶栏。单纯补齐底边时只需重绘 Dock。
+pub(crate) fn take_changed() -> bool { std::mem::take(&mut WALL.lock().unwrap().changed) }
 
 pub fn lum(b: f32, g: f32, r: f32) -> f32 { b * 0.0722 + g * 0.7152 + r * 0.2126 }
 
 impl Wall {
+    pub(crate) fn has_refraction(&self) -> bool { self.active }
     /// 一块地方的平均亮度 0..1；四个数是左、上、右、下占整屏的比例
     pub fn shade(&self, r: [f32; 4]) -> Option<f32> { shade(&self.mini, r) }
     /// 屏幕物理坐标（全桌面）处的颜色，双线性
     pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (x, y) = (x - self.org.0 as f32, y - self.org.1 as f32);
-        let (x, y) = ((x / 2.0).clamp(0.0, self.w as f32 - 1.01), (y / 2.0 - self.y0 as f32).clamp(0.0, self.h as f32 - 1.01));
-        let (i, j) = (x as i32, y as i32);
-        let (u, v) = (x - i as f32, y - j as f32);
-        let p = |i: i32, j: i32, c: usize| self.px[((j * self.w + i) * 4) as usize + c] as f32;
-        std::array::from_fn(|c| (p(i, j, c) * (1.0 - u) + p(i + 1, j, c) * u) * (1.0 - v) + (p(i, j + 1, c) * (1.0 - u) + p(i + 1, j + 1, c) * u) * v)
+        if let Some(px) = &self.px {
+            return sample(px, self.w, self.h, x / 2.0, y / 2.0 - self.y0 as f32);
+        }
+        // 切到液态玻璃的第一帧直接使用同一张壁纸的现有颜色，补取期间不空白、不等解码。
+        let (w, h, px) = &*self.mini;
+        if *h < 2 { return [px[0] as f32, px[1] as f32, px[2] as f32]; }
+        let (sx, sy) = (x * *w as f32 / (2 * self.w) as f32, y * *h as f32 / (2 * (self.h + self.y0)) as f32);
+        sample(px, *w as i32, *h as i32, sx, sy)
     }
+}
+
+#[inline]
+fn sample(px: &[u8], w: i32, h: i32, x: f32, y: f32) -> [f32; 3] {
+    let (x, y) = (x.clamp(0.0, w as f32 - 1.01), y.clamp(0.0, h as f32 - 1.01));
+    let (i, j) = (x as i32, y as i32);
+    let (u, v) = (x - i as f32, y - j as f32);
+    let p = |i: i32, j: i32, c: usize| px[((j * w + i) * 4) as usize + c] as f32;
+    std::array::from_fn(|c| (p(i, j, c) * (1.0 - u) + p(i + 1, j, c) * u) * (1.0 - v) + (p(i, j + 1, c) * (1.0 - u) + p(i + 1, j + 1, c) * u) * v)
 }
 
 fn shade((w, h, px): &Pic, r: [f32; 4]) -> Option<f32> {
@@ -122,11 +151,26 @@ pub struct Bend {
     from: i32,
     /// 上下两条边，一行一条
     rows: Vec<Vec<u8>>,
+    /// 复用像素输出缓冲，避免 Dock 放大动画每帧分配 ~2 MB Vec
+    buf: Vec<u8>,
+    ys: Vec<i32>,
+    scratch_new: bool,
 }
 impl Bend {
+    /// GPU 位图已经保留最终结果。空闲后归还临时像素，不影响下一帧的边缘采样。
+    pub(crate) fn release_scratch(&mut self) {
+        self.buf = Vec::new();
+        self.ys = Vec::new();
+        self.scratch_new = false;
+    }
+
+    pub(crate) fn take_scratch_growth(&mut self) -> bool {
+        std::mem::take(&mut self.scratch_new)
+    }
+
     /// r 是底板在窗口里的位置和大小，rad 圆角，都是物理像素；org 是窗口在屏幕上的位置。
     /// 返回的位图从 r 的左上角取整处开始，宽高各多出 1 像素
-    pub fn draw(&mut self, w: &Arc<Wall>, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)) -> Vec<u8> {
+    pub fn draw(&mut self, w: &Arc<Wall>, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)) -> &[u8] {
         let (x0, y0) = (r[0].floor(), r[1].floor());
         let (pw, ph) = (r[2].ceil() as i32 + 1, r[3].ceil() as i32 + 1);
         let (hw, hh) = (r[2] / 2.0, r[3] / 2.0);
@@ -134,27 +178,56 @@ impl Bend {
         let (ox, oy) = (x0 as i32 + org.0, y0 as i32 + org.1);
         let g = Edge { hw, hh, rad, cx: r[0] - x0 + hw, cy: r[1] - y0 + hh, band, s, o: (ox as f32, oy as f32) };
         let (bi, ri) = (band.ceil() as i32 + 1, rad.ceil().max(band.ceil()) as i32 + 1);
-        let mut o = vec![0u8; (pw * ph * 4) as usize];
+        let total = (pw * ph * 4) as usize;
+        if self.buf.len() < total {
+            // 复用已保温的 GPU 画布时，也要为新一轮的临时像素安排一次空闲回收。
+            if self.buf.is_empty() { self.scratch_new = true; }
+            self.buf.resize(total, 0);
+        }
         let at = |x: i32, y: i32| ((y * pw + x) * 4) as usize;
         // 上下两条边里不受圆角影响的列：[a, b)
         let (a, b) = (ri + 1, pw - ri - 1);
         let edge = |y: i32| y < bi || y >= ph - bi;
-        if a < b { self.grow(w, &g, (0..ph).filter(|y| edge(*y)).collect(), (ox + a, ox + b)); }
+        if a < b {
+            self.ys.clear();
+            self.ys.extend((0..ph).filter(|y| edge(*y)));
+            let ys = std::mem::take(&mut self.ys);
+            self.grow(w, &g, &ys, (ox + a, ox + b));
+            self.ys = ys;
+        }
         let mut rows = self.rows.iter();
+        let o = &mut self.buf[..total];
         for y in 0..ph {
-            // 左右各要重算多宽；中间一段没有折射，直接跳过
+            // 左右各要重算多宽；中间一段没有折射，直接跳过（清零覆盖上一帧残留）
             let n = if edge(y) { a } else if y >= ri && y < ph - ri { bi } else { ri };
-            for x in if n < pw - n { (0..n).chain(pw - n..pw) } else { (0..pw).chain(0..0) } { o[at(x, y)..][..4].copy_from_slice(&g.px(w, x, y)); }
-            if a < b && edge(y) {
-                let (Some(v), k) = (rows.next(), ((ox + a - self.from) * 4) as usize) else { break };
-                let n = ((b - a) * 4) as usize;
-                o[at(a, y)..][..n].copy_from_slice(&v[k..k + n]);
+            let row = &mut o[at(0, y)..][..(pw * 4) as usize];
+            if n < pw - n {
+                for x in 0..n { row[(x * 4) as usize..][..4].copy_from_slice(&g.px(w, x, y)); }
+                for x in pw - n..pw { row[(x * 4) as usize..][..4].copy_from_slice(&g.px(w, x, y)); }
+                if a < b && edge(y) {
+                    if let Some(v) = rows.next() {
+                        let k = ((ox + a - self.from) * 4) as usize;
+                        let span = ((b - a) * 4) as usize;
+                        row[(a * 4) as usize..][..span].copy_from_slice(&v[k..k + span]);
+                    }
+                } else {
+                    row[(n * 4) as usize..((pw - n) * 4) as usize].fill(0);
+                }
+            } else {
+                for x in 0..pw { row[(x * 4) as usize..][..4].copy_from_slice(&g.px(w, x, y)); }
+                if a < b && edge(y) {
+                    if let Some(v) = rows.next() {
+                        let k = ((ox + a - self.from) * 4) as usize;
+                        let span = ((b - a) * 4) as usize;
+                        row[(a * 4) as usize..][..span].copy_from_slice(&v[k..k + span]);
+                    }
+                }
             }
         }
         o
     }
     /// 让留着的列盖住屏幕上的 [a, b)，只算缺的
-    fn grow(&mut self, w: &Arc<Wall>, g: &Edge, ys: Vec<i32>, (a, b): (i32, i32)) {
+    fn grow(&mut self, w: &Arc<Wall>, g: &Edge, ys: &[i32], (a, b): (i32, i32)) {
         let p = Arc::as_ptr(w) as usize as u64;
         let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32, power().to_bits()];
         let end = self.from + self.rows.first().map_or(0, |v| v.len() as i32 / 4);
@@ -163,7 +236,7 @@ impl Bend {
         if fresh { (self.key, self.from, self.rows) = (key, a, vec![vec![]; ys.len()]); }
         let end = if fresh { a } else { end };
         let ox = g.o.0 as i32;
-        for (v, y) in self.rows.iter_mut().zip(ys) {
+        for (v, &y) in self.rows.iter_mut().zip(ys) {
             let line = |a: i32, b: i32| (a..b).flat_map(move |x| g.px(w, x - ox, y));
             if a < self.from { v.splice(0..0, line(a, self.from)); }
             if b > end { v.extend(line(end, b)); }
@@ -172,20 +245,160 @@ impl Bend {
     }
 }
 
-/// 后台载入，完成后通知界面
-pub fn load(ui: HWND, all: Vec<(isize, RECT, i32)>) {
+/// 后台只持有文件名和取样区域，不延长旧壁纸的像素寿命。
+struct Strip { mon: isize, path: String, w: i32, h: i32, y0: i32 }
+impl Cache {
+    fn begin(&mut self, ui: isize, wanted: Vec<isize>) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.filling.clear();
+        self.retry = false;
+        // 独立图层进程中可能有多个窗口等同一批壁纸。只让最后一次请求发布，全部通知。
+        if !self.waiting.contains(&ui) { self.waiting.push(ui); }
+        self.wanted = wanted;
+        self.reconcile();
+        self.generation
+    }
+    fn finish(&mut self, generation: u64, walls: HashMap<isize, Arc<Wall>>) -> Option<(Vec<isize>, Vec<Strip>)> {
+        if self.generation != generation { return None; }
+        self.walls = walls;
+        self.changed = true;
+        let notify = std::mem::take(&mut self.waiting);
+        Some((notify, self.reconcile()))
+    }
+    fn request(&mut self, wanted: Vec<isize>) -> (bool, Vec<Strip>) {
+        let changed = self.wanted != wanted;
+        // 只有创建线程失败才重试，避免文件已失效时每次拖动设置滑块都去读盘。
+        if !changed && !self.retry { return (false, vec![]); }
+        self.retry = false;
+        self.wanted = wanted;
+        (changed, self.reconcile())
+    }
+    fn spawn_failed(&mut self, generation: u64, screens: &[isize]) {
+        if generation != self.generation { return; }
+        self.filling.retain(|id| !screens.contains(id));
+        self.retry = true;
+    }
+    /// 允许在载入中途切换样式。旧任务按它开始时的配置取样，发布时重新按最新需求核对。
+    fn reconcile(&mut self) -> Vec<Strip> {
+        let mut jobs = vec![];
+        // 同批且取样条件相同的屏共用 mini。先把已经可用的像素交给新屏，再释放退出的屏。
+        for &mon in &self.wanted {
+            let Some(wall) = self.walls.get(&mon) else { continue };
+            if wall.px.is_some() { continue; }
+            let same = |w: &Arc<Wall>| Arc::ptr_eq(&w.mini, &wall.mini);
+            let ready = self.walls.values().find_map(|w| if same(w) { w.px.clone() } else { None });
+            if ready.is_none() && self.waiting.is_empty() && !wall.source.is_empty()
+                && !self.filling.iter().any(|id| self.walls.get(id).is_some_and(same)) {
+                self.filling.push(mon);
+                jobs.push(Strip { mon, path: wall.source.clone(), w: wall.w, h: wall.h + wall.y0, y0: wall.y0 });
+            }
+            if !wall.active || ready.is_some() {
+                let wall = Arc::make_mut(self.walls.get_mut(&mon).unwrap());
+                wall.active = true;
+                wall.px = ready;
+            }
+        }
+        for (&mon, wall) in &mut self.walls {
+            if wall.active && !self.wanted.contains(&mon) {
+                let wall = Arc::make_mut(wall);
+                wall.active = false;
+                wall.px = None;
+            }
+        }
+        jobs
+    }
+    fn put_strip(&mut self, generation: u64, mon: isize, px: Option<Vec<u8>>) -> bool {
+        if generation != self.generation { return false; }
+        self.filling.retain(|id| *id != mon);
+        let (Some(w), Some(px)) = (self.walls.get(&mon), px) else { return false; };
+        if px.len() != (w.w * w.h * 4) as usize { return false; }
+        let (mini, px) = (w.mini.clone(), Arc::new(px));
+        let mut changed = false;
+        for w in self.walls.values_mut() {
+            if w.active && w.px.is_none() && Arc::ptr_eq(&w.mini, &mini) {
+                Arc::make_mut(w).px = Some(px.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn notify(ui: isize) {
+    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_WALL), LPARAM(0)); }
+}
+fn fill_strips(ui: isize, generation: u64, jobs: Vec<Strip>) {
+    let mut changed = false;
+    for s in jobs {
+        if WALL.lock().unwrap().generation != generation { break; }
+        let px = decode_rows(&s.path, s.w, s.h, s.y0);
+        changed |= WALL.lock().unwrap().put_strip(generation, s.mon, px);
+    }
+    if changed { notify(ui); }
+}
+
+/// 只在液态玻璃 Dock 新启用的屏上补取底边。关闭时立即归还，无需重读整桌的壁纸。
+pub fn refraction(ui: HWND, wanted: Vec<isize>) -> bool {
+    let (generation, changed, jobs) = {
+        let mut cache = WALL.lock().unwrap();
+        let (changed, jobs) = cache.request(wanted);
+        (cache.generation, changed, jobs)
+    };
+    if !jobs.is_empty() {
+        let ui = ui.0 as isize;
+        let screens: Vec<_> = jobs.iter().map(|s| s.mon).collect();
+        let result = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+            fill_strips(ui, generation, jobs);
+            if com.is_ok() { CoUninitialize(); }
+        });
+        if result.is_err() { WALL.lock().unwrap().spawn_failed(generation, &screens); }
+    }
+    changed
+}
+
+/// 同一批只解码一次相同的文件、裁剪尺寸和顶栏取样高度。屏幕原点与是否折射仍然独立。
+fn read_batch(all: Vec<(isize, RECT, i32, bool)>, own: &[(RECT, String)], current: impl Fn() -> bool) -> HashMap<isize, Arc<Wall>> {
+    let mut groups = HashMap::new();
+    for (mon, r, bar, active) in all {
+        if !current() { return HashMap::new(); }
+        let p = own.iter().find(|p| p.0 == r).map(|p| p.1.clone()).unwrap_or_else(path);
+        let key = (p, r.right - r.left, r.bottom - r.top, bar);
+        groups.entry(key).or_insert_with(Vec::new).push((mon, (r.left, r.top), active));
+    }
+    let mut walls = HashMap::new();
+    for ((p, w, h, bar), screens) in groups {
+        if !current() { return HashMap::new(); }
+        let Some(base) = read(&p, w, h, bar, screens.iter().any(|s| s.2)) else { continue };
+        for (mon, org, active) in screens {
+            let mut wall = Wall { org, active, ..base.clone() };
+            if !active { wall.px = None; }
+            walls.insert(mon, Arc::new(wall));
+        }
+    }
+    walls
+}
+
+/// 后台载入，完成后通知界面。最后一项表示该屏是否需要 Dock 折射。
+pub fn load(ui: HWND, all: Vec<(isize, RECT, i32, bool)>) {
     let ui = ui.0 as isize;
-    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let wanted = all.iter().filter_map(|&(mon, _, _, active)| active.then_some(mon)).collect();
+    let generation = WALL.lock().unwrap().begin(ui, wanted);
+    let result = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
         let own = if all.len() > 1 { each_path().unwrap_or_default() } else { vec![] };
-        let m = all.into_iter().filter_map(|(mon, r, bar)| {
-            let p = own.iter().find(|p| p.0 == r).map(|p| p.1.clone()).unwrap_or_else(path);
-            read(&p, r.right - r.left, r.bottom - r.top, bar).map(|w| (mon, Arc::new(Wall { org: (r.left, r.top), ..w })))
-        }).collect();
-        *WALL.lock().unwrap() = Some(m);
-        let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_WALL), LPARAM(0));
-        CoUninitialize();
+        let m = read_batch(all, &own, || WALL.lock().unwrap().generation == generation);
+        let done = WALL.lock().unwrap().finish(generation, m);
+        if let Some((listeners, jobs)) = done {
+            for id in listeners { notify(id); }
+            fill_strips(ui, generation, jobs);
+        }
+        if com.is_ok() { CoUninitialize(); }
     });
+    if result.is_err() {
+        let mut cache = WALL.lock().unwrap();
+        if generation == cache.generation { cache.waiting.clear(); }
+    }
 }
 
 /// 每块屏各自的壁纸：(位置, 文件)
@@ -210,10 +423,12 @@ fn path() -> String {
     String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)])
 }
 
-fn read(path: &str, sw: i32, sh: i32, bar: i32) -> Option<Wall> {
+fn read(path: &str, sw: i32, sh: i32, bar: i32, active: bool) -> Option<Wall> {
     let (w, h) = (sw / 2, sh / 2);
     if w < 16 || h < 16 { return None; }
-    let px = decode(path, w, h).unwrap_or_else(|| {
+    let decoded = decode_rows(path, w, h, 0);
+    let source = if decoded.is_some() { path.to_owned() } else { String::new() };
+    let px = decoded.unwrap_or_else(|| {
         // 纯色桌面
         let c = unsafe { GetSysColor(COLOR_BACKGROUND) };
         [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat((w * h) as usize)
@@ -223,7 +438,9 @@ fn read(path: &str, sw: i32, sh: i32, bar: i32) -> Option<Wall> {
     let y0 = h - h / 4;
     let mini = shrink(&px, w, h, 480);
     let fog = fog(shrink(&mini.2, mini.0 as i32, mini.1 as i32, 120));
-    Some(Wall { org: (0, 0), mini, fog, w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), px: px[(y0 * w * 4) as usize..].to_vec() })
+    let strip = (active && !source.is_empty()).then(|| Arc::new(px[(y0 * w * 4) as usize..].to_vec()));
+    Some(Wall { org: (0, 0), mini: Arc::new(mini), fog: Arc::new(fog), w, h: h - y0, y0,
+        top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), source, active, px: strip })
 }
 
 /// 缩到不超过 to 宽，每格取平均
@@ -264,10 +481,10 @@ fn fog((w, h, mut px): Pic) -> Pic {
 
 /// 自检：整张图片，尺寸同屏幕
 #[cfg(feature = "shot")]
-pub fn picture(w: i32, h: i32) -> Option<Vec<u8>> { decode(&path(), w, h) }
+pub fn picture(w: i32, h: i32) -> Option<Vec<u8>> { decode_rows(&path(), w, h, 0) }
 
-/// 按「填充」方式缩放裁剪到 w × h
-fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
+/// 始终按整屏 w × h 缩放，再从 y0 开始取像素。补取时不在内存中生成整张大图。
+fn decode_rows(path: &str, w: i32, h: i32, y0: i32) -> Option<Vec<u8>> {
     if path.is_empty() { return None; }
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -282,8 +499,8 @@ fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
         z.Initialize(&s, tw as u32, th as u32, WICBitmapInterpolationModeFant).ok()?;
         let c = f.CreateFormatConverter().ok()?;
         c.Initialize(&z, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let mut v = vec![0u8; (w * h * 4) as usize];
-        c.CopyPixels(&WICRect { X: (tw - w) / 2, Y: (th - h) / 2, Width: w, Height: h }, w as u32 * 4, &mut v).ok()?;
+        let mut v = vec![0u8; (w * (h - y0) * 4) as usize];
+        c.CopyPixels(&WICRect { X: (tw - w) / 2, Y: (th - h) / 2 + y0, Width: w, Height: h - y0 }, w as u32 * 4, &mut v).ok()?;
         Some(v)
     }
 }
@@ -353,6 +570,14 @@ pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
     row_spans(y, &[(x, x.saturating_add(w))])
 }
 
+/// 驻留基准只解码指定文件，不读取或修改用户桌面。保持与实际配置相同的取样路径。
+#[cfg(all(test, not(feature = "shot")))]
+pub(crate) fn bench_wall(path: &str, width: i32, height: i32, active: bool) -> Wall {
+    let wall = read(path, width, height, 64, active).unwrap();
+    assert!(!wall.source.is_empty());
+    wall
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +597,106 @@ mod tests {
         // 本来就是整片蓝色的窗口仍旧跟着变蓝
         assert_eq!(typical(&row(blue, 100, blue).repeat(3), 100), Some(0xE86820));
         assert_eq!(typical(&[], 100), None);
+    }
+    #[test]
+    fn refraction_follows_each_screen_and_discards_stale_loads() {
+        let make = || {
+            let mut w = read("", 128, 96, 12, false).unwrap();
+            // 模拟原文件可用，后续只核对补取请求，不实际读取磁盘。
+            w.source = "file.png".into();
+            w.mini = Arc::new((64, 48, [33, 52, 87, 255].repeat(64 * 48)));
+            Arc::new(w)
+        };
+        let mut cache = Cache::default();
+        let old = cache.begin(42, vec![1]);
+        let generation = cache.begin(43, vec![]);
+        assert!(cache.finish(old, HashMap::new()).is_none());
+        // 载入期间给副屏打开底边折射，只有副屏需要补取。
+        cache.wanted = vec![2];
+        let (listeners, jobs) = cache.finish(generation, HashMap::from([(1, make()), (2, make())])).unwrap();
+        assert_eq!(listeners, [42, 43]);
+        assert_eq!(jobs.len(), 1);
+        let s = &jobs[0];
+        assert_eq!((s.mon, s.w, s.h, s.y0), (2, 64, 48, 36));
+        assert!(!cache.walls[&1].has_refraction() && cache.walls[&2].has_refraction());
+        assert_eq!(cache.walls[&2].at(56., 86.), [33., 52., 87.]);
+        assert!(cache.reconcile().is_empty());
+        let rows = || Some([1, 2, 3, 255].repeat(64 * 12));
+        assert!(!cache.put_strip(old, 2, rows()));
+        assert!(cache.put_strip(generation, 2, rows()));
+        assert_eq!(cache.walls[&2].at(56., 86.), [1., 2., 3.]);
+        // 副屏退出后释放像素，保留设置和顶栏的缩略图。主屏请求在完成前取消。
+        let pixels = Arc::downgrade(cache.walls[&2].px.as_ref().unwrap());
+        let mini = cache.walls[&2].mini.clone();
+        cache.wanted = vec![1];
+        assert_eq!(cache.reconcile()[0].mon, 1);
+        assert!(pixels.upgrade().is_none());
+        assert!(Arc::ptr_eq(&mini, &cache.walls[&2].mini));
+        cache.wanted.clear();
+        assert!(cache.reconcile().is_empty());
+        assert!(!cache.put_strip(generation, 1, rows()));
+        assert!(cache.walls.values().all(|w| !w.has_refraction() && w.px.is_none()));
+    }
+
+    #[test]
+    fn refraction_shares_matching_screens_only_within_one_batch() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins/js-island/logo.png");
+        let screen = |left, width| RECT { left, top: -48, right: left + width, bottom: 48 };
+        let screens = vec![
+            (1, screen(-128, 128), 12, false), (2, screen(0, 128), 12, true), (3, screen(128, 128), 12, true),
+            (4, screen(256, 96), 12, true), (5, screen(352, 128), 20, true), (6, screen(480, 128), 12, true),
+        ];
+        let files: Vec<_> = screens.iter().map(|&(id, r, _, _)| (r, if id == 6 { String::new() } else { path.into() })).collect();
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let walls = read_batch(screens.clone(), &files, || true);
+        let next = read_batch(screens[..1].to_vec(), &files, || true);
+        if com.is_ok() { unsafe { CoUninitialize(); } }
+        assert!(read_batch(screens, &files, || false).is_empty());
+        let (a, b, c) = (&walls[&1], &walls[&2], &walls[&3]);
+        assert!(Arc::ptr_eq(&a.mini, &b.mini) && Arc::ptr_eq(&b.fog, &c.fog));
+        assert!(!a.active && a.px.is_none());
+        assert!(Arc::ptr_eq(b.px.as_ref().unwrap(), c.px.as_ref().unwrap()));
+        assert_eq!(b.at(26., 36.), c.at(154., 36.));
+        for other in [&walls[&4], &walls[&5], &walls[&6], &next[&1]] {
+            assert!(!Arc::ptr_eq(&a.mini, &other.mini));
+        }
+        // 折射从两个屏切到另一个屏直接接用。全部关闭后，原像素应随最后一个持有者释放。
+        let pixels = Arc::downgrade(b.px.as_ref().unwrap());
+        let mut cache = Cache::default();
+        let generation = cache.begin(42, vec![2, 3, 4, 5, 6]);
+        assert!(cache.finish(generation, walls).unwrap().1.is_empty());
+        assert!(cache.request(vec![1]).1.is_empty());
+        assert!(Arc::ptr_eq(&pixels.upgrade().unwrap(), cache.walls[&1].px.as_ref().unwrap()));
+        assert!(cache.request(vec![]).1.is_empty());
+        assert!(pixels.upgrade().is_none());
+        // 同批补取也只发一个请求。启动失败时相同配置可以重试，在途时允许请求屏退出。
+        let (_, jobs) = cache.request(vec![1, 2]);
+        assert_eq!(jobs.len(), 1);
+        cache.spawn_failed(generation, &[jobs[0].mon]);
+        let (changed, jobs) = cache.request(vec![1, 2]);
+        assert!(!changed && jobs.len() == 1);
+        assert!(cache.request(vec![2, 3]).1.is_empty());
+        assert!(cache.put_strip(generation, jobs[0].mon, Some(vec![1; 64 * 12 * 4])));
+        assert!(cache.walls[&1].px.is_none());
+        assert!(Arc::ptr_eq(cache.walls[&2].px.as_ref().unwrap(), cache.walls[&3].px.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn refraction_strip_matches_full_wallpaper_crop_at_4k() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins/js-island/logo.png");
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let active = read(path, 3840, 2160, 64, true);
+        let rows = decode_rows(path, 1920, 1080, 810);
+        let inactive = read(path, 3840, 2160, 64, false);
+        if com.is_ok() { unsafe { CoUninitialize(); } }
+        let (active, inactive) = (active.unwrap(), inactive.unwrap());
+        let strip = active.px.unwrap();
+        assert_eq!(strip.len(), 2_073_600);
+        assert!(strip.as_slice() == rows.unwrap().as_slice());
+        assert!(inactive.px.is_none());
+        assert!(active.mini == inactive.mini && active.fog == inactive.fog);
+        assert_eq!((active.top, active.bot, active.tone), (inactive.top, inactive.bot, inactive.tone));
+        println!("4K wall BGRA active={} inactive=0 saved={}", strip.len(), strip.len());
     }
     #[test]
     fn shades_by_place() {
@@ -430,7 +755,7 @@ mod tests {
     }
     #[test]
     fn bend_matches_full_redraw() {
-        let wall = |k: i32| Arc::new(Wall { mini: Default::default(), fog: Default::default(), org: (-1920, 0), w: 1920, h: 200, y0: 880, px: (0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(k) >> 7) as u8).collect(), top: 0.0, bot: 0.0, tone: 0 });
+        let wall = |k: i32| Arc::new(Wall { mini: Default::default(), fog: Default::default(), org: (-1920, 0), w: 1920, h: 200, y0: 880, source: String::new(), active: true, px: Some(Arc::new((0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(k) >> 7) as u8).collect())), top: 0.0, bot: 0.0, tone: 0 });
         let (w, w2) = (wall(7919), wall(104729));
         let mut b = Bend::default();
         let mut same = |w: &Arc<Wall>, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)| {
@@ -456,6 +781,16 @@ mod tests {
         same(&w2, [1600.3, 190.2, 300.0, 120.0], 10.0, 1.5, (org.0 + 7, org.1 - 3));
         // 很小、很扁、圆角占满：没有中间那段也要对
         for (rw, rh, rad) in [(20.0, 20.0, 10.0), (90.0, 140.0, 70.0), (141.0, 140.0, 99.0), (400.0, 16.0, 8.0), (87.5, 140.0, 42.0), (91.0, 60.0, 0.0)] { same(&w2, [10.6, 5.3, rw, rh], rad, 2.0, org); }
+        assert!(b.take_scratch_growth());
+        assert!(!b.take_scratch_growth());
+        let plate = [300.0, 120.4, 900.0, 141.2];
+        let before = b.draw(&w, plate, 42.4, 2.0, org).to_vec();
+        assert!(!b.take_scratch_growth());
+        b.release_scratch();
+        assert_eq!((b.buf.capacity(), b.ys.capacity()), (0, 0));
+        assert_eq!(b.draw(&w, plate, 42.4, 2.0, org), before);
+        assert!(b.take_scratch_growth());
+        assert!(!b.take_scratch_growth());
     }
     #[test]
     fn row_color_only_samples_exposed_spans() {
@@ -476,5 +811,37 @@ mod tests {
         // 露出太窄或为空时返回 None，避免把遮挡物或随机单像素当窗口色
         assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 10)]), None);
         assert_eq!(typical_in(&px, 200, x0, &[]), None);
+    }
+    #[test]
+    #[ignore = "性能基准：对比旧逐帧整图分配折射与复用缓冲增量 Bend::draw"]
+    fn bend_draw_bench() {
+        let w = Arc::new(Wall { mini: Default::default(), fog: Default::default(), org: (-1920, 0), w: 1920, h: 200, y0: 880, source: String::new(), active: true, px: Some(Arc::new((0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(7919) >> 7) as u8).collect())), top: 0.0, bot: 0.0, tone: 0 });
+        let org = (-1500, 1850);
+        let rounds = 8usize;
+        let frames = 24usize;
+        let t0 = std::time::Instant::now();
+        let mut s0 = 0usize;
+        for _ in 0..rounds {
+            for i in 0..frames {
+                let k = (i as f32 / (frames - 1) as f32 * std::f32::consts::PI).sin();
+                let v = slow(&w, [300.0 - 83.7 * k, 120.4, 900.0 + 171.3 * k, 141.2], 42.4, 2.0, org);
+                s0 = s0.wrapping_add(v[0] as usize + v.len());
+            }
+        }
+        let dt_old = t0.elapsed();
+        let mut b = Bend::default();
+        let t1 = std::time::Instant::now();
+        let mut s1 = 0usize;
+        for _ in 0..rounds {
+            for i in 0..frames {
+                let k = (i as f32 / (frames - 1) as f32 * std::f32::consts::PI).sin();
+                let v = b.draw(&w, [300.0 - 83.7 * k, 120.4, 900.0 + 171.3 * k, 141.2], 42.4, 2.0, org);
+                s1 = s1.wrapping_add(v[0] as usize + v.len());
+            }
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(s0, s1);
+        let total = (rounds * frames) as f64;
+        eprintln!("BEND_DRAW: old={:.2}us/frame new={:.2}us/frame speedup={:.2}x", dt_old.as_secs_f64() * 1e6 / total, dt_new.as_secs_f64() * 1e6 / total, dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9));
     }
 }

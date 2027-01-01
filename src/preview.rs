@@ -47,17 +47,50 @@ static WAKE: LazyLock<mpsc::SyncSender<()>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::sync_channel(1);
     if let Err(e) = std::thread::Builder::new().name("preview".into()).spawn(move || {
         let mut active = HashMap::<u64, (Request, Thumb)>::new();
-        while rx.recv().is_ok() {
+        let mut fails = HashMap::<u64, (Request, u8, std::time::Instant)>::new();
+        let mut next_wait: Option<std::time::Duration> = None;
+        loop {
+            let woke = match next_wait.take() {
+                Some(d) => match rx.recv_timeout(d) {
+                    Ok(()) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => true,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => false,
+                },
+                None => rx.recv().is_ok(),
+            };
+            if !woke { break; }
+            let now = std::time::Instant::now();
             let desired = REQUESTS.snapshot();
             active.retain(|id, _| desired.contains_key(id));
+            fails.retain(|id, (r, _, _)| desired.get(id) == Some(r));
+            let mut soonest: Option<std::time::Duration> = None;
             for (id, request) in desired {
                 if active.get(&id).is_some_and(|(old, _)| *old == request) { continue; }
+                if let Some((_, tries, retry_at)) = fails.get(&id) {
+                    if *tries >= 5 { continue; }
+                    if now < *retry_at {
+                        let rem = retry_at.saturating_duration_since(now);
+                        soonest = Some(soonest.map_or(rem, |cur| cur.min(rem)));
+                        continue;
+                    }
+                }
                 let old = active.remove(&id);
                 let retry = old.is_some();
                 // A restore can invalidate a native thumbnail. Re-register once.
                 let pair = paint(id, old).or_else(|| if retry { paint(id, None) } else { None });
-                if let Some(pair) = pair { active.insert(id, pair); }
+                if let Some(pair) = pair {
+                    fails.remove(&id);
+                    active.insert(id, pair);
+                } else {
+                    let tries = fails.get(&id).map_or(0, |x| x.1).saturating_add(1);
+                    let delay = std::time::Duration::from_millis(250u64 << (tries - 1).min(3));
+                    fails.insert(id, (request, tries, now + delay));
+                    if tries < 5 {
+                        soonest = Some(soonest.map_or(delay, |cur| cur.min(delay)));
+                    }
+                }
             }
+            next_wait = soonest;
         }
     }) { crate::config::log(&format!("预览线程启动失败: {e}")); }
     tx
@@ -82,18 +115,24 @@ impl Live {
     pub fn cards(live: &mut Vec<Self>, dst: HWND, cards: &[(isize, R, bool)], scale: f32, opacity: u8) {
         if live.is_empty() && cards.is_empty() { return; }
         let dst = dst.0 as isize;
+        let mut changed = live.len() != cards.len();
         let mut requests = REQUESTS.0.lock().unwrap();
         for (i, &(src, r, iconic)) in cards.iter().enumerate() {
             let request = Request { dst, src, slot: Slot::Card { r, scale, iconic }, opacity };
             if let Some(n) = live[i..].iter().position(|t| t.request.dst == dst && t.request.src == src) {
-                live.swap(i, i + n);
-                live[i].request = request;
+                if n != 0 { live.swap(i, i + n); }
+                if live[i].request != request {
+                    live[i].request = request;
+                    requests.insert(live[i].id, request);
+                    changed = true;
+                }
             } else {
                 live.push(Self { id: Self::next_id(), request });
                 let last = live.len() - 1;
                 live.swap(i, last);
+                requests.insert(live[i].id, request);
+                changed = true;
             }
-            requests.insert(live[i].id, request);
         }
         // 先注销再放锁，Drop 不再重复发消息。
         for t in &mut live[cards.len()..] {
@@ -102,7 +141,7 @@ impl Live {
         }
         drop(requests);
         live.truncate(cards.len());
-        let _ = WAKE.try_send(());
+        if changed { let _ = WAKE.try_send(()); }
     }
     pub fn layout(&mut self, slot: Slot, opacity: u8) {
         self.request.slot = slot;

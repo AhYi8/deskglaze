@@ -1397,9 +1397,8 @@ impl Host {
     pub fn set(&mut self, sets: &[(String, String, String)]) -> bool {
         if self.sets == sets { return false; }
         let mut layout = false;
-        let of = |v: &[(String, String, String)], id: &str| v.iter().filter(|s| s.0 == id).cloned().collect::<Vec<_>>();
         for p in &mut self.list {
-            if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
+            if sets.iter().filter(|s| s.0 == p.id).eq(self.sets.iter().filter(|s| s.0 == p.id)) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
             layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on || n.isle_expanded != p.isle_expanded;
@@ -1549,13 +1548,16 @@ impl Host {
             None => self.set_cover(None, None),
         }
     }
-    fn set_cover(&mut self, rev: Option<u64>, cover: Option<crate::tasks::Pixels>) -> bool {
+    fn set_cover(&mut self, rev: Option<u64>, cover: Option<std::sync::Arc<crate::tasks::Pixels>>) -> bool {
         if rev == self.cover_rev { return false; }
         self.cover_rev = rev;
         self.cover_msg = match (rev, cover) {
-            (Some(rev), Some((sz, px))) if sz > 0 && sz <= 256 && px.len() == (sz as usize) * (sz as usize) * 4 => {
-                format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":\"{}\"}}", crate::jshost::b64_encode(&px))
-            }
+            (Some(rev), Some(arc)) => match arc.as_ref() {
+                (sz, px) if *sz > 0 && *sz <= 256 && px.len() == (*sz as usize) * (*sz as usize) * 4 => {
+                    format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":\"{}\"}}", crate::jshost::b64_encode(px))
+                }
+                _ => r#"{"rev":0,"size":0,"b64":""}"#.into(),
+            },
             _ => r#"{"rev":0,"size":0,"b64":""}"#.into(),
         };
         true

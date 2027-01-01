@@ -385,6 +385,23 @@ fn message_target(item: &Item, note: &notify::Note, exe: &str, fg: isize) -> boo
     note.matches_icon(path, &item.aumid) || !exe.is_empty() && (path.eq_ignore_ascii_case(exe) || tray::matches_key(&item.key, exe, ""))
 }
 
+/// 只保留数值和一个临时键，跨帧复用容量，不延长图标位图的寿命。
+#[derive(Default)]
+struct DockBuffers {
+    sizes: Vec<f32>,
+    scales: Vec<f32>,
+    offsets: Vec<f32>,
+    born: Vec<f32>,
+    sways: Vec<(f32, f32)>,
+    key: String,
+}
+fn motion_key<'a>(buf: &'a mut String, prefix: &str, key: &str) -> &'a str {
+    buf.clear();
+    buf.push_str(prefix);
+    buf.push_str(key);
+    buf.as_str()
+}
+
 pub struct Dock {
     pub surf: Surface,
     pub sensor: Surface,
@@ -420,8 +437,9 @@ pub struct Dock {
     go: crate::glide::Glide,
     /// 上次画的有哪些；增减后正在让位
     keys: Vec<String>, flow: bool,
-    /// 上次每个图标画的图和位置（相对这条边的起点）：它没了以后拿来淡出。正在淡出的：(图, 位置, 从何时起)
-    faces: Vec<(String, ID2D1Bitmap, R)>, gone: Vec<(String, ID2D1Bitmap, R)>,
+    /// faces 通过上一帧的 keys 索引找条目。只有实际淡出的图标才独立持有名称。
+    faces: Vec<(usize, ID2D1Bitmap, R)>, gone: Vec<(String, ID2D1Bitmap, R)>,
+    buffers: DockBuffers,
     /// 名称气泡里最后写的什么、在哪：鼠标走了以后淡出
     tip: Option<(String, R)>,
     rects: Vec<R>,
@@ -510,6 +528,7 @@ impl Dock {
             patched: None,
             #[cfg(feature = "shot")]
             sway_at: None,
+            buffers: Default::default(),
             drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
@@ -537,6 +556,20 @@ impl Dock {
 
     /// 画布重建后封面要重新读
     pub fn forget_cover(&mut self) { self.cover = None; self.faces.clear(); self.gone.clear(); }
+    /// 配置关闭了本屏 Dock。临时收起或全屏仍保留原画布。
+    fn release_disabled(&mut self) {
+        for s in [&mut self.surf, &mut self.sensor] {
+            if s.shown.get() { s.show(false); }
+            s.release_disabled();
+        }
+        if !self.gone.is_empty() { self.go.forget("gone"); }
+        self.forget_cover();
+        self.swung = None;
+        self.spots.clear();
+        self.rects.clear();
+        self.mouse = None;
+        self.painted_plate = None;
+    }
     /// 自动隐藏，已经完全收起
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
     /// 完全露在外面，没有收起也不在半路
@@ -617,6 +650,17 @@ impl Dock {
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
+    pub(crate) fn rect_span(&self) -> (usize, i32, i32, u64) {
+        let q = |v: f32| (v * 100.0).round() as i32;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for r in &self.rects {
+            for v in [q(r.x), q(r.y), q(r.w), q(r.h)] {
+                h ^= v as u32 as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        (self.rects.len(), self.rects.first().map_or(0, |r| q(r.x)), self.rects.last().map_or(0, |r| q(r.x + r.w)), h)
+    }
     fn cursor_pos(&self) -> Option<(f32, f32)> {
         if !live_cursor() || !self.surf.shown.get() { return None; }
         let mut p = POINT::default();
@@ -686,13 +730,14 @@ fn bell_int(t: f32, range: f32) -> f32 {
 
 /// 鼠标附近按余弦积分放大；返回每项宽度倍率与使鼠标点不动的位移。
 /// 使用连续积分可消除横扫图标/分隔线时的宽度波纹与左右未放大图标抖动
-pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f32>, f32) {
+fn magnify_into(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32, out: &mut Vec<f32>) -> f32 {
+    out.clear();
     let gain = amp * (mag - 1.0);
-    if gain == 0.0 || range <= 0.0 || sizes.is_empty() { return (vec![1.0; sizes.len()], 0.0); }
+    if gain == 0.0 || range <= 0.0 || sizes.is_empty() { out.resize(sizes.len(), 1.0); return 0.0; }
     let mut x = 0.0;
     let first = bell_int(-mx, range);
     let mut prev = first;
-    let mut out = Vec::with_capacity(sizes.len());
+    out.reserve(sizes.len());
     for &s in sizes {
         x += s;
         let end = bell_int(x - mx, range);
@@ -700,7 +745,12 @@ pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f
         prev = end;
     }
     // 鼠标下基准点映射后的位置；位于 [range, base - range] 内时 off 恒为 -gain * range / 2
-    let off = gain * first;
+    gain * first
+}
+#[cfg(test)]
+fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f32>, f32) {
+    let mut out = Vec::new();
+    let off = magnify_into(sizes, mx, amp, mag, range, &mut out);
     (out, off)
 }
 
@@ -997,7 +1047,7 @@ impl App {
         if self.cfg.has("tasks") { self.bar.dirty = true; }
         let mut c = self.cfg.o;
         self.dock.pos = c.dock_pos;
-        if !c.dock_on() { self.dock.rects.clear(); self.dock.mouse = None; self.dock.dirty = true; return; }
+        if !c.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0, 0); self.dock.release_disabled(); self.dock.dirty = true; return; }
         // 沿着哪条边、从哪里开始、有多长
         let (a0, sw) = self.dock_span();
         let extra = |c: &Opts| if c.magnify { (c.mag_scale - 1.0) * c.icon * 4.0 } else { 0.0 };
@@ -1053,18 +1103,43 @@ impl App {
         if matches!(self.cfg.dock_pos, 0 | 3) { (0.0, w) } else { (self.cfg.bar_top(), h - self.cfg.bar_total()) }
     }
 
+    /// 复用 UI 的空闲清理时机。角标局部更新要取回底色，有活动角标时保留位图。
+    pub(crate) fn slim_ui(&mut self) -> bool {
+        let again = self.g.slim();
+        if !cfg!(feature = "shot") && self.g.kind == crate::gfx::RENDER_GPU {
+            self.each(|a| {
+                let long = (a.screen.right - a.screen.left).max(a.screen.bottom - a.screen.top);
+                let d = &mut a.dock;
+                if long <= 2560 || a.full || !a.cfg.dock_on() || !d.surf.shown.get()
+                    || i64::from(d.surf.w) * i64::from(d.surf.h) < 512 * 512
+                    || d.last.elapsed().as_secs() < 20 || d.mouse.is_some() || d.drag.is_some()
+                    || d.dirty || d.gliding(&a.cfg) || d.swaying() || !d.spots.is_empty() { return; }
+                if d.surf.discard_dock_bitmap() {
+                    d.swung = None;
+                    d.only_sway = false;
+                }
+            });
+        }
+        again
+    }
+
     pub fn draw_dock(&mut self) {
         if crate::display_power::off() { return; }
+        // 退出全屏等路径可能先收到重绘请求，再收到布局通知。
+        if self.dock.surf.w == 0 && !self.full && self.cfg.dock_on() { self.layout_dock(); }
         self.dock.dirty = false;
         let only_sway = std::mem::take(&mut self.dock.only_sway);
         // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
-        if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
+        if self.full || !self.cfg.dock_on() {
+            self.dock.carry = None;
+            self.dock.sweep.set(vec![], (0, 0), 1.0);
+            if !self.cfg.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0, 0); return self.dock.release_disabled(); }
+        }
         let spotted = !self.dock.spots.is_empty();
         self.dock.spots.clear();
         if self.full { return self.sync_dock_sensor(); }
-        if !self.cfg.dock_on() {
-            for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
+        if !self.dock.surf.ensure_dock_bitmap(&mut self.dock.dirty) {
+            self.dock.swung = None;
             return;
         }
         let appearing = !self.dock.surf.shown.get();
@@ -1080,24 +1155,29 @@ impl App {
         let ph = Dock::plate_h(&c);
         let foot = FOOT + c.dock_h / 2.0;
         if let Some(m) = self.dock.mouse { self.dock.last_x = m.0; }
-        let sizes: Vec<f32> = self.dock.items.iter().map(|i| Dock::size(i.k, &c)).collect();
+        let mut buffers = std::mem::take(&mut self.dock.buffers);
+        let DockBuffers { sizes, scales: ks, offsets, born, sways, key } = &mut buffers;
+        sizes.clear();
+        sizes.extend(self.dock.items.iter().map(|i| Dock::size(i.k, &c)));
         let base: f32 = sizes.iter().sum();
         let half = Dock::rest(base, &c, span) / 2.0;
         // 底板拉长后图标也跟着靠边，而不是总在中间
         let left = match c.align { 0 => w / 2.0 - half + PAD, 2 => w / 2.0 + half - PAD - base, _ => (w - base) / 2.0 };
         let range = c.icon * 2.8;
         let mx = (self.dock.last_x - left).clamp(0.0, base);
-        let (ks, off) = magnify(&sizes, mx, self.dock.amp, c.mag_scale, range);
-        let total: f32 = sizes.iter().zip(&ks).map(|(s, k)| s * k).sum();
+        let off = magnify_into(sizes, mx, self.dock.amp, c.mag_scale, range, ks);
+        let total: f32 = sizes.iter().zip(ks.iter()).map(|(s, k)| s * k).sum();
         // 底板只随 amp 平滑展开/收回，并对齐到物理像素，避免扫过图标/分隔线时左右抖动
-        let extra = if c.magnify { magnify_extra(&sizes, c.mag_scale, range) * self.dock.amp } else { 0.0 };
+        let extra = if c.magnify { magnify_extra(sizes, c.mag_scale, range) * self.dock.amp } else { 0.0 };
         let (pl_raw, pr_raw) = plate_span(w, left, base, half, extra, c.align, from, span);
         let snap = |v: f32| (v * s).round() / s;
         let (pl, pr) = ((pl_raw * s).floor() / s, (pr_raw * s).ceil() / s);
         let plate_h = snap(py + ph) - py;
         // 图标落在稳定底板内边距内，且不超出屏幕左右边缘
         let mut x = (left + off).min(pr - PAD - total).max(pl + PAD);
-        let mut rects = vec![];
+        let mut rects = std::mem::take(&mut self.dock.rects);
+        rects.clear();
+        rects.reserve(sizes.len());
         for (i, k) in ks.iter().enumerate() {
             let cw = sizes[i] * k;
             if self.dock.items[i].k == K::Sep { rects.push(R::new(x, py, cw, plate_h)); } else {
@@ -1109,41 +1189,49 @@ impl App {
         }
         // 拖动时旁边的滑过去让位，底板变宽变窄也跟着滑。按没放大时的位置算还差多少，鼠标经过时的放大不掺进来
         let carry = self.dock.carry.take();
-        let (mut off, mut dl, mut dr) = (vec![0.0; sizes.len()], 0.0, 0.0);
+        let (off, mut dl, mut dr) = (offsets, 0.0, 0.0);
+        off.clear();
+        off.resize(sizes.len(), 0.0);
         // 开了、关了应用：新图标长出来，关掉的淡出，旁边的滑过去让位
         let calm = !self.fx_ok();
-        let mut born = vec![1.0f32; sizes.len()];
+        born.clear();
+        born.resize(sizes.len(), 1.0);
         {
             let d = &mut self.dock;
             d.go.still.set(calm);
-            let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
-            if keys != d.keys {
+            if d.items.iter().map(|i| &i.key).ne(&d.keys) {
+                let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
                 // 只换了先后（拖动排序）时由 carry 管；头一次画直接就位
                 let same = keys.len() == d.keys.len() && keys.iter().all(|k| d.keys.contains(k));
                 d.flow = !d.keys.is_empty() && !same && carry.is_none() && !calm && d.surf.shown.get();
                 if d.flow {
-                    for (k, b, r) in std::mem::take(&mut d.faces) {
-                        if keys.contains(&k) { continue; }
+                    for (i, b, r) in d.faces.drain(..) {
+                        let k = &d.keys[i];
+                        if keys.contains(k) { continue; }
                         d.go.put(&format!("gone{k}"), 1.0);
-                        d.gone.retain(|g| g.0 != k);
-                        d.gone.push((k, b, r));
+                        d.gone.retain(|g| g.0 != *k);
+                        d.gone.push((k.clone(), b, r));
                     }
                 }
                 // 没了的忘掉：再打开时算新来的，重新长出来
-                for k in d.keys.iter().filter(|k| !keys.contains(k)) { d.go.lose(&format!("x{k}")); d.go.lose(&format!("in{k}")); d.go.lose(&format!("press{k}")); }
+                for k in d.keys.iter().filter(|k| !keys.contains(k)) {
+                    for prefix in ["x", "in", "press", "h"] { d.go.lose(motion_key(key, prefix, k)); }
+                }
                 d.gone.retain(|g| !keys.contains(&g.0));
                 d.keys = keys;
             }
             let ends = ((left - PAD).min(w / 2.0 - half) - from, (left + base + PAD).max(w / 2.0 + half) - from);
             let mut a = left - from;
             for (i, it) in d.items.iter().enumerate() {
-                let (key, grow) = (format!("x{}", it.key), format!("in{}", it.key));
-                if d.flow { off[i] = d.go.at(&key, a) - a; born[i] = d.go.come(&grow); } else { d.go.put(&key, a); d.go.put(&grow, 1.0); }
+                let x = motion_key(key, "x", &it.key);
+                if d.flow { off[i] = d.go.at(x, a) - a; } else { d.go.put(x, a); }
+                let grow = motion_key(key, "in", &it.key);
+                if d.flow { born[i] = d.go.come(grow); } else { d.go.put(grow, 1.0); }
                 a += sizes[i];
             }
             if d.flow { (dl, dr) = (d.go.at("#l", ends.0) - ends.0, d.go.at("#r", ends.1) - ends.1); } else { d.go.put("#l", ends.0); d.go.put("#r", ends.1); }
             let go = &d.go;
-            d.gone.retain(|g| go.at(&format!("gone{}", g.0), 0.0) > 0.01);
+            d.gone.retain(|g| go.at(motion_key(key, "gone", &g.0), 0.0) > 0.01);
             if d.flow && !d.go.sliding() { d.flow = false; d.go.forget("gone"); d.gone.clear(); }
         }
         if let Some(k) = &carry {
@@ -1162,7 +1250,7 @@ impl App {
         });
         self.dock.carry = carry.filter(|k| !k.drawn());
         let plate = R::new(pl + dl, py, pr + dr - pl - dl, plate_h);
-        self.dock.rects = rects.clone();
+        self.dock.rects = rects;
         self.dock.plate = plate;
         self.dock.edge_hit = Dock::partial(&c);
         self.dock.slide = slide;
@@ -1175,6 +1263,9 @@ impl App {
         let painted = (c.finish != TILES).then_some((out(face), rad));
         self.dock.painted_plate = painted;
         self.dock.surf.glass(painted.filter(|_| self.dock.hide < 0.98 && c.style < CLEAR).map(|p| p.0), rad, c.blur);
+        let lens_rect = painted.filter(|_| self.dock.hide < 0.98 && c.live_lens()).map(|p| p.0);
+        self.dock.surf.set_lens_shape(lens_rect, rad, c.blur, c.edge, self.g.dark);
+        self.dock.surf.set_lens_over_win(self.dock.over_win);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
         if !self.full && !self.dock.armed
@@ -1194,8 +1285,38 @@ impl App {
             }
         }
         let menu_open = self.pop.is_some();
-        let tk = tray::TASKS.lock().unwrap().clone();
-        let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
+        // 复用快照容器容量，悬停放大高帧率重绘时避免每帧分配/释放哈希表
+        struct ReuseMap<K: 'static, V: 'static>(HashMap<K, V>, &'static std::thread::LocalKey<std::cell::RefCell<HashMap<K, V>>>);
+        impl<K: 'static, V: 'static> std::ops::Deref for ReuseMap<K, V> {
+            type Target = HashMap<K, V>;
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+        impl<K: 'static, V: 'static> Drop for ReuseMap<K, V> {
+            fn drop(&mut self) {
+                let mut map = std::mem::take(&mut self.0);
+                // 释放 Arc<Pic> 引用但保留哈希表容量
+                map.clear();
+                self.1.with(|b| { *b.borrow_mut() = map; });
+            }
+        }
+        thread_local! {
+            static TK_BUF: std::cell::RefCell<HashMap<isize, tray::Task>> = Default::default();
+            static PIC_BUF: std::cell::RefCell<HashMap<isize, std::sync::Arc<tray::Pic>>> = Default::default();
+        }
+        let mut tk_map = TK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        {
+            let src = tray::TASKS.lock().unwrap();
+            if src.is_empty() { tk_map.clear(); } else { tk_map.clone_from(&src); }
+        }
+        let tk = ReuseMap(tk_map, &TK_BUF);
+        let mut pic_map = PIC_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        if c.badges {
+            let src = tray::PICS.lock().unwrap();
+            if src.is_empty() { pic_map.clear(); } else { pic_map.clone_from(&src); }
+        } else {
+            pic_map.clear();
+        }
+        let pics = ReuseMap(pic_map, &PIC_BUF);
         let icon_px = self.dock_pixels();
         let idle_app = !self.cfg.idle_player.is_empty() && !media::playing();
         let idle_icon = |p: &plugin::Plugin| idle_app && p.cover && p.cover_player && !p.cover_hide;
@@ -1218,7 +1339,7 @@ impl App {
         let minis: HashMap<usize, Vec<_>> = self.dock.items.iter().enumerate().filter(|i| i.1.k == K::Group).map(|(i, it)| (i, self.minis(it, icon_px))).collect();
         if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) || self.dock_fill() && self.plugins.at(plugin::Place::Bar).any(|p| p.cover) {
             let d = &mut self.dock;
-            if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
+            if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_deref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
         } else { self.dock.cover = None; }
         let hidden = self.dock.hidden();
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
@@ -1231,13 +1352,14 @@ impl App {
             if let Some(t) = sway_at { return t; }
             t.elapsed().as_secs_f32()
         };
-        let sways: Vec<_> = self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)).collect();
-        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
-            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
-        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
+        sways.clear();
+        sways.extend(self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)));
+        let Dock { surf, items, rects, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
             #[cfg(feature = "shot")]
             patched,
             .. } = &mut self.dock;
+        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
+            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
@@ -1254,9 +1376,20 @@ impl App {
         let (mut runs, mut spots) = (vec![], vec![]);
         faces.clear();
         for (i, it) in items.iter().enumerate() {
-            if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((it.key.clone(), b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
+            if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((i, b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
         }
-        surf.draw_then(&self.g, 255, part, |g| {
+        let lens_live = surf.lens_live();
+        let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
+        // 底部静止时，上方预留给弹跳、悬浮标签的区域透明。普通底板最外圈阴影
+        // 外扩 10.05 DIP，再为描边、阴影偏移和抗锯齿留余量。不推断插件、字形和动画的边界。
+        let clear_rows = if part.is_none() && pos == 0 && s == surf.scale && c.finish == 0 && self.g.finish.get() == 0
+            && c.style != crate::config::LIQUID && still && !hidden && !waking && swing.is_none()
+            && gone.is_empty() && bounce.is_empty() && last_tip.is_none() && (hover.is_none() || !c.labels)
+            && drag.is_none() && !items.iter().any(|i| matches!(i.k, K::Plug | K::Tray | K::Group)) {
+            let margin = 14.0 + 2.0 * self.g.cast.0.hypot(self.g.cast.1);
+            (((hit_top - margin) * s).floor() as u32).saturating_sub(2)
+        } else { 0 };
+        surf.draw_dock_frame(&self.g, part, clear_rows, |g| {
             let mut tags = vec![];
             // 仅在底板还没滑到感应条时接住鼠标。展开后留出透明空隙，让下方应用继续接收点击。
             if waking {
@@ -1270,9 +1403,9 @@ impl App {
                 return tags;
             }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
-            if pos == 0 && !*over_win { g.origin.set(Some((ox, oy, s))); }
+            if pos == 0 && !*over_win && !lens_live { g.origin.set(Some((ox, oy, s))); }
+            g.lens_active.set(lens_live);
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
-            let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
             let pad_x = c.icon * 0.5;
             let hit_l = ((plate.x - pad_x).max(0.0) * s).floor() / s;
             let hit_r = ((plate.x + plate.w + pad_x).min(w) * s).ceil() / s;
@@ -1285,9 +1418,10 @@ impl App {
             if let Some((r, radius)) = painted { g.plate(r, radius, (c.style, plate_alpha)); }
             if c.finish == FLAT && matches!(pos, 1 | 2) && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
+            g.lens_active.set(false);
             // 刚关掉的：原地缩小、淡出
             for (k, b, r) in gone.iter() {
-                let k = go.at(&format!("gone{k}"), 0.0);
+                let k = go.at(motion_key(key, "gone", k), 0.0);
                 let r = R { x: r.x + from, y: r.y + slide, ..*r };
                 g.image(b, out(r.inset(r.w * 0.25 * (1.0 - k))), k);
             }
@@ -1317,7 +1451,7 @@ impl App {
                     r.y -= b.height(Instant::now()) * c.icon * c.motion().bounce;
                 }
                 let down = drag.as_ref().is_some_and(|d| !d.on && d.key == it.key);
-                let press = go.lit(&format!("press{}", it.key), down);
+                let press = go.lit(motion_key(key, "press", &it.key), down);
                 if press > 0.0 { r = r.inset(r.w * c.motion().press * press); }
                 let by = if top == Some(i) { (0.0, 0.0) } else { sways[i] };
                 (r.x, r.y) = (r.x + by.0, r.y + by.1);
@@ -1325,7 +1459,7 @@ impl App {
                 // 新图标长出来
                 if born[i] < 1.0 { r = r.inset(r.w * 0.25 * (1.0 - born[i])); op *= born[i]; }
                 if c.hover_box && !c.magnify {
-                    let k = go.lit(&format!("h{}", it.key), hover == Some(i));
+                    let k = go.lit(motion_key(key, "h", &it.key), hover == Some(i));
                     if k > 0.0 { let h = g.hover(); g.fill(out(r.inset(-3.0)), c.icon * 0.26, C { a: h.a * k, ..h }); }
                 }
                 if let Some((_, q, up)) = held.filter(|h| h.0 == i) { r = q; op *= 1.0 - 0.25 * up; }
@@ -1424,6 +1558,12 @@ impl App {
             drawn(0);
             tags
         }, |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
+        if part.is_none() {
+            // 4K 屏在较低缩放下也可能只有一条很短的 Dock，仍按大屏的空闲策略回收。
+            let long = (self.screen.right - self.screen.left).max(self.screen.bottom - self.screen.top);
+            self.g.dock_size(surf.hwnd, surf.w, surf.h, long);
+        }
+        self.dock.buffers = buffers;
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
@@ -1434,11 +1574,20 @@ impl App {
     pub fn dock_badges(&mut self) {
         let Dock { surf, spots, dirty, .. } = &mut self.dock;
         if spots.is_empty() || *dirty || !surf.shown.get() { return; }
-        let pics = tray::PICS.lock().unwrap().clone();
-        for p in spots {
-            let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) else { continue };
+        let mut updates: Vec<(usize, std::sync::Arc<tray::Pic>)> = Vec::new();
+        {
+            let pics = tray::PICS.lock().unwrap();
+            if pics.is_empty() { return; }
+            for (i, p) in spots.iter().enumerate() {
+                if let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) {
+                    updates.push((i, q.clone()));
+                }
+            }
+        }
+        for (i, q) in updates {
+            let p = &mut spots[i];
             let (x, y, n) = p.at;
-            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, q));
+            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, &q));
             #[cfg(feature = "shot")]
             drawn(1);
         }
@@ -1450,13 +1599,13 @@ impl App {
         let p = self.dock.pt(x, y);
         let was = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         self.dock.mouse = Some(p);
-        self.dock.dirty = true;
         if let Some(d) = &mut self.dock.drag {
             d.pos = p;
             if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 {
                 // 锁定后仍保留普通单击。越过拖动阈值就取消这次按下，松手也不误开别的应用。
                 if self.cfg.dock_lock {
                     self.dock.drag = None;
+                    self.dock.dirty = true;
                     unsafe { let _ = ReleaseCapture(); }
                     return;
                 }
@@ -1473,6 +1622,9 @@ impl App {
             }
         }
         let now = self.dock.at(p.0, p.1);
+        if self.cfg.magnify || was != now || (self.cfg.autohide && !self.dock.risen()) {
+            self.dock.dirty = true;
+        }
         if now!=was && self.plugins.watching("dock.itemHovered"){
             if let Some(i)=now{self.plugins.signal("dock.itemHovered",&format!(r#"{{"id":{}}}"#,tag_of(&self.dock.items[i].key)));}
         }
@@ -2393,6 +2545,143 @@ fn cycle_number(wins: &[isize], fg: isize, mru: &[isize], prev: Option<(Vec<isiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "需要硬件绘图设备和独立隐藏窗口"]
+    fn idle_dock_bitmap_keeps_the_window_and_rebuilds_a_complete_frame() {
+        let (mut a, controls) = crate::app::switcher_bench::init_bench();
+        assert_eq!(a.g.kind, crate::gfx::RENDER_GPU);
+        a.scale = 2.;
+        a.screen = RECT { left: -24000, top: -24000, right: -20160, bottom: -21840 };
+        a.cfg.style = SOLID;
+        a.cfg.autohide = false;
+        a.cfg.labels = false;
+        a.dock = Dock::new(&a.g, a.scale).unwrap();
+        for i in 0..20 {
+            let mut it = Item::pack(vec![]);
+            it.k = K::Prefs;
+            it.key = format!("idle{i}");
+            a.dock.items.push(it);
+        }
+        a.layout_dock();
+        a.dock.surf.shown.set(true);
+        for _ in 0..8 {
+            a.dock.step(&a.cfg);
+            a.draw_dock();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let window = |d: &Dock| (d.surf.hwnd, d.surf.x, d.surf.y, d.surf.w, d.surf.h);
+        let pos = window(&a.dock);
+        let expected = a.dock.surf.test_pixels();
+        assert!(expected.iter().any(|&v| v != 0));
+        a.slim_ui();
+        assert!(a.dock.surf.pixels().is_some());
+        a.dock.last = Instant::now() - std::time::Duration::from_secs(21);
+        a.screen.right = a.screen.left + 2560;
+        a.slim_ui();
+        assert!(a.dock.surf.pixels().is_some());
+        a.screen.right = a.screen.left + 3840;
+        a.dock.spots.push(Spot { win: 1, at: (0, 0, 1), under: vec![0; 4], rev: 1 });
+        a.slim_ui();
+        assert!(a.dock.surf.pixels().is_some());
+        a.dock.spots.clear();
+        for _ in 0..3 {
+            a.slim_ui();
+            a.slim_ui();
+            assert!(a.dock.surf.pixels().is_none());
+            assert_eq!(window(&a.dock), pos);
+            assert_eq!(a.dock.spots().len(), 20);
+            a.dock.only_sway = true;
+            a.draw_dock();
+            assert!(a.dock.surf.test_pixels() == expected);
+            assert_eq!(window(&a.dock), pos);
+            assert!(!unsafe { IsWindowVisible(pos.0) }.as_bool());
+        }
+        // 用不匹配任何图标的弹跳键强制走整帧读回，像素内容不变。核对向上投影的外沿。
+        a.g.cast = (0., -3.);
+        a.g.shadow = 2.;
+        a.dock.bounce("#full-readback");
+        a.draw_dock();
+        let shadow = a.dock.surf.test_pixels();
+        a.dock.bounce.clear();
+        a.draw_dock();
+        assert!(shadow == a.dock.surf.test_pixels());
+        drop(a);
+        for h in controls { unsafe { let _ = DestroyWindow(h); } }
+    }
+
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "注册隐藏窗口和绘图设备，需在单独的 Windows 测试进程运行"]
+    fn disabled_chrome_releases_and_redraws_on_the_same_windows() {
+        let (mut a, controls) = crate::app::switcher_bench::init_bench();
+        a.scale = 1.5;
+        a.screen = RECT { left: -24000, top: -24000, right: -21440, bottom: -22560 };
+        a.cfg.style = SOLID;
+        a.cfg.zones = [vec![], vec![], crate::config::zone("clock")];
+        a.cfg.bar_reveal_ms = 0.;
+        a.bar = crate::bar::Bar::new(&a.g, a.scale).unwrap();
+        a.dock = Dock::new(&a.g, a.scale).unwrap();
+        let mut item = Item::pack(vec![]);
+        item.k = K::Apps;
+        a.dock.items.push(item);
+        let windows = |a: &App| [&a.bar.surf, &a.bar.sensor, &a.dock.surf, &a.dock.sensor]
+            .map(|s| (s.hwnd, s.w, s.h));
+        let draw = |a: &mut App| {
+            // 标记已显示以免实际弹窗，并模拟唤醒时收到的第一条是局部重绘请求。
+            a.bar.surf.shown.set(true);
+            a.dock.surf.shown.set(true);
+            a.draw_bar_in(Some(crate::bar::Part::Clock));
+            a.dock.only_sway = true;
+            a.draw_dock();
+            assert_eq!(a.dock.spots().len(), 1);
+            let bar = a.bar.surf.test_pixels();
+            assert!(bar.chunks_exact(4 * a.bar.surf.w as usize).any(|r| r[r.len() / 2 + 3] != 0));
+            a.dock.surf.test_pixels()
+        };
+        a.layout_dock();
+        let pixels = draw(&mut a);
+        assert!(pixels.iter().any(|&p| p != 0));
+        let initial = windows(&a);
+        a.full = true;
+        a.draw_bar();
+        a.draw_dock();
+        assert_eq!(windows(&a), initial);
+        a.full = false;
+        for masked in [true, false] {
+            a.cfg.autohide = true;
+            a.cfg.bar_autohide = true;
+            a.bar.hide = 1.;
+            a.dock.hide = 1.;
+            a.bar.sensor.shown.set(true);
+            a.dock.sensor.shown.set(true);
+            a.draw_bar();
+            a.draw_dock();
+            assert!(windows(&a).iter().all(|&(h, w, n)| w > 0 && n > 0 && !unsafe { IsWindowVisible(h) }.as_bool()));
+            a.dock.cover = Some((1, a.g.bitmap(1, &[255; 4])));
+            if masked { a.cfg.screens.push((a.id.clone(), false, false)); }
+            else { a.cfg.bar = false; a.cfg.dock = false; }
+            a.mask();
+            a.draw_bar();
+            if masked { a.layout_dock(); }
+            a.draw_dock();
+            assert_eq!(windows(&a), initial.map(|(hwnd, _, _)| (hwnd, 0, 0)));
+            assert!(a.dock.cover.is_none() && a.dock.spots().is_empty());
+            a.cfg.screens.clear();
+            a.cfg.bar = true;
+            a.cfg.dock = true;
+            a.cfg.autohide = false;
+            a.cfg.bar_autohide = false;
+            a.mask();
+            a.bar.hide = 0.;
+            a.dock.hide = 0.;
+            assert!(draw(&mut a) == pixels);
+            assert_eq!(windows(&a), initial);
+        }
+        drop(a);
+        for h in controls { unsafe { let _ = DestroyWindow(h); } }
+    }
+
     #[test]
     fn separator_width_changes_spacing_without_resizing_icons() {
         let mut c = Opts::default();
@@ -2529,8 +2818,24 @@ mod tests {
         assert_eq!(rect(0, 4.0, 74.0, 0.0).y, 180.0 - 4.0 - FOOT - 74.0);
     }
     #[test]
+    fn motion_buffers_reuse_capacity_and_reset_after_reordering() {
+        let mut k = String::new();
+        assert_eq!(motion_key(&mut k, "press", "终端"), "press终端");
+        let original = k.as_ptr();
+        assert_eq!(motion_key(&mut k, "in", "a"), "ina");
+        assert_eq!(original, k.as_ptr());
+        let mut scales = vec![];
+        magnify_into(&[48.0; 40], 100., 1., 1.6, 120., &mut scales);
+        let old = scales.as_ptr();
+        for n in [0, 40, 1, 20, 40] {
+            assert_eq!(magnify_into(&[48.0; 40][..n], 50., 0., 1.6, 120., &mut scales), 0.);
+            assert_eq!(scales, [1.; 40][..n]);
+            assert_eq!(scales.as_ptr(), old);
+        }
+    }
+    #[test]
     fn magnification_tracks_across_refresh_rates() {
-        for hz in [60, 120, 144, 240] {
+        for hz in [60, 120, 144, 160, 165, 240, 360] {
             let dt = 1.0 / hz as f32;
             // 第一帧只按一个短步起动，不能把之前闲置的时间也算进去。
             let mut x = amplify(0.0, 1.0, 1.0, 1.0);

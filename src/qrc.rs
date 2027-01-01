@@ -263,7 +263,7 @@ mod tests {
     }
     /// 拿本机 QQ 音乐缓存里的全部歌词试一遍：set QRC_DIR=D:\QQMusicCache\QQMusicLyricNew && cargo test sweep -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "需要 QRC_DIR 指向本机 QQ 音乐歌词缓存目录"]
     fn sweep() {
         let dir = std::env::var("QRC_DIR").unwrap();
         let (mut ok, mut bad) = (0, vec![]);

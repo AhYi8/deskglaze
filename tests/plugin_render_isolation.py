@@ -108,6 +108,27 @@ def check_pixels(proc):
     assert len(pixels) == 512 * 512 * 4 and pixels[8192:8196] == bytes([0, 0, 255, 255])
 
 
+def check_panel_images(proc, folder, ticket):
+    # Cross the per-frame preload batch limit and draw the first file twice.
+    logo = (Path(__file__).resolve().parents[1] / "examples/plugins/js-island/logo.png").read_bytes()
+    names = [f"picture-{ticket}-{i}.png" for i in range(10)]
+    for name in names:
+        (folder / name).write_bytes(logo)
+    ops = [{"Img": [[32 * i, 0, 32, 32, 0], name]} for i, name in enumerate([*names, names[0]])]
+    width, height = len(ops) * 64, 64
+    start = time.perf_counter_ns()
+    send(proc, t="paint", data=dict(ticket=ticket, size=[width // 2, height // 2], scale=2,
+                                    zoom=1, ink=0, ops=ops))
+    assert read(proc).decode().split() == ["DGPIX", str(ticket), str(width), str(height)]
+    pixels = read(proc, width * height * 4)
+    micros = (time.perf_counter_ns() - start) // 1000
+    assert len(pixels) == width * height * 4 and any(pixels[3::4])
+    for y in range(height):
+        row = pixels[y * width * 4:(y + 1) * width * 4]
+        assert row == row[:64 * 4] * len(ops)
+    return micros
+
+
 def test(exe):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
@@ -133,6 +154,7 @@ def test(exe):
                 time.sleep(11)  # Cross both five-second cleanup intervals.
                 paint(panel, 2)
                 check_pixels(panel)
+                print("Panel loaded 10 files at 200% scaling in us", check_panel_images(panel, root, 3))
                 print("Idle panel worker resumed and redrew the canvas.", panel.pid)
             finally:
                 if panel.poll() is None:
