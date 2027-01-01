@@ -60,10 +60,10 @@ struct Gpu {
     dev: std::sync::Arc<GraphicsDevice>,
     ctx: ID3D11DeviceContext,
     dc: ID2D1DeviceContext,
-    canvases: [Canvas; 3],
+    canvases: [Canvas; 5],
     grew: std::cell::Cell<bool>,
 }
-/// 宽条、竖条、普通面板各自按需分配。避免把顶栏的宽与面板的高相乘。
+/// 普通面板、宽条、竖条各自按需分配。横竖方向各有一个备用位置，尺寸悬殊时才用。
 #[derive(Default)]
 struct Canvas {
     pad: RefCell<Option<Pad>>,
@@ -86,26 +86,61 @@ struct Room { at: (u32, u32), peak: (u32, u32) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slim { /** 本来就小，不用再看 */ Small, /** 还用得着，过会儿再看 */ Keep, /** 放掉，下次按近期用到的大小建 */ Drop }
 impl Room {
-    /// 每类画布按需创建；超过 4 MiB 的纹理在闲置时回收。
+    /// 保留常用小块。普通面板闲置后最多保留 1 MiB，条形沿用 4 MiB。
     const SMALL: u64 = 1 << 20;
-    /// 宽屏顶栏、Dock 的高度远小于宽度，避免给绘制和读回各留一整条 256 像素的带子。
+    const TINY: u64 = 1 << 18;
+    /// 高 DPI 下 Dock 的短边也可能超过 256 个物理像素。
+    fn strip(long: u32, short: u32) -> bool { long >= 768 && short <= long.div_ceil(256) * 64 }
+    /// 条形的短边细分，长边和普通面板仍留足连续调整大小的余量。
     fn up((w, h): (u32, u32)) -> (u32, u32) {
-        let align = |d: u32| if d < 256 { d.div_ceil(64) * 64 } else { d.div_ceil(256) * 256 };
-        (align(w), align(h))
+        let align = |d: u32, other: u32| {
+            let step = match d {
+                0..=255 => 64,
+                256..=512 if Self::strip(other, d) => 64,
+                513..=1024 if Self::strip(other, d) => 128,
+                _ => 256,
+            };
+            d.div_ceil(step) * step
+        };
+        (align(w, h), align(h, w))
     }
     fn area((w, h): (u32, u32)) -> u64 { w as u64 * h as u64 }
+    fn grow_to(self, w: u32, h: u32) -> (u32, u32) {
+        // 先对齐本次请求。按旧画布的已对齐短边重新判定长宽比会多分配一档。
+        let (w, h) = Self::up((w, h));
+        (self.at.0.max(w), self.at.1.max(h))
+    }
+    /// 比较两档的新增像素。新开一档至少要比合并省下自身的 1/4，避免在连续调整大小
+    /// 时多建一套纹理。两者都够大时优先用较小的一档，让大的一档有机会闲置。
+    fn cost(self, w: u32, h: u32) -> (u64, u64) {
+        let at = Self::area(self.at);
+        if self.at.0 >= w && self.at.1 >= h { return (0, at); }
+        let next = Self::area(self.grow_to(w, h));
+        (if at == 0 { next + next / 4 } else { next - at }, at)
+    }
     /// 要用 w×h；现在的不够大时返回真，at 换成新的大小
     fn need(&mut self, w: u32, h: u32) -> bool {
         self.peak = (self.peak.0.max(w), self.peak.1.max(h));
         if self.at.0 >= w && self.at.1 >= h { return false; }
-        self.at = Self::up((self.at.0.max(w), self.at.1.max(h)));
+        self.at = self.grow_to(w, h);
         true
+    }
+    /// 顶栏与 Dock 复用时，只画了其中一个也要保留整条。静止的分钟时钟
+    /// 刷新间隔长于回收周期，常用的条形仍保持热状态。
+    fn slim_strip(&mut self) -> Slim {
+        let active = std::mem::take(&mut self.peak) != (0, 0);
+        if Self::area(self.at) <= Self::SMALL { return Slim::Small; }
+        if active { return Slim::Keep; }
+        self.at = (0, 0);
+        Slim::Drop
     }
     /// 隔一阵查看一次。省不下四分之一就不折腾
     fn slim(&mut self) -> Slim {
         let to = Self::up(std::mem::take(&mut self.peak));
-        if Self::area(self.at) <= Self::SMALL { return Slim::Small; }
-        if Self::area(to) * 4 > Self::area(self.at) * 3 { return Slim::Keep; }
+        let area = Self::area(self.at);
+        if area <= Self::TINY { return Slim::Small; }
+        if area <= Self::SMALL && to != (0, 0) { return Slim::Keep; }
+        if Self::area(to) * 4 > area * 3 { return Slim::Keep; }
         self.at = to;
         Slim::Drop
     }
@@ -184,15 +219,16 @@ impl Gpu {
     fn desc((w, h): (u32, u32)) -> D3D11_TEXTURE2D_DESC {
         D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0 }
     }
-    fn canvas(&self, w: u32, h: u32) -> &Canvas {
+    fn canvas(&self, w: u32, h: u32, read: bool) -> &Canvas {
         // 只分出长条。小块局部重绘和普通窗口仍共用一个缓存。
-        let strip = |long: u32, short: u32| long >= 768 && short <= 256 && long >= 4 * short;
-        let slot = if strip(w, h) { 1 } else if strip(h, w) { 2 } else { 0 };
-        &self.canvases[slot]
+        let slot = if Room::strip(w, h) { 1 } else if Room::strip(h, w) { 2 } else { return &self.canvases[0] };
+        let (a, b) = (&self.canvases[slot], &self.canvases[slot + 2]);
+        let room = |c: &Canvas| if read { c.back_room.get() } else { c.room.get() };
+        if room(b).cost(w, h) < room(a).cost(w, h) { b } else { a }
     }
     /// 至少 w×h 的画布；不够大才重建
     unsafe fn pad(&self, w: u32, h: u32) -> Result<std::cell::RefMut<'_, Pad>> {
-        let c = self.canvas(w, h);
+        let c = self.canvas(w, h, false);
         let mut p = c.pad.borrow_mut();
         let mut room = c.room.get();
         let grow = room.need(w, h);
@@ -207,7 +243,7 @@ impl Gpu {
     }
     /// 读回用的，至少 w×h；真要读回时才建
     unsafe fn back(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
-        let c = self.canvas(w, h);
+        let c = self.canvas(w, h, true);
         let mut b = c.back.borrow_mut();
         let mut room = c.back_room.get();
         let grow = room.need(w, h);
@@ -222,9 +258,10 @@ impl Gpu {
     fn slim(&self) -> bool {
         let mut dropped = false;
         let mut keep = false;
-        for c in &self.canvases {
+        for (i, c) in self.canvases.iter().enumerate() {
             let (mut a, mut b) = (c.room.get(), c.back_room.get());
-            let v = [a.slim(), b.slim()];
+            let slim = if i == 0 { Room::slim } else { Room::slim_strip };
+            let v = [slim(&mut a), slim(&mut b)];
             c.room.set(a);
             c.back_room.set(b);
             if v[0] == Slim::Drop { *c.pad.borrow_mut() = None; }
@@ -1050,6 +1087,18 @@ impl Gfx {
     }
     /// 画布刚建过、换大过：过一阵该看看还用不用得着这么大。问过就清掉
     pub fn grew(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.grew.take()) }
+    /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
+    /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
+    pub(crate) fn release_idle_canvases(&self) {
+        let Some(u) = &self.gpu else { return };
+        for c in &u.canvases {
+            *c.pad.borrow_mut() = None;
+            *c.back.borrow_mut() = None;
+            c.room.set(Room::default());
+            c.back_room.set(Room::default());
+        }
+        u.grew.set(false);
+    }
     /// 近来用不着的大画布放掉；返回过会儿还要不要再看
     pub fn slim(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.slim()) }
     /// 闲下来了：驱动攒着的内存退回去
@@ -2703,6 +2752,9 @@ fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Op
 pub(crate) mod switcher_handles;
 
 #[cfg(test)]
+mod idle_canvas;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -2858,7 +2910,7 @@ mod tests {
                 u.ctx.Flush();
                 if matches!(i, 1 | 2 | 5 | 10) { sample(&format!("closed-{i}")); }
             }
-            assert_eq!(u.canvas(2560, 64).room.get().at, (2560, 64));
+            assert_eq!(u.canvas(2560, 64, false).room.get().at, (2560, 64));
             assert!(u.canvases[0].pad.borrow().is_none(), "直接上屏不能撑大公共画布");
             u.slim();
             drop(u.pad(2560, 64).unwrap());
@@ -2946,6 +2998,63 @@ mod tests {
         }
     }
     #[test]
+    fn high_dpi_strip_resize_is_bucketed() {
+        let mut room = Room::default();
+        let mut changes = 0;
+        for h in 255..=512 {
+            assert!(Room::strip(3840, h));
+            changes += usize::from(room.need(3840, h));
+            assert!(room.at.1 >= h && room.at.1 < h + 64);
+        }
+        assert_eq!(changes, 5);
+        for w in (2560..=3840).rev() { assert!(!room.need(w, 280)); }
+        assert_eq!(Room::up((280, 2600)), (320, 2816));
+        assert_eq!(Room::up((540, 2800)), (640, 2816));
+        assert!(!Room::strip(700, 50) && !Room::strip(1280, 640));
+        assert!(Room::strip(1920, 480) && Room::strip(1920, 481));
+        let mut wide = Room::default();
+        assert!(wide.need(2100, 513) && wide.need(2305, 513));
+        assert_eq!(wide.at, (2560, 640));
+        let mut shared = Room::default();
+        assert!(shared.need(3840, 96) && shared.need(2600, 280));
+        assert_eq!(shared.slim_strip(), Slim::Keep);
+        assert!(!shared.need(2600, 280));
+        assert_eq!(shared.slim_strip(), Slim::Keep);
+        assert_eq!(shared.at, (3840, 320));
+        assert_eq!(shared.slim_strip(), Slim::Drop);
+    }
+    #[test]
+    fn high_dpi_canvas_sharing_and_plugin_release() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let u = g.gpu.as_ref().unwrap();
+        unsafe {
+            // 4K 顶栏与 Dock 合并更省；8K 竖条和短而厚的侧栏分开更省。小面板不受影响。
+            for pass in 0..3 {
+                for (w, h) in [(3840, 96), (2600, 280), (96, 7680), (480, 2048), (200, 160)] {
+                    drop(u.pad(w, h).unwrap());
+                    drop(u.back(w, h).unwrap());
+                }
+                assert_eq!(g.grew(), pass == 0);
+            }
+            for (c, size) in u.canvases.iter().zip([(256, 192), (3840, 320), (128, 7680), (0, 0), (512, 2048)]) {
+                assert_eq!((c.room.get().at, c.back_room.get().at), (size, size));
+            }
+            // 设置尚未消费的扩容标志，再释放，包括一直保留的小块。
+            drop(u.pad(210, 210).unwrap());
+            assert!(u.grew.get());
+            g.release_idle_canvases();
+            assert!(!g.grew());
+            for c in &u.canvases {
+                assert!(c.pad.borrow().is_none() && c.back.borrow().is_none());
+                for r in [c.room.get(), c.back_room.get()] { assert_eq!((r.at, r.peak), ((0, 0), (0, 0))); }
+            }
+            // 同一上下文下次只分配实际使用的绘制纹理，不预建读回。
+            drop(u.pad(100, 100).unwrap());
+            assert!(g.grew() && u.canvases[0].back.borrow().is_none());
+            assert_eq!(u.canvases[0].room.get().at, (128, 128));
+        }
+    }
+    #[test]
     fn canvas_slims_to_recent_size() {
         let mut r = Room::default();
         // 先宽后高：短边只留 64 像素对齐余量
@@ -2960,7 +3069,7 @@ mod tests {
         assert!(!r.need(1200, 60) && !r.need(420, 700));
         assert_eq!((r.slim(), r.at), (Slim::Drop, (1280, 768)));
         assert!(!r.need(1200, 700));
-        assert_eq!(r.slim(), Slim::Small);
+        assert_eq!(r.slim(), Slim::Keep);
         // 又要大的照样换大
         assert!(r.need(2560, 1600) && r.at == (2560, 1792));
         // 一次都没用到：全放掉

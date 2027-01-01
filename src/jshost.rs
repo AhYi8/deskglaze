@@ -1234,7 +1234,39 @@ impl Door {
         Ok(())
     }
 }
-struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
+// 宿主只读取协议字段。脚本仍在各自受限的 QuickJS 运行时里执行。
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct HostLine<'a> {
+    t: String, id: String, name: String, dir: String, file: String,
+    perms: Vec<String>, rev: u32, level: u32, quiet: bool, bridge: bool,
+    #[serde(borrow)]
+    data: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    layout: Option<&'a serde_json::value::RawValue>,
+}
+
+impl<'a> HostLine<'a> {
+    fn body(&self) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        match self.data.map(|raw| raw.get()) {
+            // 字符串是路径或已经编码的事件体。对象、数组和数值可以直接转交。
+            Some(s) if s.starts_with('"') => serde_json::from_str(s).ok().map(Cow::Owned),
+            Some(s) => Some(Cow::Borrowed(s)),
+            None if self.name == "media.progress" => Some(Cow::Borrowed("null")),
+            None => Some(Cow::Borrowed("{}")),
+        }
+    }
+}
+
+fn move_point(data: &str) -> Option<(f32, f32)> {
+    #[derive(serde::Deserialize)]
+    struct Point { r#type: String, x: f32, y: f32 }
+    let p: Point = serde_json::from_str(data).ok()?;
+    (p.r#type == "move").then_some((p.x, p.y))
+}
+
+struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -1246,11 +1278,10 @@ impl Drop for Host {
 impl Host {
     fn new() -> Option<(Host, Receiver<Msg>)> {
         let (tx, rx) = channel();
-        let sort = Context::full(&Runtime::new().ok()?).ok()?;
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
+        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
@@ -1272,32 +1303,15 @@ impl Host {
             }
             return;
         }
-        // (类型, 标识, 事件名, 事件内容或数据目录, 载入时的字段)
-        let got = self.sort.with(|c| {
-            let r = (|| -> rquickjs::Result<_> {
-                let o: Object = c.json_parse(l)?.get()?;
-                let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
-                let v: Value = o.get("data")?;
-                let motion = v.as_object().and_then(|obj| {
-                    if obj.get::<_, String>("type").ok()? != "move" { return None; }
-                    Some((obj.get::<_, f64>("x").ok()? as f32, obj.get::<_, f64>("y").ok()? as f32))
-                });
-                let data = if v.is_null() && s("name")? == "media.progress" { "null".into() }
-                    else if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() }
-                    else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
-                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default(), o.get::<_, Option<bool>>("bridge")?.unwrap_or_default(), motion))
-            })();
-            if r.is_err() { c.catch(); }
-            r
-        });
-        let Ok((t, id, name, data, dir, file, perms, rev,level,quiet,bridge,motion)) = got else { return };
+        let Ok(msg) = serde_json::from_str::<HostLine<'_>>(l) else { return };
+        let Some(data) = msg.body() else { return };
+        let HostLine { t, id, name, dir, file, perms, rev, level, quiet, bridge, layout, .. } = msg;
         match t.as_str() {
             "load" => {
                 self.unload(&id);
                 self.gen += 1;
                 let platform=(level>=11).then(||Box::new(platform::State::new(&id,self.gen,self.tx.clone(),quiet)));
-                let layout = bridge.then(|| serde_json::from_str::<serde_json::Value>(l).ok()).flatten()
-                    .and_then(|mut v| serde_json::from_value::<crate::layer::Layout>(v["layout"].take()).ok());
+                let layout = layout.filter(|_| bridge).and_then(|v| serde_json::from_str(v.get()).ok());
                 let mut renderer = layout.and_then(|layout| {
                     let (tx,gen) = (self.tx.clone(), self.gen);
                     crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
@@ -1313,7 +1327,7 @@ impl Host {
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
                 }
-                let s = Shared { renderer,platform,bridge,id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                let s = Shared { renderer,platform,bridge,id: id.clone(), dir: dir.into(), data: data.as_ref().into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
@@ -1339,7 +1353,7 @@ impl Host {
             "event" => if let Some(p) = self.at(&id) {
                 {
                     let mut s = p.s.borrow_mut();
-                    if name == "layer" { s.motion = motion; }
+                    if name == "layer" { s.motion = move_point(&data); }
                     s.peer_depth = match name.as_str() { "peer" => 1, "@reply" => 2, _ => 0 };
                 }
                 p.event(if name == "@reply" { "peer" } else { &name }, &data);
@@ -1357,11 +1371,7 @@ impl Host {
                 match output {
                     crate::layer::Output::Pixels(_) => unreachable!("frames bypass the JS queue"),
                     crate::layer::Output::Input(data) => {
-                        let point = serde_json::from_str::<serde_json::Value>(&data).ok().and_then(|v| {
-                            if v["type"] != "move" { return None; }
-                            Some((v["x"].as_f64()? as f32, v["y"].as_f64()? as f32))
-                        });
-                        p.s.borrow_mut().motion = point;
+                        p.s.borrow_mut().motion = move_point(&data);
                         p.event("layer", &data);
                         p.s.borrow_mut().motion = None;
                     }
@@ -1504,7 +1514,10 @@ fn run_host() {
     h.out.push("{\"t\":\"ready\"}".into());
     loop {
         if !h.out.is_empty() {
-            let s = h.out.drain(..).fold(String::new(), |s, l| s + &l + "\n");
+            let mut lines = h.out.drain(..);
+            let mut s = lines.next().unwrap();
+            s.push('\n');
+            for line in lines { s.push_str(&line); s.push('\n'); }
             let mut o = std::io::stdout().lock();
             if o.write_all(s.as_bytes()).and_then(|_| o.flush()).is_err() { return; }
         }
@@ -1515,6 +1528,19 @@ fn run_host() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_decodes_paths_and_forwards_event_payloads() {
+        let parse = |s: &str| serde_json::from_str::<HostLine<'_>>(s).unwrap().body().unwrap().into_owned();
+        assert_eq!(parse(r#"{"data":"D:\\图标\\\u2605"}"#), "D:\\图标\\★");
+        assert_eq!(parse(r#"{"name":"media.progress","data":null}"#), "null");
+        assert_eq!(parse(r#"{"data":null}"#), "{}");
+        assert_eq!(parse(r#"{"data":false}"#), "false");
+        assert_eq!(parse(r#"{"data":[1,{"id":9007199254740993}]}"#), r#"[1,{"id":9007199254740993}]"#);
+        assert_eq!(move_point(r#"{"type":"move","x":-0.5,"y":1}"#), Some((-0.5, 1.)));
+        assert_eq!(move_point(r#"{"type":"click","x":1,"y":1}"#), None);
+    }
+
     /// 每个测试自己的文件夹；用完删掉
     struct T { h: Host, rx: Receiver<Msg>, dir: PathBuf }
     impl Drop for T { fn drop(&mut self) { self.h.list.clear(); let _ = std::fs::remove_dir_all(&self.dir); } }

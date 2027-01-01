@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::atomic::*;
 use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{s, w, Interface, Result, BOOL, PCWSTR};
@@ -99,25 +99,19 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
         *t = Some(tx);
     }
     let r = t.as_ref().unwrap().send(c).map_err(|e| e.0);
-    if r.is_err() { *t = None; } else { wake(); }
+    if r.is_err() { *t = None; } else { FX_WAKE.signal(); }
     r
 }
-/// 动画线程的编号
-static FX_TID: AtomicU32 = AtomicU32::new(0);
-/// 动画线程闲着时只等窗口消息，来了命令要叫它一声
-fn wake() {
-    let t = FX_TID.load(Ordering::SeqCst);
-    if t != 0 { unsafe { let _ = PostThreadMessageW(t, WM_NULL, WPARAM(0), LPARAM(0)); } }
-}
+static FX_WAKE: IdleWake = IdleWake { thread: AtomicU32::new(0), source: AtomicIsize::new(0) };
 /// 窗口动画全关了：让动画线程放掉常驻的显卡资源。线程没开就不用管；只发命令，不等它
 pub fn rest() {
-    if let Some(t) = &*TX.lock().unwrap() { if t.send(Cmd::Rest).is_ok() { wake(); } }
+    if let Some(t) = &*TX.lock().unwrap() { if t.send(Cmd::Rest).is_ok() { FX_WAKE.signal(); } }
 }
 pub fn stop() {
     desktop_clicks(false);
     arm(false);
     shield_down(0, false);
-    if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); wake(); }
+    if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); FX_WAKE.signal(); }
     rescue();
 }
 /// 开始往图标里收了：收起着的 Dock 探出来接
@@ -1275,6 +1269,7 @@ fn shown(h: HWND) -> bool { unsafe { IsWindowVisible(h) }.as_bool() && tasks::cl
 unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, at: u32) {
     if obj != 0 || child != 0 || h.0.is_null() { return; }
     let id = h.0 as isize;
+    if matches!(ev, EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE) { FX_WAKE.source_changed(h); }
     if ev != EVENT_OBJECT_SHOW && ev != EVENT_OBJECT_UNCLOAKED && ev != EVENT_SYSTEM_MINIMIZEEND {
         if ev == EVENT_OBJECT_DESTROY {
             STRIP.lock().unwrap().retain(|x| *x != id);
@@ -1366,9 +1361,13 @@ fn keys(on: bool) {
     if unsafe { RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() { ON.store(on, Ordering::Relaxed); }
 }
 static ALT_PREVIEW: AtomicU32 = AtomicU32::new(0);
-pub fn cancel_alt_preview() { ALT_PREVIEW.fetch_add(1, Ordering::Relaxed); }
+pub fn cancel_alt_preview() {
+    ALT_PREVIEW.fetch_add(1, Ordering::SeqCst);
+    // 已取得首帧后线程可能在等两秒的预热期限。切换器要立即让它放掉这次预取。
+    FX_WAKE.signal();
+}
 fn obsolete_alt_preview(epoch: Option<u32>) -> bool {
-    epoch.is_some_and(|id| id != ALT_PREVIEW.load(Ordering::Relaxed))
+    epoch.is_some_and(|id| id != ALT_PREVIEW.load(Ordering::SeqCst))
 }
 
 /// 按下 Alt：前台窗口可能马上被 Alt+F4 关掉，也可能要切换窗口，先预热。接着按下 F4：等它消失
@@ -1624,7 +1623,9 @@ fn exact(b: Box4, (w, h): (i32, i32)) -> Box4 {
 }
 /// 窗口开始最小化
 unsafe extern "system" fn shrunk(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj != 0 || h.0.is_null() || !enabled(MINIMIZE) || !ARMED.load(Ordering::Relaxed) { return; }
+    if obj != 0 || h.0.is_null() { return; }
+    FX_WAKE.source_changed(h);
+    if !enabled(MINIMIZE) || !ARMED.load(Ordering::Relaxed) { return; }
     // 没预先关掉系统过渡的，系统的收起动画正在播
     let (mine, calm) = (claimed(h), calmed(h));
     stow(h, !calm);
@@ -3153,6 +3154,52 @@ fn capture_wait_ms(idle: Duration, input_ms: u32) -> u32 {
 }
 /// 鼠标离开标题栏按钮后，预先取着的画面再留这么久
 const WARM: Duration = Duration::from_secs(2);
+
+/// 首帧已取到时只等预热到期，不能让更短的画布回收期限打断预取。向上取整避免最后不足 1ms 时空转。
+fn canvas_wait_ms(idle: Duration, studio: bool, warm_age: Option<Duration>) -> u32 {
+    let left = match warm_age {
+        Some(age) => WARM.saturating_sub(age),
+        None => idle_limit(studio).saturating_sub(idle),
+    };
+    left.as_nanos().div_ceil(1_000_000) as u32
+}
+
+/// 仅在等窗口消息时登记。主动绘制或阻塞在通道上时不积攒 WM_NULL。
+#[derive(Default)]
+struct IdleWake { thread: AtomicU32, source: AtomicIsize }
+impl IdleWake {
+    fn signal(&self) {
+        let tid = self.thread.swap(0, Ordering::AcqRel);
+        if tid != 0 { unsafe { let _ = PostThreadMessageW(tid, WM_NULL, WPARAM(0), LPARAM(0)); } }
+    }
+    /// 只关心预取窗口，避免后台控件的隐藏、销毁也唤醒动画线程。
+    fn source_changed(&self, h: HWND) {
+        if self.source.load(Ordering::Acquire) == h.0 as isize { self.signal(); }
+    }
+    /// 先登记再复查通道、窗口和 Alt 代次。复查后到达的命令会投递 WM_NULL，窗口广播也可随时唤醒。
+    fn wait(&self, rx: &Receiver<Cmd>, tid: u32, ms: u32, warm: Option<&Warm>) -> std::result::Result<Cmd, TryRecvError> {
+        if let Some(w) = warm { self.source.store(w.h.0 as isize, Ordering::Release); }
+        self.thread.swap(tid, Ordering::AcqRel);
+        let next = rx.try_recv();
+        let wait = matches!(next, Err(TryRecvError::Empty)) && ms != 0 && warm.is_none_or(Warm::valid);
+        let status = wait.then(|| unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) });
+        self.thread.store(0, Ordering::Release);
+        if warm.is_some() { self.source.store(0, Ordering::Release); }
+        if let Some(status) = status {
+            if status == WAIT_FAILED {
+                // 系统等待异常时退回短时通道等待，避免忙循环，命令仍能直接唤醒。
+                match rx.recv_timeout(Duration::from_millis(ms.min(40) as u64)) {
+                    Ok(c) => return Ok(c),
+                    Err(RecvTimeoutError::Disconnected) => return Err(TryRecvError::Disconnected),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            pump();
+        }
+        next
+    }
+}
+
 /// 展开播完、真窗口恢复之后，画面至少再盖这么久，等它自己重画好。
 /// 按时间算而不是按帧数：高刷新率的屏幕上两帧只有几毫秒，应用根本来不及重画，撤早了会闪
 const LINGER: Duration = Duration::from_millis(50);
@@ -3290,6 +3337,9 @@ impl Flight {
 
 /// 鼠标停在标题栏按钮上时提前取着的画面
 struct Warm { h: HWND, cap: Cap, at: Instant, alt: Option<u32> }
+impl Warm {
+    fn valid(&self) -> bool { !obsolete_alt_preview(self.alt) && self.at.elapsed() < WARM && there(self.h) }
+}
 
 /// queue：还没轮到的命令；cur：正在做的那条的（窗口, 种类）
 struct Fx {
@@ -3330,7 +3380,11 @@ fn run(rx: Receiver<Cmd>) {
         // 打开程序时处理器往往正忙：高刷新率的屏幕一帧只有几毫秒，排不上队就掉帧。平时都在等刷新，不占处理器
         let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
     }
-    FX_TID.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::SeqCst);
+    // 第一次公布线程号之前就要有消息队列，防止首次休眠丢掉唤醒。
+    let tid = unsafe {
+        let _ = PeekMessageW(&mut MSG::default(), None, WM_USER, WM_USER, PM_NOREMOVE);
+        windows::Win32::System::Threading::GetCurrentThreadId()
+    };
     let mut f = Fx::new(rx);
     loop {
         f.cur = (0, 0);
@@ -3346,31 +3400,29 @@ fn run(rx: Receiver<Cmd>) {
                         f.idle = Instant::now();
                     }
                     if !f.queue.is_empty() { continue; }
-                    match f.rx.try_recv() { Ok(c) => Some(c), Err(std::sync::mpsc::TryRecvError::Empty) => None, Err(_) => return }
+                    match f.rx.try_recv() { Ok(c) => Some(c), Err(TryRecvError::Empty) => None, Err(_) => return }
                 } else {
                     if let Some(c) = f.serve(crate::display_power::off()) { Some(c) }
-                    else if f.slim && f.gpu.is_some() {
-                        // 等下条命令、窗口消息或长时间无输入，到期后回到通道阻塞等待。
-                        match f.rx.try_recv() {
+                    else if f.warm.as_ref().is_some_and(|w| w.cap.tex.is_none()) {
+                        // 仅在等待首帧时维持原来的探测间隔，点击仍能直接打断等待。
+                        match f.rx.recv_timeout(Duration::from_millis(15)) {
                             Ok(c) => Some(c),
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                let ms = capture_wait_ms(f.idle.elapsed(), crate::sys::last_input().1);
-                                if ms == 0 { f.reset(); }
-                                else {
-                                    unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
-                                    pump();
-                                }
-                                None
-                            }
+                            Err(RecvTimeoutError::Timeout) => { pump(); None }
                             Err(_) => return,
                         }
                     } else if let Some(g) = &f.gpu {
-                        // 覆盖层还在时要继续处理窗口消息，否则会拖慢系统广播
-                        match f.rx.recv_timeout(Duration::from_millis(if f.warm.is_some() { 15 } else { 40 })) {
+                        let ms = if f.slim {
+                            capture_wait_ms(f.idle.elapsed(), crate::sys::last_input().1)
+                        } else {
+                            canvas_wait_ms(f.idle.elapsed(), g.studio.is_some(), f.warm.as_ref().map(|w| w.at.elapsed()))
+                        };
+                        match FX_WAKE.wait(&f.rx, tid, ms, f.warm.as_ref()) {
                             Ok(c) => Some(c),
-                            Err(RecvTimeoutError::Timeout) => {
-                                pump();
-                                if f.warm.is_none() && f.idle.elapsed() > idle_limit(g.studio.is_some()) { f.doze(); }
+                            Err(TryRecvError::Empty) => {
+                                // 消息或超时唤醒后先重查命令。预热过期交给下一轮 serve 释放取景窗口。
+                                if ms == 0 && f.warm.is_none() {
+                                    if f.slim { f.reset(); } else { f.doze(); }
+                                }
                                 None
                             }
                             Err(_) => return,
@@ -3501,7 +3553,7 @@ impl Fx {
                 }
             }
         }
-        if self.warm.as_ref().is_some_and(|w| obsolete_alt_preview(w.alt) || w.at.elapsed() > WARM || !there(w.h)) { self.warm = None; }
+        if self.warm.as_ref().is_some_and(|w| !w.valid()) { self.warm = None; }
         if !self.shots.is_empty() {
             if let Some(g) = &self.gpu {
                 // 画布已隐藏，先让出大交换链再分配读回缓冲。设备、捕获会话和预取帧仍可复用。
@@ -3837,7 +3889,7 @@ impl Fx {
         if !quiet(h, true) { return skip(c, "关不掉系统动画"); }
         let _q = Quiet(h);
         // 鼠标停在按钮上时已经在取它的画面了：直接用，不必从头等第一帧
-        let mut cap = match self.warm.take().filter(|w| w.h == h) { Some(w) => w.cap, None => Cap::new(self.gpu.as_ref().unwrap(), h) };
+        let mut cap = match self.warm.take().filter(|w| w.h == h && !obsolete_alt_preview(w.alt)) { Some(w) => w.cap, None => Cap::new(self.gpu.as_ref().unwrap(), h) };
         if !self.wait(&mut cap, 250, is_min && self.flights.is_empty())? { return skip(c, if cap.live.is_none() { "静态帧不可用" } else { "250 毫秒内没拿到窗口画面" }); }
         // 点标题栏按钮时窗口何时收起由应用决定。备好之前它就收起了：系统动画已经播了一段，
         // 这时再盖上完整的画面播我们的，看起来就是先缩了一下又闪回来，所以不播
@@ -4470,6 +4522,43 @@ mod tests {
         assert!(idle_limit(true) > LINGER);
         assert!(idle_limit(true) < idle_limit(false));
         assert_eq!(idle_limit(false), Duration::from_secs(12));
+        assert_eq!(canvas_wait_ms(Duration::ZERO, false, None), 12_000);
+        assert_eq!(canvas_wait_ms(Duration::from_micros(239_999), true, None), 1);
+        assert_eq!(canvas_wait_ms(idle_limit(true), true, None), 0);
+        assert_eq!(canvas_wait_ms(idle_limit(true), true, Some(Duration::from_millis(200))), 1800);
+        assert_eq!(canvas_wait_ms(Duration::MAX, true, Some(WARM)), 0);
+    }
+
+    #[test]
+    fn idle_wake_rechecks_commands_and_coalesces_signals() {
+        let wake = IdleWake::default();
+        let (tx, rx) = channel();
+        let mut msg = MSG::default();
+        let tid = unsafe {
+            let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            windows::Win32::System::Threading::GetCurrentThreadId()
+        };
+        // 命令先于等待到达，不能睡过它。回收期限到了也优先接收命令。
+        for ms in [500, 0] {
+            assert!(tx.send(Cmd::Rest).is_ok());
+            wake.signal();
+            assert!(matches!(wake.wait(&rx, tid, ms, None), Ok(Cmd::Rest)));
+            assert_eq!(wake.thread.load(Ordering::Acquire), 0);
+        }
+        // 等待期间密集发命令只需叫醒一次，消息已在队列里时也能立即取到。
+        wake.source.store(123, Ordering::Release);
+        wake.thread.store(tid, Ordering::Release);
+        wake.source_changed(hw(456));
+        assert_eq!(wake.thread.load(Ordering::Acquire), tid);
+        wake.source_changed(hw(123));
+        wake.signal();
+        unsafe {
+            assert!(PeekMessageW(&mut msg, Some(HWND(-1isize as _)), 0, 0, PM_REMOVE).as_bool());
+            assert_eq!(msg.message, WM_NULL);
+            assert!(!PeekMessageW(&mut msg, Some(HWND(-1isize as _)), 0, 0, PM_REMOVE).as_bool());
+        }
+        drop(tx);
+        assert!(matches!(wake.wait(&rx, tid, 500, None), Err(TryRecvError::Disconnected)));
     }
 
     #[test]

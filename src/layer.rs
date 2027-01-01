@@ -1565,7 +1565,7 @@ mod tests {
         }
     }
 
-    fn test_layer() -> Layer {
+    pub(super) fn test_layer() -> Layer {
         Layer {
             takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
             draw: canvas::parse("circle 1 1 1 fg"), hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: false, down: false, over: false, moved: Instant::now(), down_at: Instant::now(),

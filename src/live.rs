@@ -831,6 +831,8 @@ impl Link {
 
 #[cfg(test)]
 mod render_tests;
+#[cfg(all(test, not(feature = "shot")))]
+mod idle_profile;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -128,7 +128,7 @@ fn frame(a: &App, name: &str) {
     }
 }
 
-fn init_bench() -> (App, [HWND; 3]) {
+pub(crate) fn init_bench() -> (App, [HWND; 3]) {
     unsafe extern "system" fn plain(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         DefWindowProcW(h, msg, wp, lp)
     }

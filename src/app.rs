@@ -10,8 +10,8 @@ use crate::taskbar::AppBar;
 use crate::tasks::{self, Tasks, Win};
 use crate::tray::Who;
 use crate::*;
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::cell::{OnceCell, RefCell};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -134,7 +134,24 @@ impl LoadedIcon {
         match self { Self::Owned(p) => p.as_ref(), Self::Shared(p) => p.as_deref() }
     }
 }
-static LOADED: Mutex<VecDeque<(String, LoadedIcon)>> = Mutex::new(VecDeque::new());
+/// 每个绘制线程有自己的结果队列。其他插件不能取走本窗口的结果或合并掉它的唤醒。
+#[derive(Default)]
+struct LoadedIcons {
+    queue: VecDeque<(String, LoadedIcon)>,
+    notified: bool,
+}
+impl LoadedIcons {
+    fn push(&mut self, ui: isize, key: String, icon: LoadedIcon) {
+        self.queue.push_back((key, icon));
+        if !self.notified {
+            self.notified = unsafe { PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_ICON), LPARAM(0)) }.is_ok();
+        }
+    }
+    fn take(&mut self) -> VecDeque<(String, LoadedIcon)> {
+        self.notified = false;
+        std::mem::take(&mut self.queue)
+    }
+}
 
 fn upload_deadline(start: Instant, frame: Option<Instant>) -> Instant {
     let end = start + std::time::Duration::from_millis(3);
@@ -162,11 +179,6 @@ fn high_dpi_icons() {
 }
 /// 应用列表的打开序号：丢弃上一次子进程迟到的结果
 static APPS_GEN: AtomicUsize = AtomicUsize::new(0);
-/// 已通知界面但尚未处理：图标成批到达时只发一条消息
-static ICON_NOTED: AtomicBool = AtomicBool::new(false);
-fn icon_ready(ui: isize) {
-    if !ICON_NOTED.swap(true, SeqCst) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_ICON), LPARAM(0)); } }
-}
 /// 选好的自定义图标：(Dock 条目键, 文件)
 pub static PICKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 pub static APPS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
@@ -277,7 +289,8 @@ struct IconUpdates { apps: bool, other: bool, shop: bool, layers: bool, more: bo
 pub struct Icons {
     ctl: HWND,
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
-    tx: Sender<IconRequest>,
+    tx: OnceCell<Sender<IconRequest>>,
+    loaded: Arc<Mutex<LoadedIcons>>,
     helper: RefCell<Option<crate::helper::Helper>>,
     inbox: RefCell<Option<AppInbox>>,
     cache: RefCell<Option<Cache>>,
@@ -304,8 +317,22 @@ pub struct Icons {
 }
 impl Icons {
     pub(crate) fn new(ctl: HWND) -> Icons {
+        // 主界面随启动预热，避免第一次显示 Dock 时再建线程。
+        let icons = Self::deferred(ctl);
+        icons.loader();
+        icons
+    }
+    /// 只画文字、图形的插件无需 Shell 工作线程和 COM 单元。
+    pub(crate) fn deferred(ctl: HWND) -> Icons {
+        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx: Default::default(), loaded: Default::default(), helper: Default::default(), inbox: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_style: Default::default(), sizes: Default::default(), app_frames: Default::default() }
+    }
+    fn loader(&self) -> &Sender<IconRequest> {
+        self.tx.get_or_init(|| self.start_loader())
+    }
+    fn start_loader(&self) -> Sender<IconRequest> {
         let (tx, rx) = channel::<IconRequest>();
-        let ui = ctl.0 as isize;
+        let ui = self.ctl.0 as isize;
+        let loaded = self.loaded.clone();
         let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let mut looks = tasks::Looks::default();
@@ -326,14 +353,10 @@ impl Icons {
                     else if win != 0 && !key.contains('#') { match looks.load(&key, win, check, plain) { Some(p) => p, None => continue } }
                     else { plain().or_else(|| if win != 0 { tasks::window_icon(win) } else { None }) };
                 let px = if target.starts_with("bin:") || key.starts_with(PIC) || key.starts_with(TIP) { px } else if let Some((_, on)) = card_look(&key) { px.map(|p| crate::tile::apply_as(p, on)) } else { px.map(crate::tile::apply) };
-                LOADED.lock().unwrap().push_back((key, LoadedIcon::Owned(px)));
-                icon_ready(ui);
+                loaded.lock().unwrap().push(ui, key, LoadedIcon::Owned(px));
             }
         });
-        Self::with_sender(ctl, tx)
-    }
-    fn with_sender(ctl: HWND, tx: Sender<IconRequest>) -> Self {
-        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), inbox: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_style: Default::default(), sizes: Default::default(), app_frames: Default::default() }
+        tx
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -379,6 +402,7 @@ impl Icons {
             }
         };
         let (disk, shell) = (send.clone(), send.clone());
+        let loaded = self.loaded.clone();
         let h = crate::helper::Helper::start(
             tile, warm, move || {
                 if !load { return true; }
@@ -390,13 +414,12 @@ impl Icons {
             },
             size, move |v| shell(AppLoad::Shell(v)),
             move |k, p| {
-                let mut queue = LOADED.lock().unwrap();
+                let mut queue = loaded.lock().unwrap();
                 if APPS_GEN.load(SeqCst) != gen { return; }
                 let pixels = p.map(Arc::new);
-                queue.push_back((format!("{APP}{k}"), LoadedIcon::Shared(pixels.clone())));
-                FRESH.lock().unwrap().insert(k, pixels);
-                drop(queue);
-                icon_ready(ui);
+                let key = format!("{APP}{k}");
+                FRESH.lock().unwrap().insert(k, pixels.clone());
+                queue.push(ui, key, LoadedIcon::Shared(pixels));
             },
             move || send(AppLoad::End),
         );
@@ -456,7 +479,7 @@ impl Icons {
         self.receive_apps();
         // 列表未核对时快速关闭，不要用临时列表覆盖磁盘上的有效图标。
         let (new, keep) = self.inbox.take().map_or((false, false), |a| (a.listed && a.changed, !a.changed));
-        LOADED.lock().unwrap().retain(|(key, _)| !key.starts_with(APP));
+        self.loaded.lock().unwrap().queue.retain(|(key, _)| !key.starts_with(APP));
         let (fresh, old) = (std::mem::take(&mut *FRESH.lock().unwrap()), self.cache.borrow_mut().take());
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
         // 分组里文件的图标不进缓存，每次现取
@@ -527,7 +550,7 @@ impl Icons {
             return slot.clone().map_or(AppIcon::Wait, AppIcon::Ready);
         }
         self.map.borrow_mut().insert(k.clone(), None);
-        if self.tx.send((k.clone(), file.into(), 0, size, false)).is_err() { return AppIcon::Missing; }
+        if self.loader().send((k.clone(), file.into(), 0, size, false)).is_err() { return AppIcon::Missing; }
         d.insert(k, PictureUse { last: Instant::now(), layer_only: layer });
         AppIcon::Wait
     }
@@ -601,7 +624,7 @@ impl Icons {
         if !key.starts_with(PIC) && !key.starts_with(CARD) && !key.starts_with(TIP) && !key.starts_with(SHELF) {
             self.sizes.borrow_mut().insert(key.into(), size);
         }
-        let _ = self.tx.send((key.into(), target.into(), win, size, false));
+        let _ = self.loader().send((key.into(), target.into(), win, size, false));
         map.entry(key.into()).or_insert(None).clone()
     }
     /// 读过了，确实没有；还在读的不算
@@ -610,17 +633,16 @@ impl Icons {
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
         if self.map.borrow().contains_key(key) {
             let size = self.sizes.borrow().get(key).copied().unwrap_or(size).max(size);
-            let _ = self.tx.send((key.into(), target.into(), win, size, true));
+            let _ = self.loader().send((key.into(), target.into(), win, size, true));
         }
     }
     /// 返回 (有应用列表的图标, 有其他图标, 有商店的图片, 还有没传完的)
     pub(crate) fn drain_layer_pics(&self, g: &Gfx) -> bool { self.drain(g).more }
     fn drain(&self, g: &Gfx) -> IconUpdates {
-        ICON_NOTED.store(false, SeqCst);
         let mut r = IconUpdates::default();
         // 图标一来几十个：一次最多传几毫秒，剩下的下一条消息接着传，中间让动画走一帧
         let end = upload_deadline(Instant::now(), FRAME_DEADLINE.get());
-        let mut all = std::mem::take(&mut *LOADED.lock().unwrap());
+        let mut all = self.loaded.lock().unwrap().take();
         while let Some((k, p)) = all.pop_front() {
             // 预热只需要 FRESH，已关面板的请求也不必再上传到显卡。
             match self.map.borrow().get(&k) {
@@ -646,9 +668,9 @@ impl Icons {
             if Instant::now() >= end { break; }
         }
         if !all.is_empty() {
-            let mut queue = LOADED.lock().unwrap();
-            all.append(&mut queue);
-            *queue = all;
+            let mut inbox = self.loaded.lock().unwrap();
+            all.append(&mut inbox.queue);
+            inbox.queue = all;
             r.more = true;
             return r;
         }
@@ -923,6 +945,12 @@ fn heavy() -> bool {
     unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m, m.cb).is_ok() && m.WorkingSetSize > 64 << 20 }
 }
 
+/// 关屏时仍需按整分钟处理电量、通知等。亮屏后按墙上时钟重新对齐秒边界。
+fn clock_delay_ms(second: u16, millis: u16, show_seconds: bool, off: bool) -> u32 {
+    let seconds = if show_seconds && !off { 1 } else { 60 - u32::from(second) };
+    seconds * 1000 - u32::from(millis) + 5
+}
+
 /// 光标在哪个角：1 左上 2 右上 3 左下 4 右下，0 都不是
 fn corner_of(s: RECT, x: i32, y: i32) -> u8 {
     let (l, r, t, b) = ((s.left..s.left + 3).contains(&x), (s.right - 3..s.right).contains(&x), (s.top..s.top + 3).contains(&y), (s.bottom - 3..s.bottom).contains(&y));
@@ -946,6 +974,12 @@ fn import_pins() -> Vec<Pin> {
 
 /// 把外观设置同步到绘图层
 pub(crate) fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
+    apply_look(g, c);
+    sync_glass(g, c, layers);
+}
+
+/// 只画嵌入画布的插件也要同步配色、缩放和字体，但没有需要玻璃效果的窗口。
+pub(crate) fn apply_look(g: &mut Gfx, c: &Config) {
     g.dark = c.dark();
     (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
@@ -958,7 +992,6 @@ pub(crate) fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) 
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
-    sync_glass(g, c, layers);
     crate::tile::ON.store(c.tile, SeqCst);
 }
 
@@ -1177,7 +1210,7 @@ fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
 }
 
 #[cfg(all(test, not(feature = "shot")))]
-mod switcher_bench;
+pub(crate) mod switcher_bench;
 #[cfg(all(test, not(feature = "shot")))]
 mod switcher_live;
 
@@ -1282,12 +1315,14 @@ impl App {
 
     /// 核对中英文状态，ask 时连同是哪个输入法。在后台问，问到了走 ime_got
     fn ime_poll(&mut self, ask: bool) {
+        // 包括关屏前已在途的旧前台查询，其回调也不能重新启动轮询。
+        if display_power::off() { return; }
         // 没显示输入法状态就不去询问
         if !self.shows("ime") { return self.ime_show(Default::default()); }
         // 焦点在自己的窗口里，之后又没动过键盘鼠标：不会变，不用每秒让界面线程上的输入法组件答一遍
         let last = sys::last_input().0;
         if !ask && sys::ours_front() && self.st.tip_at.is_some_and(|t| (t.0, t.1) == (self.fg, last)) { return; }
-        if ask { self.st.tip_at = Some((self.fg, sys::last_input().0, Instant::now())); }
+        if ask { self.st.tip_at = Some((self.fg, last, Instant::now())); }
         self.ime_ask.ask(self.fg, ask);
     }
     fn ime_got(&mut self) {
@@ -1345,8 +1380,8 @@ impl App {
 
     fn arm_clock(&self) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let ms = if self.cfg.secs() && self.shows("clock") { 1000 - t.wMilliseconds as u32 } else { (60 - t.wSecond as u32) * 1000 - t.wMilliseconds as u32 };
-        self.timer(T_CLOCK, ms + 5);
+        let show_seconds = self.cfg.secs() && self.shows("clock");
+        self.timer(T_CLOCK, clock_delay_ms(t.wSecond, t.wMilliseconds, show_seconds, display_power::off()));
     }
 
     fn sync_alt_tab_hotkeys(&mut self) {
@@ -2118,7 +2153,7 @@ impl App {
 
     fn corner_arm(&self) {
         let c = &self.cfg;
-        if [c.hot_a, c.hot_b, c.hot_c, c.hot_d].iter().any(|v| *v > 0) { self.timer(T_CORNER, 80); } else { self.untimer(T_CORNER); }
+        if !display_power::off() && [c.hot_a, c.hot_b, c.hot_c, c.hot_d].iter().any(|v| *v > 0) { self.timer(T_CORNER, 80); } else { self.untimer(T_CORNER); }
     }
     /// 鼠标停在屏幕角落约 0.2 秒后触发一次，离开角落才能再次触发
     fn corner(&mut self) {
@@ -2151,7 +2186,11 @@ impl App {
             a.bar.dirty = true;
         });
         self.fit_on = on;
-        if on { self.timer(T_FIT, 350); self.fit_views(); } else { self.untimer(T_FIT); }
+        self.sync_fit_timer();
+    }
+    /// 只暂停周期复核。前台、窗口移动通知和配置仍能更新占位，恢复时立即复核一次。
+    fn sync_fit_timer(&mut self) {
+        if self.fit_on && !display_power::off() { self.timer(T_FIT, 350); self.fit_views(); } else { self.untimer(T_FIT); }
     }
     /// 各屏分别判断最大化状态，只有实际占位变化时才通知 Explorer 重新布局。
     fn fit_views(&mut self) {
@@ -2454,16 +2493,33 @@ impl App {
         }
     }
 
+    /// 唤醒时显示驱动可能还没返回任何有效屏幕。保留现有布局，等显示事件或整分钟复核。
+    fn check_displays(&self) {
+        if display_power::off() { return; }
+        let all = view::displays();
+        if !all.is_empty() && self.moved(&all) { self.timer(T_DISPLAY, 600); }
+    }
+
     /// 关屏后仍处理系统消息和倒计时。亮屏时合并补画，按当前全屏、录屏等状态恢复捕获。
     fn display_changed(&mut self, off: bool) {
         if !display_power::set_off(off) { return; }
-        self.sync_tips_timer();
         self.sync_capture(true);
+        self.sync_tips_timer();
+        self.corner_arm();
+        // 尚未触发的热角重新计算停留时间。已经触发过的仍须先离开角落。
+        if off && self.at_corner.1 < 3 { self.at_corner = (0, 0); }
+        self.sync_fit_timer();
         self.publish_displays();
         self.layer_tick();
         self.busy_tick();
         self.plug_tick();
         if !off {
+            // 关屏后由下一次时钟消息自然切到分钟节拍，保留已到期的整分钟任务。
+            if self.cfg.secs() && self.shows("clock") { self.arm_clock(); }
+            if !self.all_full() && self.fg != 0 { self.ime_poll(true); }
+            self.heal_z_order();
+            crate::seam::check();
+            self.check_displays();
             self.plugins.media_progress(None, true);
             self.dirty_docks();
             self.dirty_bars();
@@ -2860,7 +2916,8 @@ impl App {
                     self.plug_tick();
                     if self.cfg.bin_visible() { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
-                    if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
+                    self.check_displays();
+                }
                 // 每秒只有时间在变，整分钟时电量等可能也变了
                 if minute { self.draw_bars(); } else { self.draw_bars_in(crate::bar::Part::Clock); }
                 if self.prefs.as_ref().is_some_and(|p| (p.tab, p.sec) == (2, 3) && !p.min && !p.finding) {
@@ -2873,15 +2930,19 @@ impl App {
                 if !self.tray_blink.active() { self.update_tray_blink(false); }
                 crate::winkey::ui_heartbeat();
                 self.check_full();
-                self.heal_z_order();
-                crate::seam::check();
+                // 保留热键心跳、全屏/捕获状态和通知。层级、颜色及跨屏位置在亮屏时补查。
+                let visible = !display_power::off();
+                if visible {
+                    self.heal_z_order();
+                    crate::seam::check();
+                }
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
                 fx::arm(on);
                 fx::tend(&if on && self.cfg.genie_min { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });
                 // 标签页切换等会改变窗口颜色却没有事件，每秒核对一次
-                if self.cfg.bar_max == 2 && (self.bar.over.is_some() || self.rest.iter().any(|v| v.bar.over.is_some())) { self.over(); }
+                if visible && self.cfg.bar_max == 2 && (self.bar.over.is_some() || self.rest.iter().any(|v| v.bar.over.is_some())) { self.over(); }
                 // 用快捷键把窗口挪到别的屏没有通知
-                if !self.rest.is_empty() && self.wins.iter().any(|w| view::mon_of(w.hwnd) != w.mon) { self.dirty(); }
+                if visible && !self.rest.is_empty() && self.wins.iter().any(|w| view::mon_of(w.hwnd) != w.mon) { self.dirty(); }
                 notify::poll();
                 self.isle_second();
                 self.plugins.media_progress(None, false);
@@ -2897,11 +2958,11 @@ impl App {
                 if let Some(id)=self.prefs_mut().filter(|v|!v.min).and_then(|v|v.page.clone()) {
                     self.plugins.live.event(&id,"metrics","{}");
                 }
-                if !self.all_full() && self.fg != 0 {
+                if visible && !self.all_full() && self.fg != 0 {
                     self.ime_poll(self.st.tip_at.is_none_or(|t| t.0 != self.fg));
                 }
             }
-            Ev::Timer(T_FIT) => self.fit_views(),
+            Ev::Timer(T_FIT) => if self.fit_on && !display_power::off() { self.fit_views(); },
             Ev::Timer(crate::capture_offer::TIMER) => self.offer_tick(),
             Ev::Timer(crate::haul::TIMER) => self.on_pop(|a| a.haul_poll(false)),
             Ev::Timer(T_SPRING) => { let to = self.mouse_view(); self.at_view(to, |a| a.spring_go()); }
@@ -2932,7 +2993,7 @@ impl App {
                     });
                 }
             }
-            Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
+            Ev::Timer(T_CORNER) => if !display_power::off() { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
             Ev::Note(NOTE_BAR_EDGE) => self.arm_bar_edge(),
             Ev::Timer(T_BAR_EDGE) => {
                 self.untimer(T_BAR_EDGE);
@@ -3061,7 +3122,7 @@ impl App {
             Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::DisplayOff(off) => self.display_changed(off),
-            Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
+            Ev::Text => self.check_displays(),
             Ev::Theme => {
                 look(&mut self.g, &self.cfg, &mut []);
                 self.plugins.theme(self.g.dark);
@@ -3196,6 +3257,7 @@ impl App {
     fn relocate(&mut self) {
         crate::desk::check();
         let all = view::displays();
+        if all.is_empty() { return; }
         let i = all[view::pick_home(&all, &self.cfg.home)].clone();
         let (s, k) = (i.rect, i.scale);
         self.switcher_cancel_any(0);
@@ -3863,6 +3925,16 @@ mod tests {
     use windows::Win32::Foundation::{HWND, RECT};
 
     #[test]
+    fn clock_keeps_minute_work_asleep_and_realigns_seconds_on_wake() {
+        use super::clock_delay_ms;
+        assert_eq!(clock_delay_ms(12, 345, true, false), 660);
+        assert_eq!(clock_delay_ms(12, 345, true, true), 47_660);
+        assert_eq!(clock_delay_ms(12, 345, false, false), 47_660);
+        assert_eq!(clock_delay_ms(59, 999, true, true), 6);
+        assert_eq!(clock_delay_ms(0, 0, true, false), 1005);
+    }
+
+    #[test]
     fn isle_preview_timer_id_is_distinct_from_ui_boost_and_flash_timers() {
         use super::{T_FLASH, T_ISLE, T_ISLE_PREVIEW, T_TRAY_LAYOUT, T_UI_BOOST};
         let ids = [T_ISLE_PREVIEW, T_TRAY_LAYOUT, T_UI_BOOST, T_ISLE, T_FLASH, crate::capture_offer::TIMER];
@@ -3933,10 +4005,29 @@ mod tests {
     }
 
     #[test]
+    fn passive_icon_clients_do_not_share_results_or_wakes() {
+        use super::{Icons, LoadedIcon};
+        let a = Icons::deferred(HWND::default());
+        let b = Icons::deferred(HWND::default());
+        for (client, key) in [(&a, "a"), (&b, "b")] {
+            let mut loaded = client.loaded.lock().unwrap();
+            loaded.notified = true;
+            loaded.push(0, key.into(), LoadedIcon::Owned(None));
+            assert!(client.tx.get().is_none());
+        }
+        assert_eq!(b.loaded.lock().unwrap().take()[0].0, "b");
+        assert!(!b.loaded.lock().unwrap().notified);
+        assert!(a.loaded.lock().unwrap().notified);
+        assert_eq!(a.loaded.lock().unwrap().take()[0].0, "a");
+    }
+
+    #[test]
     fn failed_picture_stops_waiting_without_another_cache() {
         use super::{channel, AppIcon, Icons, Instant};
         let (tx, rx) = channel();
-        let icons = Icons::with_sender(HWND::default(), tx);
+        let icons = Icons::deferred(HWND::default());
+        assert!(icons.tx.get().is_none());
+        icons.tx.set(tx).unwrap();
         let file = "layer.png";
         let stamp = |t| { icons.stamp.borrow_mut().insert(file.into(), (Instant::now(), t, 128)); };
         stamp(1);

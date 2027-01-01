@@ -190,7 +190,20 @@ impl Renderer {
     }
 }
 
+// 配置变动或设备重建时检查已有玻璃。普通增量只在第一次要求玻璃时提前同步，
+// 保证新窗口首帧就能继承材质。显式材质切换仍交给 layer_put 的 sync_layer_effects。
+fn check_glass(layers: &[Layer], patches: &[Put]) -> bool {
+    if patches.is_empty() { return layers.iter().any(|l| l.glass.is_some()); }
+    patches.iter().any(|p| !p.gone && p.glass.is_some_and(|r| r >= 0.))
+        && !layers.iter().any(|l| l.glass.is_some())
+}
+
 impl Scene {
+    fn prepare_glass(&mut self, patches: &[Put]) {
+        if check_glass(&self.layers, patches) {
+            crate::app::sync_glass(&mut self.g, &self.cfg, &mut self.layers);
+        }
+    }
     fn layout(&mut self, layout: Layout, ctl: HWND) {
         // 按住时也可能切进游戏。不能等到窗口收到松手才把插件降回后台。
         if self.game_first != layout.game_first {
@@ -230,7 +243,8 @@ impl Scene {
             self.cover_bmp = None;
             self.layer_reset_device();
         }
-        crate::app::look(&mut self.g, &self.cfg, &mut self.layers);
+        crate::app::apply_look(&mut self.g, &self.cfg);
+        self.prepare_glass(&[]);
         self.g.dark = layout.dark;
         self.wall(ctl);
         self.layer_tick();
@@ -442,27 +456,34 @@ impl Scene {
         }
         true
     }
-    fn windows(&self) -> Vec<Window> {
-        self.layers
-            .iter()
-            .map(|l| Window {
-                name: l.name.clone(),
-                at: l.at,
-                size: l.size,
-                screen: l.screen.clone(),
-                hit: l.hit,
-                deep: l.deep,
-                shown: l.surf.shown.get(),
-                files: l.takes_files,
-                hwnd: l.surf.hwnd.0 as isize,
-                x: l.surf.x,
-                y: l.surf.y,
-                w: l.surf.w,
-                h: l.surf.h,
-                scale: l.surf.scale,
-            })
-            .collect()
+}
+
+// 动画常常只改像素。原地更新快照，窗口未变时不分配字符串或列表。
+fn update_windows(layers: &[Layer], windows: &mut Vec<Window>) -> bool {
+    let mut changed = windows.len() != layers.len();
+    windows.truncate(layers.len());
+    for (i, l) in layers.iter().enumerate() {
+        // 新建和更新共用同一份字段，避免新增字段时漏掉变化通知。
+        macro_rules! snapshot {
+            ($($field:ident: $value:expr),+ $(,)?) => {
+                if let Some(w) = windows.get_mut(i) {
+                    $(if w.$field != $value {
+                        w.$field.clone_from(&($value));
+                        changed = true;
+                    })+
+                } else {
+                    windows.push(Window { $($field: ($value).clone()),+ });
+                }
+            };
+        }
+        snapshot! {
+            name: l.name, at: l.at, size: l.size, screen: l.screen,
+            hit: l.hit, deep: l.deep, shown: l.surf.shown.get(), files: l.takes_files,
+            hwnd: l.surf.hwnd.0 as isize, x: l.surf.x, y: l.surf.y,
+            w: l.surf.w, h: l.surf.h, scale: l.surf.scale,
+        }
     }
+    changed
 }
 
 const TRIM_AFTER: Duration = Duration::from_secs(5);
@@ -474,11 +495,11 @@ static DRAWN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 pub(super) fn drew() { *DRAWN.lock().unwrap() = Some((Instant::now(), false)); }
 /// 安静够久、而且还没还过
 fn quiet(v: Option<(Instant, bool)>, now: Instant) -> bool { v.is_some_and(|(at, done)| !done && now.saturating_duration_since(at) >= QUIET) }
-/// 都不画了就还一次内存；返回是不是不用再惦记
-fn give_back(g: &Gfx) -> bool {
+/// 都不画了就还一次内存。其他插件还在画时，由它们自己的清理定时负责。
+fn give_back(g: &Gfx) {
     {
         let mut v = DRAWN.lock().unwrap();
-        if !quiet(*v, Instant::now()) { return v.is_none_or(|v| v.1); }
+        if !quiet(*v, Instant::now()) { return; }
         if let Some(v) = v.as_mut() { v.1 = true; }
     }
     g.relax();
@@ -487,7 +508,29 @@ fn give_back(g: &Gfx) -> bool {
         if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); }
         let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
     }
-    true
+}
+
+// 最后一次清理按本场景完成工作的时间算，必定晚于或等于它最后调用 drew 的时间加 QUIET。
+fn next_trim(now: Instant, last_work: Instant, again: bool) -> Option<Instant> {
+    let end = last_work + QUIET;
+    if now < end { Some((now + TRIM_AFTER).min(end)) }
+    else { again.then_some(now + TRIM_AFTER) }
+}
+
+// 可见图层照常检查桌面层级、鼠标和位置。全隐藏时只等位图回收或新的布局、内容通知。
+fn next_tick(layers: &[Layer], tick: Instant, open: impl Fn(&Layer) -> bool) -> Option<Instant> {
+    let mut rest: Option<Instant> = None;
+    for l in layers {
+        if l.surf.shown.get() || l.down || l.met.is_some() || (l.dirty || l.stale) && open(l) {
+            return Some(tick);
+        }
+        if l.surf.w.saturating_mul(l.surf.h) > 1 {
+            let Some(hid) = l.hid else { return Some(tick) };
+            let due = (hid + Duration::from_secs(REST)).max(tick);
+            rest = Some(rest.map_or(due, |t| t.min(due)));
+        }
+    }
+    rest
 }
 
 // 只使用嵌入画布的插件不需要检查鼠标和桌面窗口。资源清理完毕后可一直等消息。
@@ -537,7 +580,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         tall: 0,
         peers: Default::default(),
         layers: vec![],
-        icons: Icons::new(ctl),
+        icons: Icons::deferred(ctl),
         g: Gfx::new(initial.opts.render)?,
         cfg: crate::config::Config {
             o: initial.opts,
@@ -557,7 +600,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     let mut next = Instant::now();
     let mut tick = next;
     let mut trim = Some(next + TRIM_AFTER);
-    let mut last_canvas = None;
+    let mut last_work = next;
+    let mut last_canvas: Option<Instant> = None;
     let handles = [HANDLE(mail.event as _)];
     loop {
         // 窗口回调重入时只入队，回到循环再处理。
@@ -590,6 +634,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             }
         }
         if !pending.patches.is_empty() {
+            scene.prepare_glass(&pending.patches);
             let had_wall = scene.layers.iter().any(|l| l.deep || l.glass.is_some());
             scene.layer_put(pending.patches);
             if !had_wall && scene.layers.iter().any(|l| l.deep || l.glass.is_some()) {
@@ -607,6 +652,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         while let Some(e) = crate::QUEUE.with(|q| q.borrow_mut().pop_front()) {
             scene.input(e, &mut more);
         }
+        let uploaded = more;
         if more {
             more = scene.icons.drain_layer_pics(&scene.g);
             scene.layer_draw();
@@ -620,32 +666,12 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             scene.g.revive(scene.cfg.render)?;
             scene.icons.clear();
             scene.cover_bmp = None;
+            scene.prepare_glass(&[]);
             scene.layer_reset_device();
             scene.layer_redraw();
         }
-        if !scene.layers.is_empty() || !canvases.is_empty() {
-            trim.get_or_insert(now + TRIM_AFTER);
-        }
-        if trim.is_some_and(|t| now >= t) {
-            if canvases.is_empty() && last_canvas.is_some_and(|t| now.saturating_duration_since(t) >= TRIM_AFTER) {
-                surface = None;
-                last_canvas = None;
-            }
-            let idle = scene.layers.is_empty() && canvases.is_empty() && last_canvas.is_none();
-            if idle {
-                scene.icons.clear();
-                scene.cover_bmp = None;
-            } else {
-                scene.icons.pics_trim(&[], false);
-            }
-            let again = scene.g.slim();
-            // 桌宠睡着、小组件不变时图层还在，也算安静
-            if give_back(&scene.g) && idle && !again {
-                trim = None;
-            } else {
-                trim = Some(now + TRIM_AFTER);
-            }
-        }
+        let painting = !canvases.is_empty();
+        let worked = uploaded || scene.layer_due || painting || !windows.is_empty() && scene.layers.is_empty();
         if scene.layer_due && now >= next {
             scene.layer_frame();
             let hz = scene
@@ -661,22 +687,49 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         }
         for _ in 0..canvases.len().min(3) {
             let q = canvases.pop_front().unwrap();
-            last_canvas = Some(Instant::now());
             if !scene.paint(&mut surface, &q) {
                 canvases.push_back(q);
             }
         }
-        let snapshot = scene.windows();
-        if windows != snapshot {
-            windows = snapshot;
+        let now = Instant::now();
+        if painting { last_canvas = Some(now); }
+        if worked {
+            last_work = now;
+            trim.get_or_insert(now + TRIM_AFTER);
+        }
+        if trim.is_some_and(|t| now >= t) {
+            if canvases.is_empty() && last_canvas.is_some_and(|t| now.saturating_duration_since(t) >= TRIM_AFTER) {
+                surface = None;
+                last_canvas = None;
+            }
+            let idle = !worked && scene.layers.is_empty() && last_canvas.is_none();
+            if idle {
+                scene.icons.clear();
+                scene.cover_bmp = None;
+            } else {
+                scene.icons.pics_trim(&[], false);
+            }
+            let again = if idle && now >= last_work + QUIET {
+                scene.g.release_idle_canvases();
+                scene.g.enable_glass(false);
+                false
+            } else {
+                scene.g.slim()
+            };
+            // 静止的图层也允许进程整体回收，但保留其画布及窗口。
+            give_back(&scene.g);
+            trim = next_trim(now, last_work, again);
+        }
+        if update_windows(&scene.layers, &mut windows) {
             scene.bridge.notice(Notice::Windows(windows.clone()));
         }
         if !crate::QUEUE.with(|q| q.borrow().is_empty()) {
             continue;
         }
+        let check = next_tick(&scene.layers, tick, |l| scene.layer_open(l));
         let wait = wait_ms(
             Instant::now(),
-            [(!scene.layers.is_empty()).then_some(tick), scene.layer_due.then_some(next), trim],
+            [check, scene.layer_due.then_some(next), trim],
             more,
             !canvases.is_empty(),
         );
@@ -717,6 +770,84 @@ mod tests {
         assert!(!quiet(None, at) && !quiet(Some((at, false)), at + QUIET - Duration::from_millis(1)));
         assert!(quiet(Some((at, false)), at + QUIET) && !quiet(Some((at, true)), at + QUIET * 9));
     }
+
+    #[test]
+    fn idle_scene_stops_trimming_and_last_painter_still_returns_memory() {
+        let a = Instant::now();
+        let b = a + QUIET - Duration::from_millis(1);
+        let global = Some((b, false));
+        assert_eq!(next_trim(a, a, false), Some(a + TRIM_AFTER));
+        assert_eq!(next_trim(b, a, false), Some(a + QUIET));
+        assert_eq!(next_trim(a + QUIET, a, false), None);
+        assert!(!quiet(global, a + QUIET));
+        assert_eq!(next_trim(a + QUIET, b, false), Some(a + QUIET + TRIM_AFTER));
+        assert_eq!(next_trim(b + QUIET, b, false), None);
+        assert!(quiet(global, b + QUIET));
+        // 长时间休眠后第一次检查，尚有需缩小的画布时允许再检查一次。
+        assert_eq!(next_trim(b + QUIET, b, true), Some(b + QUIET + TRIM_AFTER));
+    }
+
+    #[test]
+    fn glass_starts_on_first_request_and_resyncs_on_layout_or_recovery() {
+        let mut patch = Put::default();
+        assert!(!check_glass(&[], &[]) && !check_glass(&[], &[patch.clone()]));
+        patch.glass = Some(0.);
+        assert!(check_glass(&[], &[patch.clone()]));
+        let mut layers = [super::super::tests::test_layer()];
+        assert!(!check_glass(&layers, &[]));
+        assert!(check_glass(&layers, &[patch.clone()]));
+        layers[0].glass = Some(0.);
+        assert!(check_glass(&layers, &[]) && !check_glass(&layers, &[patch.clone()]));
+        patch.gone = true;
+        assert!(!check_glass(&[], &[patch]));
+    }
+
+    #[test]
+    fn hidden_layers_wait_for_rest_but_keep_input_and_redraw_checks() {
+        let mut layers = [super::super::tests::test_layer()];
+        let now = Instant::now();
+        let tick = now + Duration::from_millis(LOOK.into());
+        let check = |layers: &[Layer]| next_tick(layers, tick, |_| true);
+        assert_eq!(check(&layers), None);
+        layers[0].surf.place(-9000, -9000, 8, 8);
+        assert_eq!(check(&layers), Some(tick));
+        layers[0].hid = Some(now);
+        let rest = Some(now + Duration::from_secs(REST));
+        assert_eq!(check(&layers), rest);
+        layers[0].met = Some((1., 2.));
+        assert_eq!(check(&layers), Some(tick));
+        layers[0].met = None;
+        layers[0].down = true;
+        assert_eq!(check(&layers), Some(tick));
+        layers[0].down = false;
+        layers[0].dirty = true;
+        assert_eq!(check(&layers), Some(tick));
+        assert_eq!(next_tick(&layers, tick, |_| false), rest);
+        layers[0].surf.place(-9000, -9000, 1, 1);
+        assert_eq!(next_tick(&layers, tick, |_| false), None);
+        layers[0].surf.shown.set(true);
+        assert_eq!(next_tick(&layers, tick, |_| false), Some(tick));
+    }
+
+    #[test]
+    fn windows_notify_on_geometry_and_identity_changes_but_not_pixel_updates() {
+        let mut layers = [super::super::tests::test_layer()];
+        let mut windows = vec![];
+        assert!(update_windows(&layers, &mut windows));
+        let name = windows[0].name.as_ptr();
+        layers[0].draw.clear();
+        assert!(!update_windows(&layers, &mut windows));
+        assert_eq!(name, windows[0].name.as_ptr());
+        layers[0].surf.scale = 2.5;
+        assert!(update_windows(&layers, &mut windows));
+        assert_eq!(windows[0].scale, 2.5);
+        layers[0].screen = "second".into();
+        assert!(update_windows(&layers, &mut windows));
+        assert_eq!(windows[0].screen, "second");
+        assert!(update_windows(&[], &mut windows));
+        assert!(windows.is_empty() && !update_windows(&[], &mut windows));
+    }
+
     #[test]
     fn idle_canvas_waits_for_messages_without_polling() {
         let now = Instant::now();
