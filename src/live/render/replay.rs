@@ -112,19 +112,20 @@ impl PanelReplay {
     pub(crate) fn remember(&mut self, q: Request) {
         self.last = eligible(&q).then_some(q);
     }
+    pub(crate) fn pending(&self) -> bool {
+        self.last.is_some() && self.packed.is_none()
+    }
+    /// Only contention is retryable. Neither the ticket nor the readback has
+    /// been consumed yet, so the next scheduled trim can make another attempt.
     pub(crate) fn idle(&mut self, g: &crate::gfx::Gfx) {
-        if self.packed.is_some() {
-            return;
-        }
+        if self.packed.is_some() { return; }
         let Some(q) = &self.last else { return };
+        let Ok(_slot) = PACKING.try_lock() else { return };
         let bytes = q.ops.capacity() * std::mem::size_of::<Op>()
             + q.ops.len() * 4 * std::mem::size_of::<(f32, Ink, f32)>();
-        self.packed = PACKING.try_lock().ok().and_then(|_slot| {
-            if USED.load(Relaxed) + bytes + 1024 > PROCESS_LIMIT {
-                return None;
-            }
-            Packed::pack(g.idle_reply(q)?, bytes)
-        });
+        if USED.load(Relaxed) + bytes + 1024 <= PROCESS_LIMIT {
+            self.packed = g.idle_reply(q).and_then(|f| Packed::pack(f, bytes));
+        }
         if self.packed.is_none() {
             self.last = None;
         }
@@ -197,7 +198,14 @@ mod tests {
         let req = panel(21);
         let original = paint(&g, &req);
         cache.remember(req);
+        // Another STA is compressing. Do not block or consume the last ticket.
+        {
+            let _slot = PACKING.lock().unwrap();
+            cache.idle(&g);
+            assert!(cache.pending());
+        }
         cache.idle(&g);
+        assert!(!cache.pending());
         g.release_idle_canvases();
         let replay = cache.recall(&panel(77)).unwrap();
         assert_eq!((replay.ticket, replay.w, replay.h), (77, 192, 192));
@@ -224,6 +232,6 @@ mod tests {
         cache.remember(q);
         paint(&g, &panel(89));
         cache.idle(&g);
-        assert!(cache.recall(&panel(88)).is_none());
+        assert!(cache.last.is_none() && cache.recall(&panel(88)).is_none());
     }
 }

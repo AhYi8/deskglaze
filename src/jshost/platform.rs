@@ -93,6 +93,9 @@ pub(super) struct State {
     next: u32,
 }
 impl State {
+    pub(super) fn has_activity(&self) -> bool {
+        !self.streams.is_empty() || self.sound.count() != 0
+    }
     pub fn new(id: &str, gen: u32, door: Door, quiet: bool) -> Self {
         Self {
             route: Route(id.into(), gen, door),

@@ -414,11 +414,21 @@ fn read_reply(line: &[u8], r: &mut impl Read) -> Option<crate::raster::Frame> {
         }
         return Some(crate::raster::Frame { ticket, w, h, pixels });
     }
-    // The first row is always literal. Expanding backwards keeps unread rows
-    // intact and requires only the final, already bounded, pixel allocation.
-    let mut pixels = vec![0; len];
-    r.read_exact(&mut pixels[..literals * stride]).ok()?;
-    for y in (1..height).rev() {
+    // Read all literals in one transfer. Append the tail from that intact
+    // prefix, so repeated rows never need a preliminary zero fill or another
+    // allocation. Only the overlapping prefix must then expand backwards.
+    let prefix = literals;
+    let mut pixels = Vec::with_capacity(len);
+    pixels.resize(prefix * stride, 0);
+    r.read_exact(&mut pixels).ok()?;
+    literals -= (0..prefix).filter(|&y| repeated(mask, y)).count();
+    let mut end = literals * stride;
+    for y in prefix..height {
+        if !repeated(mask, y) { end += stride; }
+        pixels.extend_from_within(end - stride..end);
+    }
+    debug_assert_eq!(end, prefix * stride);
+    for y in (1..prefix).rev() {
         let src = (literals - 1) * stride;
         if src == y * stride { break; }
         pixels.copy_within(src..src + stride, y * stride);

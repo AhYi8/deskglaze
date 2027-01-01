@@ -700,6 +700,7 @@ struct Shared {
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
     says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
     peer_layers: PeerMap, peers_dirty: DirtyPeers, want_peers: bool,
+    interactive: bool,
     bridge: bool, peer_depth: u8, sent: usize,
     motion: Option<(f32, f32)>,
     renderer: Option<crate::layer::Renderer>,
@@ -1245,6 +1246,8 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(out)
     })?)?;
     let q = s.clone();
+    o.set("interactive", Function::new(c.clone(), move || q.borrow_mut().interactive = true)?)?;
+    let q = s.clone();
     o.set("wantPeers", Function::new(c.clone(), move |on: bool| { q.borrow_mut().want_peers = on; })?)?;
     let q = s.clone();
     o.set("send", Function::new(c.clone(), move |c: Ctx<'js>, to: String, v: String| -> rquickjs::Result<()> {
@@ -1770,6 +1773,57 @@ impl Host {
         for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } }
         true
     }
+    // 只对没有计时器、图层、未完成任务的纯脚本宿主安排一次深空闲清理。
+    // 有直连图层的脚本也不会因长时间静止而换出热路径。
+    fn can_park(&self) -> bool {
+        self.direct.is_none() && !self.list.is_empty() && self.peers_at.is_none()
+            && self.list.iter().all(|p| {
+                let s = p.s.borrow();
+                !s.interactive && s.perms.is_empty() && !p.again && s.timers.is_empty()
+                    && s.save_at.is_none() && s.busy == 0 && s.jobs.is_empty()
+                    && s.renderer.is_none() && s.direct.is_none() && s.web.is_none()
+                    && !s.platform.as_ref().is_some_and(|p| p.has_activity())
+            })
+    }
+    fn park(&mut self, rx: &Receiver<Msg>, out_buf: &mut String) -> bool {
+        let m = match rx.recv_timeout(Duration::from_secs(45)) {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {
+                // 管道仍然监听。先归还脚本循环引用、一次性大消息和空闲堆页，再让系统回收冷页。
+                match rx.try_recv() {
+                    Ok(m) => {
+                        if !self.drain(rx, m) { return false; }
+                        self.settle();
+                        return true;
+                    }
+                    Err(TryRecvError::Disconnected) => return false,
+                    Err(TryRecvError::Empty) => {}
+                }
+                out_buf.clear();
+                out_buf.shrink_to(4096);
+                self.out.shrink_to(8);
+                for p in &self.list { p.rt.run_gc(); }
+                match rx.try_recv() {
+                    Ok(m) => m,
+                    Err(TryRecvError::Disconnected) => return false,
+                    Err(TryRecvError::Empty) => {
+                        use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+                        unsafe {
+                            if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); }
+                            let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+                        }
+                        // 不轮询，直到真正有工作才唤醒。
+                        let Ok(m) = rx.recv() else { return false };
+                        m
+                    }
+                }
+            }
+        };
+        if !self.drain(rx, m) { return false; }
+        self.settle();
+        true
+    }
     /// 等一件事并处理，连着来的一起处理；false 是该退出了
     fn step(&mut self, rx: &Receiver<Msg>, most: Duration) -> bool {
         match rx.try_recv() {
@@ -1849,7 +1903,9 @@ fn run_host() {
             let mut o = std::io::stdout().lock();
             if o.write_all(out_buf.as_bytes()).and_then(|_| o.flush()).is_err() { return; }
         }
-        if !h.step(&rx, Duration::from_secs(3600)) { return; }
+        if h.can_park() {
+            if !h.park(&rx, &mut out_buf) { return; }
+        } else if !h.step(&rx, Duration::from_secs(3600)) { return; }
     }
 }
 
@@ -1889,6 +1945,23 @@ mod tests {
             while self.h.out.is_empty() && t.elapsed() < Duration::from_secs(20) { self.h.step(&self.rx, Duration::from_millis(200)); }
             self.out()
         }
+    }
+
+    #[test]
+    fn only_quiet_scripts_without_timers_or_layers_can_park() {
+        let mut t = T::new("host-park");
+        assert!(!t.h.can_park());
+        t.load("static", "desk.sub('ready')", "");
+        assert!(t.h.can_park());
+        t.load("interactive", "desk.on('act',()=>desk.sub('ok'))", "");
+        assert!(!t.h.can_park());
+        t.h.unload("interactive");
+        assert!(t.h.can_park());
+        t.load("dynamic", "desk.sub('layer')", "\"layer\"");
+        assert!(!t.h.can_park());
+        t.h.unload("dynamic");
+        t.load("timer", "setTimeout(()=>desk.sub('later'), 60000)", "");
+        assert!(t.h.due().is_some() && !t.h.can_park());
     }
 
     #[test]

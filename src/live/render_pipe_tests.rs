@@ -74,6 +74,9 @@ fn shared_frames_preserve_mixed_pixels_and_legacy_boundaries() {
         (Frame { ticket: u64::MAX, w: 1, h: 4096, pixels: vec![7; 16384] }, true, true),
         // More than 64 KiB of literal rows exercises the in-place decode.
         (Frame { ticket: 7, w: 512, h: 100, pixels: (0..100).flat_map(|y| [y / 2; 2048]).collect() }, true, true),
+        // Prefix ends once mid-run and once before an entirely repeated tail.
+        (Frame { ticket: 8, w: 513, h: 131, pixels: (0..131).flat_map(|y| [y / 3; 2052]).collect() }, true, true),
+        (Frame { ticket: 9, w: 513, h: 131, pixels: (0..131).flat_map(|y| [y.min(41); 2052]).collect() }, true, true),
         (Frame { ticket: 6, w: 1, h: 1, pixels: vec![0; 4] }, true, false),
     ] {
         let start = stream.len();

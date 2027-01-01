@@ -3,6 +3,12 @@
 const { parse, stringify } = JSON, S = String;
 const i = parse(info), on = new Map(), timers = new Map(), calls = new Map();
 let seq = 0;
+// Ignore built-in handlers installed by extend. Once a plugin registers a
+// callback keep the process warm, even if it later changes subscriptions.
+let trackCallbacks = false;
+function interactive() {
+  if (trackCallbacks) { n.interactive(); trackCallbacks = false; }
+}
 const data = Object.create(null);
 try { Object.assign(data, parse(n.saved)); } catch {}
 const has = k => Object.prototype.hasOwnProperty.call(data, k);
@@ -91,7 +97,7 @@ let tree, overlay, actions, elements;
 const pages=new Map();
 function renderPanel() {
   actions=new Map(); elements=new Map();
-  const action=fn=>{const k="@ui/"+actions.size;actions.set(k,fn);return k;};
+  const action=fn=>{interactive();const k="@ui/"+actions.size;actions.set(k,fn);return k;};
   const visit=(node,depth=0)=>{
     if(depth>12) throw RangeError("UI depth");
     if(Array.isArray(node))return node.flatMap(x=>visit(x,depth+1));
@@ -210,12 +216,14 @@ const desk = {
   events: {emit:(name,data)=>sendBus("event","*",name,data), on:(name,fn)=>desk.on("bus:"+name,fn)},
   plugins: { call:invoke, expose(name,allow,fn,version=1) {
     if(!Array.isArray(allow) || typeof fn!=="function") throw TypeError("service requires caller ids and function");
+    interactive();
     const entry={allow:[...allow],fn,version}; services.set(name,entry); return ()=>services.get(name)===entry&&services.delete(name);
   }},
   id: i.id, instance: i.id.split('~')[1] ?? '',
   commands: {
     register(id,opts,fn) {
       if (!/^[a-zA-Z0-9._-]{1,48}$/.test(id) || typeof fn!=='function' || commands.size>=32) throw new TypeError('command');
+      interactive();
       commands.set(id,fn); extra.commands[id]=S(opts.title??id); publish();
       return () => {commands.delete(id); delete extra.commands[id]; publish();};
     }
@@ -236,6 +244,7 @@ const desk = {
   set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
+    interactive();
     if (name === 'peers') n.wantPeers(true);
     if (!on.has(name)) on.set(name, []);
     on.get(name).push(fn);
@@ -315,6 +324,7 @@ if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,r
   specHandler=fn;
   desk.on('spectrum.detail',fn);
 }});
+trackCallbacks = true;
 return {
   event(name, json, pre, scaled) {
     if (name === 'spectrum.detail') {

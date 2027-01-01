@@ -594,6 +594,12 @@ fn wait_ms(now: Instant, deadlines: [Option<Instant>; 3], more: bool, painting: 
     ms.clamp(1, timeout as u128) as u32
 }
 
+// A failed image lookup rotates the request to the back. Count only the
+// prefix through the newest arrival, so retries alone cannot busy-loop.
+fn pending_after_batch(previous: usize, queued: usize, arrived: bool) -> usize {
+    (if arrived { queued } else { previous }).saturating_sub(3)
+}
+
 fn frame_rate(game_first: bool, hz: u32) -> u32 {
     if game_first { 20 } else { hz.clamp(60, 240) }
 }
@@ -701,12 +707,14 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     let mut surface = None;
     let mut replay = crate::live::render::PanelReplay::default();
     let mut canvases = std::collections::VecDeque::new();
+    let mut fresh = 0;
     let mut more = false;
     let mut next = Instant::now();
     let mut tick = next;
     let mut trim = Some(next + TRIM_AFTER);
     let mut last_work = next;
     let mut last_canvas: Option<Instant> = None;
+    let mut pack_at = None;
     let handles = [HANDLE(mail.event as _)];
     loop {
         // 窗口回调重入时只入队，回到循环再处理。
@@ -736,6 +744,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if pending.patches.len() >= PATCHES { mail.space.notify_all(); }
         if pending.layout.is_some() || !pending.patches.is_empty() || scene.g.lost.get() {
             replay = Default::default();
+            pack_at = None;
         }
         if let Some(layout) = pending.layout.take() {
             scene.layout(layout, ctl);
@@ -758,6 +767,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 scene.wall(ctl);
             }
         }
+        let before = canvases.len();
         for q in pending.canvases.drain(..) {
             if canvases.len() < 16 {
                 canvases.push_back(q);
@@ -779,7 +789,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             scene.layer_tick();
             tick = now + Duration::from_millis(LOOK as u64);
         }
-        if scene.g.lost.get() {
+        let lost = scene.g.lost.get();
+        if lost {
             scene.g.revive(scene.cfg.render)?;
             scene.icons.clear();
             scene.cover_bmp = None;
@@ -803,7 +814,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 next = next.max(resume);
             }
         }
-        let untried = canvases.len() > 3;
+        fresh = pending_after_batch(fresh, canvases.len(), uploaded || lost || canvases.len() > before);
         for _ in 0..canvases.len().min(3) {
             let q = canvases.pop_front().unwrap();
             if let Some(frame) = replay.recall(&q) {
@@ -815,22 +826,34 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             }
         }
         let now = Instant::now();
-        if painting { last_canvas = Some(now); }
+        if painting {
+            last_canvas = Some(now);
+            // Leave a second before retirement for a contention retry, even
+            // when the trim timer starts on this very frame.
+            pack_at = replay.pending().then_some(now + TRIM_AFTER - Duration::from_secs(1));
+        }
         if worked {
             last_work = now;
             trim.get_or_insert(now + TRIM_AFTER);
         }
-        if trim.is_some_and(|t| now >= t) {
-            if canvases.is_empty() && last_canvas.is_some_and(|t| now.saturating_duration_since(t) >= TRIM_AFTER) {
+        let trimming = trim.is_some_and(|t| now >= t);
+        let retiring = trimming && canvases.is_empty()
+            && last_canvas.is_some_and(|t| now.saturating_duration_since(t) >= TRIM_AFTER);
+        // 首次 trim 往往比最后一张面板满 5 秒略早。到期时先试一次，
+        // 若别的 STA 正在压缩，只在原定回收时再试，不推迟纹理回收。
+        if retiring || pack_at.is_some_and(|t| now >= t) {
+            pack_at = None;
+            let busy = DRAWN.lock().unwrap().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
+            if !busy && scene.layers.is_empty() && !worked {
+                replay.idle(&scene.g);
+            }
+            if retiring {
+                if replay.pending() { replay = Default::default(); }
                 surface = None;
-                let busy = DRAWN.lock().unwrap().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
-                if !busy && scene.layers.is_empty() && !worked {
-                    replay.idle(&scene.g);
-                } else {
-                    replay = Default::default();
-                }
                 last_canvas = None;
             }
+        }
+        if trimming {
             let idle = !worked && scene.layers.is_empty() && last_canvas.is_none();
             if idle {
                 scene.icons.clear();
@@ -857,19 +880,22 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if update_windows(&scene.layers, &mut windows) {
             scene.bridge.notice(Notice::Windows(windows.clone()));
         }
-        if !crate::QUEUE.with(|q| q.borrow().is_empty()) {
+        // A single event can cover all six active panel requests. Re-enter
+        // the window pump before the next batch without waiting for a second
+        // signal. Image retries retain their existing notification/watchdog.
+        if fresh > 0 || !crate::QUEUE.with(|q| q.borrow().is_empty()) {
             continue;
         }
         let check = next_tick(&scene.layers, tick, |l| scene.layer_open(l));
         let wait = wait_ms(
             Instant::now(),
-            [check, scene.layer_due.then_some(next), trim],
+            [check, scene.layer_due.then_some(next), trim.into_iter().chain(pack_at).min()],
             more,
-            untried || scene.g.lost.get(),
+            scene.g.lost.get(),
         );
         // 等图片时由 NOTE_ICON 立即唤醒。仅在通知意外丢失时主动取一次队列，
         // 不把普通空闲或等待下一帧的窗口变成轮询。
-        let waiting = !canvases.is_empty() && !untried && !scene.g.lost.get();
+        let waiting = !canvases.is_empty() && !scene.g.lost.get();
         let wait = if waiting { wait.min(64) } else { wait };
         let result = MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if waiting && result == WAIT_TIMEOUT { more = true; }
@@ -1053,5 +1079,11 @@ mod tests {
         assert_eq!(wait_ms(now, [Some(tick), Some(next), Some(trim)], false, false), 8);
         assert_eq!(wait_ms(now, [None; 3], false, true), 6);
         assert_eq!(wait_ms(now, [None; 3], true, false), 1);
+        let left = pending_after_batch(0, 6, true);
+        assert_eq!(left, 3);
+        assert_eq!(pending_after_batch(left, 6, false), 0); // all six waiting for images
+        assert_eq!(pending_after_batch(0, 6, false), 0);
+        assert_eq!(pending_after_batch(0, 5, true), 2); // upload wakes the entire queue
+        assert_eq!(pending_after_batch(0, 7, true), 4); // one more request behind them
     }
 }

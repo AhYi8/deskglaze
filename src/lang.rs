@@ -4,7 +4,7 @@
 //! 加一种语言：放一个 ini，在 LANGS 末尾追加一行，并在 system_code 里匹配系统语言。
 use std::fmt::Display;
 use std::sync::atomic::{AtomicPtr, Ordering::*};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// (代码, 本地名称, 内容)。顺序写入了配置，不要重排。前两项也是源语言和回退语言。
 const LANGS: &[(&str, &str, &str)] = &[
@@ -45,7 +45,15 @@ fn system_code(id: u16) -> &'static str {
     }
 }
 
-struct Table { at: usize, own: &'static str, v: Vec<(&'static str, &'static str)> }
+type Entry = (&'static str, &'static str);
+struct Table { at: usize, own: &'static str, index: OnceLock<Box<[Entry]>> }
+impl Table {
+    // 插件宿主通常只问语言代码。第一次真正查词时才读取内置词条并为该版本建索引。
+    fn lookup(&self, k: &'static str) -> &'static str {
+        let v = self.index.get_or_init(|| build(self.at, self.own));
+        v.binary_search_by(|x| x.0.cmp(k)).map_or(k, |i| v[i].1)
+    }
+}
 static CUR: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
 /// 建过的表，来回切换语言时接着用
 static MADE: Mutex<Vec<&'static Table>> = Mutex::new(Vec::new());
@@ -54,7 +62,7 @@ fn lines(s: &str) -> impl Iterator<Item = (&str, &str)> {
     s.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v))
 }
 
-fn build(at: usize, own: &'static str) -> Table {
+fn build(at: usize, own: &'static str) -> Box<[Entry]> {
     let mut v: Vec<_> = lines(LANGS[0].2).collect();
     v.sort_unstable();
     let mut lay = |s: &'static str| for (k, t) in lines(s) { if let Ok(i) = v.binary_search_by(|x| x.0.cmp(k)) { if !t.is_empty() { v[i].1 = t; } } };
@@ -63,7 +71,7 @@ fn build(at: usize, own: &'static str) -> Table {
         if at > 1 { lay(LANGS[at].2); }
     }
     if !own.is_empty() { lay(own); }
-    Table { at, own, v }
+    v.into_boxed_slice()
 }
 
 /// 表一旦启用就不释放：界面各处拿着其中的文字。同一种语言、同样的内容只建一份；
@@ -71,7 +79,8 @@ fn build(at: usize, own: &'static str) -> Table {
 fn table(at: usize, own: String) -> &'static Table {
     let mut v = MADE.lock().unwrap();
     if let Some(t) = v.iter().find(|t| t.at == at && t.own == own) { return t; }
-    let t: &'static Table = Box::leak(Box::new(build(at, if own.is_empty() { "" } else { String::leak(own) })));
+    let own: &'static str = if own.is_empty() { "" } else { String::leak(own) };
+    let t: &'static Table = Box::leak(Box::new(Table { at, own, index: OnceLock::new() }));
     v.push(t);
     t
 }
@@ -79,7 +88,7 @@ fn put(at: usize, own: String) { CUR.store(table(at, own) as *const Table as *mu
 fn cur() -> Option<&'static Table> { unsafe { CUR.load(Acquire).as_ref() } }
 
 // 当前语言的本地翻译始终优先，关掉插件后恢复原表，不改写用户文件。
-static LOCAL: Mutex<String> = Mutex::new(String::new());
+static LOCAL: Mutex<&'static str> = Mutex::new("");
 pub fn terms(mut text: String) {
     let local = LOCAL.lock().unwrap();
     if !text.is_empty() { text.push('\n'); }
@@ -97,8 +106,10 @@ pub fn set(pick: u8) {
         }
     };
     let local = std::fs::read_to_string(crate::config::dir().join("lang").join(format!("{}.ini", LANGS[at].0))).unwrap_or_default();
-    *LOCAL.lock().unwrap() = local.clone();
-    put(at, local);
+    let t = table(at, local);
+    let mut base = LOCAL.lock().unwrap();
+    *base = t.own;
+    CUR.store(t as *const Table as *mut Table, Release);
 }
 
 fn at() -> usize { cur().map_or(0, |t| t.at) }
@@ -116,7 +127,7 @@ pub fn plugin_languages(code: &str) -> impl Iterator<Item = &str> {
 /// 标识 → 文字；不是标识的（如 Windows 11 这样的名称）原样返回
 pub fn tr(k: &'static str) -> &'static str {
     let t = cur().unwrap_or_else(|| { put(0, String::new()); cur().unwrap() });
-    t.v.binary_search_by(|x| x.0.cmp(k)).map_or(k, |i| t.v[i].1)
+    t.lookup(k)
 }
 
 pub fn fill(s: &str, a: &[&dyn Display]) -> String {
@@ -181,7 +192,7 @@ mod tests {
         for (i, &(_, name, _)) in LANGS.iter().enumerate() {
             assert_eq!(OPTIONS[i + 1], name);
             let t = build(i, "");
-            assert!(t.v.iter().any(|&(k, v)| k == "set.mode.auto" && !v.is_empty()));
+            assert!(t.iter().any(|&(k, v)| k == "set.mode.auto" && !v.is_empty()));
         }
     }
 
@@ -259,7 +270,26 @@ mod tests {
     #[test]
     fn fallback() {
         let t = build(1, "tab.bar=Panel\nnope=x\ntab.system=\n");
-        let g = |k: &str| t.v.iter().find(|x| x.0 == k).map(|x| x.1);
+        let g = |k: &str| t.iter().find(|x| x.0 == k).map(|x| x.1);
         assert_eq!((g("tab.bar"), g("tab.system"), g("nope")), (Some("Panel"), Some("System"), None));
+    }
+
+    #[test]
+    fn index_is_lazy_and_shared_across_concurrent_lookups() {
+        let t = table(1, "tab.bar=Plugin\ntab.bar=Local\ntab.system=\n".into());
+        assert_eq!(LANGS[t.at].0, "en");
+        assert!(t.index.get().is_none());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    assert_eq!(t.lookup("tab.bar"), "Local");
+                    assert_eq!(t.lookup("tab.system"), "System");
+                    assert_eq!(t.lookup("Windows 11"), "Windows 11");
+                });
+            }
+        });
+        let same = table(1, t.own.into());
+        assert!(std::ptr::eq(t.index.get().unwrap(), same.index.get().unwrap()));
+        assert_eq!(table(1, String::new()).lookup("tab.bar"), "Top bar");
     }
 }
