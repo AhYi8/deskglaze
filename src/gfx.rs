@@ -681,6 +681,16 @@ impl Gfx {
         let br = self.linear_brush_pts(Vector2 { X: 0.0, Y: 0.0 }, Vector2 { X: 1.0, Y: 0.0 }, stops)?;
         Some((br, ux, uy))
     }
+    pub(crate) fn lin_brush_span(&self, x0: f32, y0: f32, x1: f32, y1: f32, stops: &[(f32, C)]) -> Option<ID2D1LinearGradientBrush> {
+        self.linear_brush_pts(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, stops)
+    }
+    pub(crate) fn fill_with_lin_brush(&self, r: R, rad: f32, br: &ID2D1LinearGradientBrush) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        unsafe {
+            if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), br); }
+            else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, br); }
+        }
+    }
     pub(crate) fn fill_grad_brush(&self, r: R, rad: f32, br: &ID2D1LinearGradientBrush, ux: f32, uy: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);

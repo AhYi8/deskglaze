@@ -2597,6 +2597,7 @@ impl App {
             self.glide.part.set(None);
         }
         self.pops_frame();
+        let mut dock_moved = false;
         for i in std::iter::once(None).chain((0..self.rest.len()).map(Some)) {
             let run_bar = match i {
                 Some(i) => {
@@ -2625,7 +2626,7 @@ impl App {
             if !d.due(&self.cfg) { continue; }
             // 图标原地晃动不算换位置，不用重新告诉插件
             let only_sway = !d.dirty && !d.gliding(&self.cfg);
-            if !only_sway { self.layer_changed(false); }
+            if !only_sway { self.layer_changed(false); dock_moved = true; }
             self.at_view(i, |a| {
                 a.dock.only_sway = only_sway;
                 let was = a.dock.hidden();
@@ -2636,6 +2637,7 @@ impl App {
                 if flipped && a.cfg.bar_max == 2 { a.over_one(); }
             });
         }
+        if dock_moved { self.layer_dock_sync(); }
         if self.prefs_motion.is_some() { self.prefs_tick(); }
     }
     /// 日历：默认自动同步，打开日历面板时也会刷新

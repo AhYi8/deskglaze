@@ -33,6 +33,16 @@ const REST: u64 = 30;
 const LOOK: u32 = 120;
 const VERIFY: u32 = 1500;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DockSig {
+    risen: bool,
+    area: [i32; 4],
+    plate: Option<([i32; 4], i32)>,
+    items: usize,
+    first_x: i32,
+    last_x: i32,
+}
+
 #[derive(Default)]
 pub(crate) struct LayoutWatch {
     enabled: bool,
@@ -40,6 +50,9 @@ pub(crate) struct LayoutWatch {
     windows: bool,
     sampled: Option<Instant>,
     bounds: Vec<(usize, isize, RECT)>,
+    dock_sig: Vec<DockSig>,
+    dock_pushed: Option<Instant>,
+    cached_wins: Vec<String>,
 }
 impl LayoutWatch {
     /// 已经安排的快照不延后，否则持续拖动时会一直等到松手。
@@ -516,20 +529,105 @@ impl App {
         // 老插件收到的和以前一样；要名字的另写一份
         let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
         let wins = if layout { self.space_wins() } else { String::new() };
+        if !layout {
+            self.layer_watch.cached_wins.clear();
+        } else {
+            self.layer_watch.cached_wins.clear();
+            self.layer_watch.cached_wins.push(wins.clone());
+        }
         // 要看所有屏的插件：主位在前，其余从左到右
         let mut areas = vec![];
         if parts || names {
             let head = |a: &App| format!("\"id\":\"{}\",\"home\":{},\"left\":{},\"top\":{}", crate::view::tag(&a.id), !a.away(), a.screen.left, a.screen.top);
             areas.push(Area { head: head(self), now: [now[1].clone(), now[2].clone()], wins: wins.clone() });
             for i in 0..self.rest.len() {
+                let (area, rest_wins) = self.at_view(Some(i), |a| {
+                    let rw = if layout { a.space_wins() } else { String::new() };
+                    let ar = Area {
+                        head: head(a), now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
+                        wins: rw.clone(),
+                    };
+                    (ar, rw)
+                });
+                if layout { self.layer_watch.cached_wins.push(rest_wins); }
+                areas.push(area);
+            }
+        }
+        self.layer_watch.dock_sig.clear();
+        self.record_dock_sig();
+        self.layer_watch.dock_pushed = Some(at);
+        self.plugins.space(&now, &wins, &areas);
+        if self.layers.iter().any(|l| l.pick.is_some_and(|t| t.elapsed().as_secs() >= PICKED)) { self.layer_unpick(); }
+    }
+    fn dock_sig_of(&self) -> DockSig {
+        let a = self.dock_area();
+        let q = |v: f32| (v * 100.0).round() as i32;
+        let plate = self.dock.painted_plate.map(|(r, rad)| ([q(r.x), q(r.y), q(r.w), q(r.h)], q(rad)));
+        let (items, first_x, last_x) = self.dock.rect_span();
+        DockSig {
+            risen: self.dock.risen(),
+            area: [a.left, a.top, a.right, a.bottom],
+            plate,
+            items,
+            first_x,
+            last_x,
+        }
+    }
+    fn record_dock_sig(&mut self) {
+        let mut sigs = std::mem::take(&mut self.layer_watch.dock_sig);
+        sigs.clear();
+        sigs.push(self.dock_sig_of());
+        for i in 0..self.rest.len() {
+            sigs.push(self.at_view(Some(i), |a| a.dock_sig_of()));
+        }
+        self.layer_watch.dock_sig = sigs;
+    }
+    /// Dock 悬停放大或滑出时立刻同步位置给图层插件，避免卡在 LOOK(120ms) 的 8Hz 刷新间隔上。
+    /// 复用缓存的窗口边界，不触发 publish_displays / HWND 遍历 / 遮挡采样。
+    pub(crate) fn layer_dock_sync(&mut self) {
+        if self.away() || !self.layer_watch.enabled { return; }
+        let ([basic, parts, names], layout) = self.plugins.layer_needs();
+        if !basic && !parts && !names { return; }
+        let mut sigs = Vec::with_capacity(1 + self.rest.len());
+        sigs.push(self.dock_sig_of());
+        for i in 0..self.rest.len() {
+            sigs.push(self.at_view(Some(i), |a| a.dock_sig_of()));
+        }
+        if sigs == self.layer_watch.dock_sig { return; }
+        let now_at = Instant::now();
+        let min_gap = Duration::from_millis((1000 / self.hz.clamp(60, 120) as u64).saturating_sub(2));
+        if let Some(prev) = self.layer_watch.dock_pushed {
+            let elapsed = now_at.saturating_duration_since(prev);
+            if elapsed < min_gap {
+                // 保留最后停稳帧的补发，不因节流丢掉最终宽度
+                let rem = (min_gap - elapsed).as_millis().max(4) as u32;
+                self.layer_watch.pending = true;
+                self.timer(T_LAYER, rem);
+                return;
+            }
+        }
+        let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
+        let wins = if layout {
+            if let Some(w) = self.layer_watch.cached_wins.first() { w.clone() } else { self.space_wins() }
+        } else {
+            String::new()
+        };
+        let mut areas = vec![];
+        if parts || names {
+            let head = |a: &App| format!("\"id\":\"{}\",\"home\":{},\"left\":{},\"top\":{}", crate::view::tag(&a.id), !a.away(), a.screen.left, a.screen.top);
+            areas.push(Area { head: head(self), now: [now[1].clone(), now[2].clone()], wins: wins.clone() });
+            for i in 0..self.rest.len() {
+                let cached = if layout { self.layer_watch.cached_wins.get(i + 1).cloned() } else { None };
                 areas.push(self.at_view(Some(i), |a| Area {
-                    head: head(a), now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
-                    wins: if layout { a.space_wins() } else { String::new() },
+                    head: head(a),
+                    now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
+                    wins: if layout { cached.unwrap_or_else(|| a.space_wins()) } else { String::new() },
                 }));
             }
         }
+        self.layer_watch.dock_sig = sigs;
+        self.layer_watch.dock_pushed = Some(now_at);
         self.plugins.space(&now, &wins, &areas);
-        if self.layers.iter().any(|l| l.pick.is_some_and(|t| t.elapsed().as_secs() >= PICKED)) { self.layer_unpick(); }
     }
     pub(crate) fn layer_clean(&mut self) {
         let born = std::mem::take(&mut self.plugins.born);
@@ -613,45 +711,65 @@ impl App {
     }
     /// 周围的布局。看不见的不写：全屏、自动隐藏收起了的。more：0 只有大块，1 加上每一块的位置，2 再加上名字
     fn space(&self, more: u8) -> String {
-        let part = |key: &str, kind: &str, name: &str, at: String| {
-            let name = if more > 1 && !name.is_empty() { format!(",\"name\":{}", crate::live::quote(&name.chars().take(80).collect::<String>())) } else { String::new() };
-            format!("{{\"id\":{},\"kind\":\"{kind}\",{at}{name}}}", crate::dock::tag_of(key))
+        use std::fmt::Write as _;
+        let write_part = |o: &mut String, key: &str, kind: &str, name: &str, px: f32, py: f32, pw: f32, ph: f32| {
+            let _ = write!(o, "{{\"id\":{},\"kind\":\"{kind}\",\"x\":{px:.0},\"y\":{py:.0},\"w\":{pw:.0},\"h\":{ph:.0}", crate::dock::tag_of(key));
+            if more > 1 && !name.is_empty() {
+                let name_cut: String = name.chars().take(80).collect();
+                let _ = write!(o, ",\"name\":{}", crate::live::quote(&name_cut));
+            }
+            o.push('}');
         };
         let (s, q, c) = (self.scale, self.screen, &self.cfg);
         let (sw, sh) = ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s);
-        let mut o = format!("\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"hz\":{},\"full\":{},\"saver\":{},\"idle\":{}", self.hz, self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
+        let mut o = String::with_capacity(if more > 0 { 1024 } else { 256 });
+        let _ = write!(o, "\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"hz\":{},\"full\":{},\"saver\":{},\"idle\":{}", self.hz, self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
         if self.full { return o; }
         if c.bar_on() && self.bar.hide < 0.02 {
             let a = self.bar_area();
             let y = if c.low() { sh - c.bar_gap - c.bar_h } else { c.bar_gap };
             // 有内容的几段：图标、文字、插件。空着的地方插件可以用
             let used = busy(self.bar.hits.iter().filter(|h| h.1 != crate::bar::Hit::Gap).map(|h| (h.0.x, h.0.x + h.0.w)).collect());
-            let used: Vec<String> = used.iter().map(|(a, b)| format!("{{\"x\":{:.0},\"w\":{:.0}}}", a.floor(), (b - a).ceil())).collect();
-            o += &format!(",\"bar\":{{{},\"low\":{},\"items\":[{}]}}", rect((a.left - q.left) as f32 / s, y, (a.right - a.left) as f32 / s, c.bar_h), c.low(), used.join(","));
-            if more > 0 {
-                o.pop();
-                let x = (a.left - q.left) as f32 / s;
-                let v: Vec<String> = self.bar_parts().into_iter().map(|(k, kind, name, r)| part(&k, kind, name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
-                o += &format!(",\"parts\":[{}]}}", v.join(","));
+            let _ = write!(o, ",\"bar\":{{{},\"low\":{},\"items\":[", rect((a.left - q.left) as f32 / s, y, (a.right - a.left) as f32 / s, c.bar_h), c.low());
+            for (idx, (a0, b0)) in used.iter().enumerate() {
+                if idx > 0 { o.push(','); }
+                let _ = write!(o, "{{\"x\":{:.0},\"w\":{:.0}}}", a0.floor(), (b0 - a0).ceil());
             }
+            o.push(']');
+            if more > 0 {
+                let x = (a.left - q.left) as f32 / s;
+                o.push_str(",\"parts\":[");
+                for (idx, (k, kind, name, r)) in self.bar_parts().into_iter().enumerate() {
+                    if idx > 0 { o.push(','); }
+                    write_part(&mut o, &k, kind, name, x + r.x, y + r.y, r.w, r.h);
+                }
+                o.push(']');
+            }
+            o.push('}');
         }
         if c.dock_on() && self.dock.risen() {
             let a = self.dock_area();
             // 底边的 Dock 用底板真正的上沿：占用的高度里还包含间隙
             let top = if c.dock_pos == 0 { (self.dock.surf.y - q.top) as f32 / s + self.dock.plate.y } else { (a.top - q.top) as f32 / s };
-            o += &format!(",\"dock\":{{{},\"pos\":{}}}", rect((a.left - q.left) as f32 / s, top, (a.right - a.left) as f32 / s, (a.bottom - q.top) as f32 / s - top), c.dock_pos);
+            let _ = write!(o, ",\"dock\":{{{},\"pos\":{}", rect((a.left - q.left) as f32 / s, top, (a.right - a.left) as f32 / s, (a.bottom - q.top) as f32 / s - top), c.dock_pos);
             if more > 0 {
-                o.pop();
                 let (x, y) = ((self.dock.surf.x - q.left) as f32 / s, (self.dock.surf.y - q.top) as f32 / s);
-                o += &dock_plate(x, y, self.dock.painted_plate);
-                let v: Vec<String> = self.dock.spots().into_iter().map(|(it, kind, r)| part(&it.key, kind, &it.name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
-                o += &format!(",\"items\":[{}]}}", v.join(","));
+                if let Some((r, radius)) = self.dock.painted_plate {
+                    let _ = write!(o, ",\"plate\":{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"radius\":{radius:.2}}}", x + r.x, y + r.y, r.w, r.h);
+                }
+                o.push_str(",\"items\":[");
+                for (idx, (it, kind, r)) in self.dock.spots().into_iter().enumerate() {
+                    if idx > 0 { o.push(','); }
+                    write_part(&mut o, &it.key, kind, &it.name, x + r.x, y + r.y, r.w, r.h);
+                }
+                o.push(']');
             }
+            o.push('}');
         }
         // 灵动岛只在主位上
         if let Some(i) = self.island.as_ref().filter(|i| !self.away() && i.visible()) {
             let (w, h) = i.size();
-            o += &format!(",\"island\":{{{},\"open\":{}}}", rect((i.surf.x - q.left) as f32 / s + (i.surf.w as f32 / s - w) / 2., (i.surf.y - q.top) as f32 / s, w, h), i.open || i.flash.is_some());
+            let _ = write!(o, ",\"island\":{{{},\"open\":{}}}", rect((i.surf.x - q.left) as f32 / s + (i.surf.w as f32 / s - w) / 2., (i.surf.y - q.top) as f32 / s, w, h), i.open || i.flash.is_some());
         }
         o
     }

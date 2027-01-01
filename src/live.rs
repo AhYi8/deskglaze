@@ -551,6 +551,7 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
         }),
     })
 }
+#[cfg(test)]
 fn parse_layer_fast(s: &str) -> Option<Msg> { parse_layer_fast_for(s, None) }
 fn parse_layer_for(s: &str, expected_id: &str) -> Option<crate::layer::Put> {
     if let Some(Msg { what: What::Layer(p), .. }) = parse_layer_fast_for(s, Some(expected_id)) {

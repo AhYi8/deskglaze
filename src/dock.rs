@@ -614,6 +614,10 @@ impl Dock {
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
+    pub(crate) fn rect_span(&self) -> (usize, i32, i32) {
+        let q = |v: f32| (v * 100.0).round() as i32;
+        (self.rects.len(), self.rects.first().map_or(0, |r| q(r.x)), self.rects.last().map_or(0, |r| q(r.x + r.w)))
+    }
     fn cursor_pos(&self) -> Option<(f32, f32)> {
         if !live_cursor() || !self.surf.shown.get() { return None; }
         let mut p = POINT::default();
@@ -1162,7 +1166,7 @@ impl App {
         });
         self.dock.carry = carry.filter(|k| !k.drawn());
         let plate = R::new(pl + dl, py, pr + dr - pl - dl, plate_h);
-        self.dock.rects = rects.clone();
+        self.dock.rects = rects;
         self.dock.plate = plate;
         self.dock.edge_hit = Dock::partial(&c);
         self.dock.slide = slide;
@@ -1264,12 +1268,12 @@ impl App {
             t.elapsed().as_secs_f32()
         };
         let sways: Vec<_> = self.dock.items.iter().map(|it| swayed(self.dock.pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, age(&p.2))), c.icon)).collect();
-        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
-            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
-        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung,
+        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, swung, rects,
             #[cfg(feature = "shot")]
             patched,
             .. } = &mut self.dock;
+        let swing = sways.iter().enumerate().filter(|(_, v)| **v != (0.0, 0.0))
+            .map(|(i, v)| out(swing_box(R { x: rects[i].x + off[i] + v.0, y: rects[i].y + v.1, ..rects[i] }))).reduce(both);
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
@@ -1322,9 +1326,11 @@ impl App {
             g.origin.set(None);
             g.no_static_refract.set(false);
             g.lens_active.set(false);
+            let mut scratch = String::new();
             // 刚关掉的：原地缩小、淡出
             for (k, b, r) in gone.iter() {
-                let k = go.at(&format!("gone{k}"), 0.0);
+                scratch.clear(); scratch.push_str("gone"); scratch.push_str(k);
+                let k = go.at(&scratch, 0.0);
                 let r = R { x: r.x + from, y: r.y + slide, ..*r };
                 g.image(b, out(r.inset(r.w * 0.25 * (1.0 - k))), k);
             }
@@ -1354,7 +1360,8 @@ impl App {
                     r.y -= b.height(Instant::now()) * c.icon * c.motion().bounce;
                 }
                 let down = drag.as_ref().is_some_and(|d| !d.on && d.key == it.key);
-                let press = go.lit(&format!("press{}", it.key), down);
+                scratch.clear(); scratch.push_str("press"); scratch.push_str(&it.key);
+                let press = go.lit(&scratch, down);
                 if press > 0.0 { r = r.inset(r.w * c.motion().press * press); }
                 let by = if top == Some(i) { (0.0, 0.0) } else { sways[i] };
                 (r.x, r.y) = (r.x + by.0, r.y + by.1);
@@ -1362,7 +1369,8 @@ impl App {
                 // 新图标长出来
                 if born[i] < 1.0 { r = r.inset(r.w * 0.25 * (1.0 - born[i])); op *= born[i]; }
                 if c.hover_box && !c.magnify {
-                    let k = go.lit(&format!("h{}", it.key), hover == Some(i));
+                    scratch.clear(); scratch.push('h'); scratch.push_str(&it.key);
+                    let k = go.lit(&scratch, hover == Some(i));
                     if k > 0.0 { let h = g.hover(); g.fill(out(r.inset(-3.0)), c.icon * 0.26, C { a: h.a * k, ..h }); }
                 }
                 if let Some((_, q, up)) = held.filter(|h| h.0 == i) { r = q; op *= 1.0 - 0.25 * up; }
@@ -1496,7 +1504,6 @@ impl App {
         let p = self.dock.pt(x, y);
         let was = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         self.dock.mouse = Some(p);
-        self.dock.dirty = true;
         if let Some(d) = &mut self.dock.drag {
             d.pos = p;
             if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 {
@@ -1519,6 +1526,9 @@ impl App {
             }
         }
         let now = self.dock.at(p.0, p.1);
+        if self.cfg.magnify || was != now || (self.cfg.autohide && !self.dock.risen()) {
+            self.dock.dirty = true;
+        }
         if now!=was && self.plugins.watching("dock.itemHovered"){
             if let Some(i)=now{self.plugins.signal("dock.itemHovered",&format!(r#"{{"id":{}}}"#,tag_of(&self.dock.items[i].key)));}
         }

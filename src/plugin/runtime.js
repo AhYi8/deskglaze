@@ -310,10 +310,11 @@ Object.assign(globalThis, {
       ...(extend && {arrayBuffer:async()=>n.bytes(r.body,binary)})};
   }),
 });
-if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes});
+if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,isSpecScaled:()=>preScaled});
+let preScaled=false;
 return {
-  event(name, json) {
-    const d = parse(json);
+  event(name, json, pre, scaled) {
+    const d = pre !== undefined ? pre : parse(json);
     if (name==="response") {
       const q=requests.get(d.seq);
       if(q) {
@@ -330,7 +331,13 @@ return {
     if (name === 'theme') desk.dark = !!d.dark;
     // 一个处理函数出错，其余的照常；超时的中断不会被 catch 拦下
     const back = [];
-    for (const f of on.get(name) ?? []) try { back.push(f(d)); } catch (e) { n.fail(e); }
+    const prevScaled = preScaled;
+    preScaled = !!scaled;
+    try {
+      for (const f of on.get(name) ?? []) try { back.push(f(d)); } catch (e) { n.fail(e); }
+    } finally {
+      preScaled = prevScaled;
+    }
     // 搜索的返回值就是结果，可以是 Promise；什么都没返回算没有结果
     if (name === 'search') Promise.all(back).then(v => n.found(d.n, stringify(v.flatMap(x => x ?? []).slice(0, 6))));
   },

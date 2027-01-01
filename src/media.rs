@@ -510,7 +510,7 @@ fn refresh_list(m: &Manager, full: bool, gen: u64) -> bool {
     for i in 0..v.Size().unwrap_or(0) {
         let Ok(s) = v.GetAt(i) else { continue };
         let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
-        let prev = old.get(i as usize).filter(|o| o.app == app);
+        let prev = old.get(i as usize).filter(|o| o.app == app).or_else(|| old.iter().find(|o| o.app == app));
         let info = s.GetPlaybackInfo().ok();
         let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(Status::Playing);
         let skip = info.as_ref().and_then(|i| i.Controls().ok()).is_some_and(|c| c.IsPreviousEnabled().unwrap_or(false) || c.IsNextEnabled().unwrap_or(false));

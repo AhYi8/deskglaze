@@ -1,7 +1,7 @@
 // Compiled for manifests declaring API 11 and later. Keep state private to this instance.
 (function(api) {
 'use strict';
-const {desk,n,i,call,rpc,on,toBytes}=api;
+const {desk,n,i,call,rpc,on,toBytes,isSpecScaled}=api;
 const api12=i.level>=12;
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
@@ -90,9 +90,11 @@ const onSpecEvent=d=>{
   if(!d||!Array.isArray(d.bands))return;
   const now=Date.now();
   const bl=d.bands.length,bands=d.bands;
-  for(let i=0;i<bl;i++)bands[i]*=0.001;
   const wave=Array.isArray(d.wave)&&d.wave.length?d.wave:[];
-  for(let i=0;i<wave.length;i++)wave[i]*=0.001;
+  if(!isSpecScaled()){
+    for(let i=0;i<bl;i++)bands[i]*=0.001;
+    for(let i=0;i<wave.length;i++)wave[i]*=0.001;
+  }
   const single=specSubs.size===1;
   const deliver=s=>{
     if(bl<s.bands||(!d.silent&&now+2<s.due))return;

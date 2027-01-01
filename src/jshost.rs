@@ -655,6 +655,93 @@ impl Shared {
 type Share = Rc<RefCell<Shared>>;
 fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); s.hash(&mut h); h.finish() }
 
+/// 严格按 `spectrum_message` 的 ASCII JSON 格式扫描并直接构建预乘 0.001 的 QuickJS Object（零中间 Vec 分配）。
+/// 任意不匹配格式返回 None，自动回退到 QuickJS JSON.parse + platform.js 缩放路径。
+fn parse_and_build_spectrum_js<'js>(c: &Ctx<'js>, s: &str) -> Option<Object<'js>> {
+    let mut b = s.as_bytes();
+    fn eat<'a>(b: &mut &'a [u8], pat: &[u8]) -> bool {
+        if b.starts_with(pat) { *b = &b[pat.len()..]; true } else { false }
+    }
+    fn read_u64(b: &mut &[u8]) -> Option<u64> {
+        let mut i = 0;
+        let mut v = 0u64;
+        while i < b.len() && b[i].is_ascii_digit() {
+            v = v.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
+            i += 1;
+        }
+        if i == 0 { return None; }
+        *b = &b[i..];
+        Some(v)
+    }
+    fn read_scaled_js_array<'js>(c: &Ctx<'js>, b: &mut &[u8], limit: usize) -> Option<Array<'js>> {
+        if !eat(b, b"[") { return None; }
+        let arr = Array::new(c.clone()).ok()?;
+        if eat(b, b"]") { return Some(arr); }
+        let mut idx = 0usize;
+        loop {
+            if idx >= limit { return None; }
+            let neg = eat(b, b"-");
+            let mut i = 0;
+            let mut v = 0i64;
+            while i < b.len() && b[i].is_ascii_digit() {
+                v = v.checked_mul(10)?.checked_add((b[i] - b'0') as i64)?;
+                i += 1;
+            }
+            if i == 0 { return None; }
+            *b = &b[i..];
+            if neg { v = -v; }
+            arr.set(idx, v as f64 * 0.001).ok()?;
+            idx += 1;
+            if eat(b, b",") { continue; }
+            if eat(b, b"]") { return Some(arr); }
+            return None;
+        }
+    }
+    fn read_f64(b: &mut &[u8]) -> Option<f64> {
+        let mut i = 0;
+        if i < b.len() && b[i] == b'-' { i += 1; }
+        let start_int = i;
+        while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+        if i == start_int { return None; }
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let start_frac = i;
+            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            if i == start_frac { return None; }
+        }
+        let v = std::str::from_utf8(&b[..i]).ok()?.parse::<f64>().ok()?;
+        *b = &b[i..];
+        Some(v)
+    }
+    if !eat(&mut b, br#"{"seq":"#) { return None; }
+    let seq = read_u64(&mut b)?;
+    if !eat(&mut b, br#","bands":"#) { return None; }
+    let bands = read_scaled_js_array(c, &mut b, 512)?;
+    if !eat(&mut b, br#","wave":"#) { return None; }
+    let wave = read_scaled_js_array(c, &mut b, 512)?;
+    if !eat(&mut b, br#","bass":"#) { return None; }
+    let bass = read_f64(&mut b)?;
+    if !eat(&mut b, br#","mid":"#) { return None; }
+    let mid = read_f64(&mut b)?;
+    if !eat(&mut b, br#","high":"#) { return None; }
+    let high = read_f64(&mut b)?;
+    if !eat(&mut b, br#","peak":"#) { return None; }
+    let peak = read_f64(&mut b)?;
+    if !eat(&mut b, br#","silent":"#) { return None; }
+    let silent = if eat(&mut b, b"true}") { true } else if eat(&mut b, b"false}") { false } else { return None };
+    if !b.is_empty() { return None; }
+    let o = Object::new(c.clone()).ok()?;
+    if seq <= i32::MAX as u64 { o.set("seq", seq as i32).ok()?; } else { o.set("seq", seq as f64).ok()?; }
+    o.set("bands", bands).ok()?;
+    o.set("wave", wave).ok()?;
+    o.set("bass", bass).ok()?;
+    o.set("mid", mid).ok()?;
+    o.set("high", high).ok()?;
+    o.set("peak", peak).ok()?;
+    o.set("silent", silent).ok()?;
+    Some(o)
+}
+
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
 struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, /** 这一轮开始时线程用掉的 CPU 时间 */ cpu: Rc<Cell<u64>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
 
@@ -770,6 +857,15 @@ impl Plug {
             let Some(data)=platform::dropped(&mut self.s.borrow_mut(),data) else {return};
             self.turn(|c,p|p.event.clone().restore(c)?.call((name,data)));
             return;
+        }
+        if name == "spectrum.detail" && self.s.borrow().platform.is_some() && data.starts_with(r#"{"seq":"#) {
+            let mut ran = false;
+            self.turn(|c, p| {
+                let Some(obj) = parse_and_build_spectrum_js(c, data) else { return Ok(()) };
+                ran = true;
+                p.event.clone().restore(c)?.call((name, "", obj, true))
+            });
+            if ran { return; }
         }
         if name == "window" && !self.s.borrow().may("window") { return; }
         // 换了搜索词，结果碰巧一样也要再发一次：主程序靠它知道列表已经是新的
@@ -2450,5 +2546,107 @@ mod tests {
         let new_us = new_t0.elapsed().as_secs_f64() * 1e6 / n as f64;
         println!("JSHOST_ENVELOPE n={n} bytes={} old_qjs_us={old_us:.2} new_serde_us={new_us:.2} speedup={:.2}x extra_qjs_pws_kb={} extra_qjs_priv_kb={} sink=({old_sum},{new_sum})",
             msg.len(), old_us / new_us, (pws1.saturating_sub(pws0)) / 1024, (priv1.saturating_sub(priv0)) / 1024);
+    }
+    #[test]
+    fn spectrum_fast_path_matches_json_parse() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let sample = r#"{"seq":123456,"bands":[0,50,1000],"wave":[-1000,0,500],"bass":0.420,"mid":0.310,"high":0.180,"peak":0.770,"silent":false}"#;
+        let empty_wave = r#"{"seq":42,"bands":[200,0],"wave":[],"bass":0.000,"mid":0.000,"high":0.000,"peak":0.000,"silent":true}"#;
+        ctx.with(|c| {
+            let a = parse_and_build_spectrum_js(&c, sample).unwrap();
+            let b: Object = c.json_parse(sample).unwrap().get().unwrap();
+            assert_eq!(a.get::<_, i32>("seq").unwrap(), b.get::<_, i32>("seq").unwrap());
+            assert_eq!(a.get::<_, bool>("silent").unwrap(), false);
+            let ab: Array = a.get("bands").unwrap();
+            let bb: Array = b.get("bands").unwrap();
+            assert_eq!(ab.len(), bb.len());
+            for i in 0..ab.len() {
+                assert_eq!(ab.get::<f64>(i).unwrap(), bb.get::<f64>(i).unwrap() * 0.001);
+            }
+            let aw: Array = a.get("wave").unwrap();
+            let bw: Array = b.get("wave").unwrap();
+            for i in 0..aw.len() {
+                assert_eq!(aw.get::<f64>(i).unwrap(), bw.get::<f64>(i).unwrap() * 0.001);
+            }
+            assert_eq!(a.get::<_, f64>("bass").unwrap(), 0.42);
+            let e = parse_and_build_spectrum_js(&c, empty_wave).unwrap();
+            assert_eq!(e.get::<_, Array>("wave").unwrap().len(), 0);
+            assert_eq!(e.get::<_, bool>("silent").unwrap(), true);
+            assert!(parse_and_build_spectrum_js(&c, r#"{"bands":[1]}"#).is_none());
+            assert!(parse_and_build_spectrum_js(&c, r#"{"seq":1,"bands":[1],"wave":[],"bass":0,"mid":0,"high":0,"peak":0,"silent":false} trailing"#).is_none());
+        });
+    }
+    #[test]
+    #[ignore = "性能基准：对比 QuickJS GC 阈值与 spectrum.detail JSON.parse vs 原生 JS Object 构建"]
+    fn spectrum_dispatch_bench() {
+        let bands: Vec<String> = (0..256).map(|i| ((i * 17) % 1000).to_string()).collect();
+        let wave: Vec<String> = (0..128).map(|i| (((i * 31) % 2000) as i32 - 1000).to_string()).collect();
+        let msg = format!(
+            r#"{{"seq":1234,"bands":[{}],"wave":[{}],"bass":0.420,"mid":0.310,"high":0.180,"peak":0.770,"silent":false}}"#,
+            bands.join(","), wave.join(",")
+        );
+        let js_src = r#"
+            (function() {
+              const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+              const PAIR = Array.from({ length: 4096 }, (_, q) => B64[(q >> 6) & 63] + B64[q & 63]);
+              const cur = new Float32Array(256);
+              return {
+                parseAndRun(raw) {
+                  const d = JSON.parse(raw);
+                  const b = d.bands, w = d.wave;
+                  for (let i = 0; i < b.length; i++) b[i] *= 0.001;
+                  for (let i = 0; i < w.length; i++) w[i] *= 0.001;
+                  let s = 'bars m 6 66 1500 2 6 50 35 3 6 0.5 g(0,#FF2E97,#38D3F5) ';
+                  for (let i = 0; i < 96; i++) {
+                    const v = b[i] > 1 ? 1 : b[i] < 0 ? 0 : b[i];
+                    cur[i] += (v - cur[i]) * 0.25;
+                    s += PAIR[(cur[i] * 4095 + 0.5) | 0];
+                  }
+                  return s.length;
+                },
+                runObj(d) {
+                  const b = d.bands;
+                  let s = 'bars m 6 66 1500 2 6 50 35 3 6 0.5 g(0,#FF2E97,#38D3F5) ';
+                  for (let i = 0; i < 96; i++) {
+                    const v = b[i] > 1 ? 1 : b[i] < 0 ? 0 : b[i];
+                    cur[i] += (v - cur[i]) * 0.25;
+                    s += PAIR[(cur[i] * 4095 + 0.5) | 0];
+                  }
+                  return s.length;
+                }
+              };
+            })()
+        "#;
+        let run_case = |thresh: Option<usize>, native_obj: bool| -> (f64, usize) {
+            let full = Rc::new(Cell::new(false));
+            let rt = Runtime::new_with_alloc(Capped { used: 0, full }).unwrap();
+            if let Some(t) = thresh { rt.set_gc_threshold(t); }
+            let ctx = Context::full(&rt).unwrap();
+            let n = 3000usize;
+            let mut sink = 0usize;
+            let t0 = Instant::now();
+            ctx.with(|c| {
+                let api: Object = c.eval(js_src).unwrap();
+                let f_parse: Function = api.get("parseAndRun").unwrap();
+                let f_obj: Function = api.get("runObj").unwrap();
+                if native_obj {
+                    for _ in 0..n {
+                        let o = parse_and_build_spectrum_js(&c, &msg).unwrap();
+                        sink += f_obj.call::<_, usize>((o,)).unwrap();
+                    }
+                } else {
+                    for _ in 0..n {
+                        sink += f_parse.call::<_, usize>((msg.as_str(),)).unwrap();
+                    }
+                }
+            });
+            (t0.elapsed().as_secs_f64() * 1e6 / n as f64, sink)
+        };
+        let (gc256, s0) = run_case(None, false);
+        let (gc2m, s1) = run_case(Some(2 << 20), false);
+        let (gc4m, s2) = run_case(Some(4 << 20), false);
+        let (obj2m, s3) = run_case(Some(2 << 20), true);
+        println!("SPEC_BENCH bytes={} default_gc_us={gc256:.2} gc2m_us={gc2m:.2} gc4m_us={gc4m:.2} native_obj_2m_us={obj2m:.2} sinks=({s0},{s1},{s2},{s3})", msg.len());
     }
 }

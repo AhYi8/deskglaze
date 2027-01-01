@@ -502,21 +502,87 @@ pub fn draw_with_cover(
                 let inv_n = if n > 1 { 1.0 / (n - 1) as f32 } else { 0.0 };
                 if *mode == b'm' {
                     let mdh = mh * 0.8;
-                    for (i, &v) in vals.iter().enumerate() {
-                        let px = bx0 + i as f32 * (bw + gp);
-                        let uh = (v * um).max(mh);
-                        let dh = (v * dm).max(mdh);
-                        let rad = bw.min(uh) * *rad_k;
-                        let drad = bw.min(dh) * *rad_k;
-                        let col = if let Some(ref rg) = grad { sample_grad(rg, i as f32 * inv_n) } else { base_c };
-                        let rr = R::new(px, by - uh, bw, uh);
+                    let horiz_deg = grad.as_ref().and_then(|rg| {
+                        let d = rg.deg.rem_euclid(360.0);
+                        if d < 0.01 || d > 359.99 { Some(false) } else if (d - 180.0).abs() < 0.01 { Some(true) } else { None }
+                    });
+                    if n > 1 && (grad.is_none() || horiz_deg.is_some()) {
+                        let (sx, ex) = {
+                            let a = bx0 + bw * 0.5;
+                            let b = bx0 + (n - 1) as f32 * (bw + gp) + bw * 0.5;
+                            if horiz_deg == Some(true) { (b, a) } else { (a, b) }
+                        };
+                        let make_br = |mul: f32| {
+                            let (sc, gr) = resolve_paint(g, p, mul);
+                            let br = gr.as_ref().and_then(|rg| g.lin_brush_span(sx, by, ex, by, &rg.stops[..rg.len]));
+                            (sc, br)
+                        };
+                        let draw_bar = |rr: R, rad: f32, sc: C, br: Option<&windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush>| {
+                            if let Some(b) = br { g.fill_with_lin_brush(rr, rad, b); } else { g.fill(rr, rad, sc); }
+                        };
                         if gs > 0.0 {
-                            for (pad, mul) in [(gs, 0.12), (gs * 0.45, 0.24)] {
-                                g.fill(R::new(rr.x - pad, rr.y - pad, rr.w + pad * 2.0, rr.h + pad * 2.0), rad + pad, C { a: col.a * mul, ..col });
+                            let (sc0, br0) = make_br(0.12);
+                            for (i, &v) in vals.iter().enumerate() {
+                                let px = bx0 + i as f32 * (bw + gp);
+                                let uh = (v * um).max(mh);
+                                let rad = bw.min(uh) * *rad_k;
+                                draw_bar(R::new(px - gs, by - uh - gs, bw + gs * 2.0, uh + gs * 2.0), rad + gs, sc0, br0.as_ref());
+                            }
+                            let pad1 = gs * 0.45;
+                            let (sc1, br1) = make_br(0.24);
+                            for (i, &v) in vals.iter().enumerate() {
+                                let px = bx0 + i as f32 * (bw + gp);
+                                let uh = (v * um).max(mh);
+                                let rad = bw.min(uh) * *rad_k;
+                                draw_bar(R::new(px - pad1, by - uh - pad1, bw + pad1 * 2.0, uh + pad1 * 2.0), rad + pad1, sc1, br1.as_ref());
+                            }
+                            let (scc, brc) = make_br(1.0);
+                            for (i, &v) in vals.iter().enumerate() {
+                                let px = bx0 + i as f32 * (bw + gp);
+                                let uh = (v * um).max(mh);
+                                let rad = bw.min(uh) * *rad_k;
+                                draw_bar(R::new(px, by - uh, bw, uh), rad, scc, brc.as_ref());
+                            }
+                            // 倒影与第二层光晕同为 0.24 透明度，直接复用 br1/sc1，避免重复建刷或切色
+                            for (i, &v) in vals.iter().enumerate() {
+                                let px = bx0 + i as f32 * (bw + gp);
+                                let dh = (v * dm).max(mdh);
+                                let drad = bw.min(dh) * *rad_k;
+                                draw_bar(R::new(px, by + 2.0 * k, bw, dh), drad, sc1, br1.as_ref());
+                            }
+                        } else {
+                            let (scc, brc) = make_br(1.0);
+                            for (i, &v) in vals.iter().enumerate() {
+                                let px = bx0 + i as f32 * (bw + gp);
+                                let uh = (v * um).max(mh);
+                                let rad = bw.min(uh) * *rad_k;
+                                draw_bar(R::new(px, by - uh, bw, uh), rad, scc, brc.as_ref());
+                            }
+                            let (scr, brr) = make_br(0.24);
+                            for (i, &v) in vals.iter().enumerate() {
+                                let px = bx0 + i as f32 * (bw + gp);
+                                let dh = (v * dm).max(mdh);
+                                let drad = bw.min(dh) * *rad_k;
+                                draw_bar(R::new(px, by + 2.0 * k, bw, dh), drad, scr, brr.as_ref());
                             }
                         }
-                        g.fill(rr, rad, col);
-                        g.fill(R::new(px, by + 2.0 * k, bw, dh), drad, C { a: col.a * 0.24, ..col });
+                    } else {
+                        for (i, &v) in vals.iter().enumerate() {
+                            let px = bx0 + i as f32 * (bw + gp);
+                            let uh = (v * um).max(mh);
+                            let dh = (v * dm).max(mdh);
+                            let rad = bw.min(uh) * *rad_k;
+                            let drad = bw.min(dh) * *rad_k;
+                            let col = if let Some(ref rg) = grad { sample_grad(rg, i as f32 * inv_n) } else { base_c };
+                            let rr = R::new(px, by - uh, bw, uh);
+                            if gs > 0.0 {
+                                for (pad, mul) in [(gs, 0.12), (gs * 0.45, 0.24)] {
+                                    g.fill(R::new(rr.x - pad, rr.y - pad, rr.w + pad * 2.0, rr.h + pad * 2.0), rad + pad, C { a: col.a * mul, ..col });
+                                }
+                            }
+                            g.fill(rr, rad, col);
+                            g.fill(R::new(px, by + 2.0 * k, bw, dh), drad, C { a: col.a * 0.24, ..col });
+                        }
                     }
                 } else {
                     let hoist = |g: &Gfx, sc: C, gr: &Option<ResolvedGrad>| {
@@ -611,6 +677,8 @@ pub fn draw_with_cover(
                 for (row, dst) in row_cols.iter_mut().take(rows).enumerate() {
                     *dst = if let Some(ref rg) = grad { sample_grad(rg, row as f32 * inv_r) } else { base_c };
                 }
+                // 按色分组绘制（底点 → 顶行光晕 → 亮灯按行 → 峰值），让 solid brush 缓存命中率接近 100%
+                let gs = 3.0 * k;
                 for col in 0..cols {
                     let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
                     let lit = (vals[col] * rows as f32).round() as usize;
@@ -618,24 +686,68 @@ pub fn draw_with_cover(
                     let has_pk = pk_v > 0.08;
                     let pk_row = ((pk_v * rows as f32).floor() as usize).min(rows - 1);
                     for row in 0..rows {
+                        if row < lit || (has_pk && row == pk_row) { continue; }
                         let cy = by + bh - pad_y - (row as f32 + 0.5) * cell_h;
-                        if row < lit {
-                            let rc = row_cols[row];
-                            if row + 2 >= rows {
-                                let gs = 3.0 * k;
-                                g.circle(cx, cy, rad + gs, C { a: rc.a * 0.12, ..rc });
-                                g.circle(cx, cy, rad + gs * 0.45, C { a: rc.a * 0.26, ..rc });
-                            }
-                            g.circle(cx, cy, rad, rc);
-                        } else if has_pk && row == pk_row {
-                            let gs = 3.0 * k;
-                            g.circle(cx, cy, r_peak + gs, C { a: peak_col.a * 0.12, ..peak_col });
-                            g.circle(cx, cy, r_peak + gs * 0.45, C { a: peak_col.a * 0.26, ..peak_col });
-                            g.circle(cx, cy, r_peak, peak_col);
-                        } else {
-                            g.circle(cx, cy, r_dim, dim_c);
+                        g.circle(cx, cy, r_dim, dim_c);
+                    }
+                }
+                for row in 0..rows {
+                    let cy = by + bh - pad_y - (row as f32 + 0.5) * cell_h;
+                    let rc = row_cols[row];
+                    if row + 2 >= rows {
+                        let g0 = C { a: rc.a * 0.12, ..rc };
+                        for col in 0..cols {
+                            let lit = (vals[col] * rows as f32).round() as usize;
+                            if row >= lit { continue; }
+                            let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
+                            g.circle(cx, cy, rad + gs, g0);
+                        }
+                        let g1 = C { a: rc.a * 0.26, ..rc };
+                        for col in 0..cols {
+                            let lit = (vals[col] * rows as f32).round() as usize;
+                            if row >= lit { continue; }
+                            let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
+                            g.circle(cx, cy, rad + gs * 0.45, g1);
                         }
                     }
+                    for col in 0..cols {
+                        let lit = (vals[col] * rows as f32).round() as usize;
+                        if row >= lit { continue; }
+                        let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
+                        g.circle(cx, cy, rad, rc);
+                    }
+                }
+                let pg0 = C { a: peak_col.a * 0.12, ..peak_col };
+                let pg1 = C { a: peak_col.a * 0.26, ..peak_col };
+                for col in 0..cols {
+                    let pk_v = peaks[col];
+                    if pk_v <= 0.08 { continue; }
+                    let lit = (vals[col] * rows as f32).round() as usize;
+                    let pk_row = ((pk_v * rows as f32).floor() as usize).min(rows - 1);
+                    if pk_row < lit { continue; }
+                    let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
+                    let cy = by + bh - pad_y - (pk_row as f32 + 0.5) * cell_h;
+                    g.circle(cx, cy, r_peak + gs, pg0);
+                }
+                for col in 0..cols {
+                    let pk_v = peaks[col];
+                    if pk_v <= 0.08 { continue; }
+                    let lit = (vals[col] * rows as f32).round() as usize;
+                    let pk_row = ((pk_v * rows as f32).floor() as usize).min(rows - 1);
+                    if pk_row < lit { continue; }
+                    let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
+                    let cy = by + bh - pad_y - (pk_row as f32 + 0.5) * cell_h;
+                    g.circle(cx, cy, r_peak + gs * 0.45, pg1);
+                }
+                for col in 0..cols {
+                    let pk_v = peaks[col];
+                    if pk_v <= 0.08 { continue; }
+                    let lit = (vals[col] * rows as f32).round() as usize;
+                    let pk_row = ((pk_v * rows as f32).floor() as usize).min(rows - 1);
+                    if pk_row < lit { continue; }
+                    let cx = bx + pad_x + (col as f32 + 0.5) * cell_w;
+                    let cy = by + bh - pad_y - (pk_row as f32 + 0.5) * cell_h;
+                    g.circle(cx, cy, r_peak, peak_col);
                 }
             }
             Op::CurveU([w, x0, step, base_y, amp, tension, glow], stroke_p, fill_p, vals) => {

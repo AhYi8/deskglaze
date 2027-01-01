@@ -1664,11 +1664,25 @@ unsafe extern "system" fn moved(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i3
 
 /// 告诉界面：在这个窗口的标题栏按钮上按下了鼠标
 fn press(h: HWND) { unsafe { let _ = PostMessageW(Some(HWND(EYE.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PRESS), LPARAM(h.0 as isize)); } }
+fn is_warm_class(h: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(h, &mut buf) };
+    if n <= 0 || n as usize >= buf.len() { return false; }
+    let s = &buf[..n as usize];
+    const NAMES: [&str; 5] = [
+        "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame",
+        "TaskSwitcherWnd",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+    ];
+    NAMES.iter().any(|name| name.len() == s.len() && name.bytes().zip(s.iter()).all(|(a, &b)| a as u16 == b))
+}
 unsafe extern "system" fn front(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
     tune(h);
     note_box(h);
-    // Alt+Tab、任务视图、系统任务栏：接下来多半要还原某个窗口
-    if ARMED.load(Ordering::Relaxed) && matches!(tasks::class_of(h).as_str(), "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "TaskSwitcherWnd" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { warm(); }
+    // Alt+Tab、任务视图、系统任务栏：接下来多半要还原某个窗口（栈缓冲零分配比对类名）
+    if ARMED.load(Ordering::Relaxed) && is_warm_class(h) { warm(); }
     // 点的是后台窗口：正是按下的那一下把它带到了前台，那时还没开始听
     if EARS.load(Ordering::Relaxed) && held() && on_buttons(h) { press(h); }
 }
