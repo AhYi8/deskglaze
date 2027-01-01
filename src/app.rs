@@ -1694,8 +1694,15 @@ impl App {
 
     pub fn wall(&mut self) {
         let mut v = vec![];
-        self.each(|a| v.push((a.mon, a.screen, (a.cfg.bar_total() * a.scale) as i32)));
+        self.each(|a| v.push((a.mon, a.screen, (a.cfg.bar_total() * a.scale) as i32, a.cfg.dock_bends())));
         crate::wall::load(self.ctl, v);
+    }
+
+    /// 主题插件可改变最终的 Dock 样式。按每块屏实际生效的配置核对，不依赖设置项的来源。
+    fn sync_refraction(&mut self) {
+        let mut wanted = vec![];
+        self.each(|a| if a.cfg.dock_bends() { wanted.push(a.mon); });
+        if crate::wall::refraction(self.ctl, wanted) { self.g.clear_refraction(); }
     }
 
     /// 设置变化后统一生效：只处理真正改变的部分
@@ -1723,6 +1730,7 @@ impl App {
         crate::lang::terms(self.plugins.terms(&self.cfg.plugins, crate::lang::code()));
         self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
+        self.sync_refraction();
         let glass = self.g.has_glass();
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
         look(&mut self.g, &self.cfg, &mut []);
@@ -3021,9 +3029,17 @@ impl App {
                 // 已经又用过切换器，等新缓存到期。设备由所有屏幕共用，绘制和切换期间不清理。
                 if id == T_SWITCH_GPU && self.switcher_cache.is_some() { return; }
                 if sys::moved_ago() < 1500 || self.switcher.pending_show { return self.timer(id, 2000); }
-                if self.pop.is_some() || self.sub.is_some() || self.prefs.is_some()
+                if self.pop.is_some() || self.sub.is_some() || self.prefs_motion.is_some()
                     || self.rest.iter().any(|v| v.pop.is_some() || v.sub.is_some()) {
                     return self.timer(id, 5000);
+                }
+                if let Some(p) = &self.prefs {
+                    // 已经还原时不用轮询；下次最小化和关闭都会重新安排清理。
+                    if !p.min { return; }
+                    if p.fading() || p.surf.shown.get() { return self.timer(id, 5000); }
+                    p.surf.trim_minimized_settings(&self.g);
+                    if id == T_TRIM { self.untimer(T_SWITCH_GPU); }
+                    return;
                 }
                 self.isle_preview_trim();
                 self.g.relax();
@@ -3533,6 +3549,9 @@ impl App {
     pub fn note(&mut self, n: usize) {
         match n {
             NOTE_WALL => {
+                self.g.clear_refraction();
+                self.dirty_docks();
+                if !crate::wall::take_changed() { return; }
                 if self.cfg.accent_auto {
                     let tone = crate::tile::LOOK.load(SeqCst);
                     look(&mut self.g, &self.cfg, &mut []);
@@ -3540,7 +3559,6 @@ impl App {
                 }
                 self.draw_prefs();
                 self.draw_bars();
-                self.dirty_docks();
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
@@ -3738,8 +3756,9 @@ impl App {
                     if hints_dirty { self.draw_prefs(); }
                 }
                 if std::mem::take(&mut self.plugins.canvas_ready) {
-                    self.island_draw();
-                    self.on_pop(|a| if a.panel_id().is_some() { a.pop_soon(); });
+                    let ready = crate::raster::take_ready();
+                    if ready.island { self.island_draw(); }
+                    if ready.panel { self.on_pop(|a| if a.panel_id().is_some() { a.pop_soon(); }); }
                 }
                 if !self.plugins.windows.is_empty() { self.layer_put(); }
                 self.dock_pokes();

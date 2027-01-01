@@ -81,7 +81,6 @@ impl App {
             self.prefs = None;
             self.mru.retain(|x| *x != h);
             if self.prefs_motion.is_none() { self.sync_dock(); }
-            self.timer(T_TRIM, 5000);
         } else {
             if p.min || unsafe { IsIconic(p.surf.hwnd) }.as_bool() {
                 p.min = true;
@@ -91,6 +90,8 @@ impl App {
             self.cancel_menu_sub();
             self.sub = None;
         }
+        // 退场动画结束后再清理。最小化时仍保留缩略图和还原所需的资源。
+        self.timer(T_TRIM, 5000);
         true
     }
 
@@ -133,6 +134,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用隐藏窗口模拟最小化后的清理与恢复，不向 Shell 显示测试窗口。
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，验证设置交换链上一帧在 Trim 后仍可读"]
+    fn minimized_settings_trim_preserves_last_frame_and_redraw() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        assert_eq!(g.kind, RENDER_GPU);
+        let mut s = Surface::swift(&g, w!("STATIC"), true, 2.).unwrap();
+        assert!(s.direct());
+        s.place(0, 0, 1280, 768);
+        let draw = |color| assert!(s.draw_hidden(&g, 255, |g| g.fill(R::new(0., 0., 640., 384.), 0., rgba(color, 1.))));
+        draw(0x124578);
+        let before = s.test_pixels();
+        assert_eq!(before[..4], [120, 69, 18, 255]);
+        // 不额外持有任何后缓冲引用。
+        for _ in 0..2 {
+            s.trim_minimized_settings(&g);
+            assert!(s.prefs_frame().is_some());
+            assert!(s.test_pixels() == before, "清理后上一帧发生变化");
+        }
+        draw(0x783412);
+        let after = s.test_pixels();
+        assert_eq!(after[..4], [18, 52, 120, 255]);
+        assert_eq!(after[after.len() - 4..], [18, 52, 120, 255]);
+        assert!(s.prefs_frame().is_some());
+        assert!(!unsafe { IsWindowVisible(s.hwnd).as_bool() });
+    }
 
     #[test]
     fn prefs_shell_commands_are_local_to_the_settings_surface() {

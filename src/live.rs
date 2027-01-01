@@ -86,7 +86,7 @@ impl Feed {
     /// 不等：放不下就说放不下
     pub(crate) fn send(&self, text: &str) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Borrowed(text)) }
     /// 宿主已经拼好了整条事件，队列接管这份字符串，更新旧事件也无需复制。
-    fn send_owned(&self, text: String) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Owned(text)) }
+    pub(crate) fn send_owned(&self, text: String) -> Fed { self.put(&mut self.q.lock().unwrap(), Cow::Owned(text)) }
     /// 放不下就等到有空位
     pub(crate) fn wait(&self, text: &str) -> Fed {
         let mut q = self.q.lock().unwrap();
@@ -983,8 +983,25 @@ mod tests {
     }
     #[test]
     fn pixel_frames_are_bounded_and_do_not_consume_the_next_line() {
-        let mut input = &b"\x00\x12\x56\x78json"[..];
-        let f = read_frame(b"12 1 1\n", &mut input).unwrap();
+        #[derive(Default)]
+        struct Pipe { writes: Vec<Vec<u8>>, flushed: bool }
+        impl Write for Pipe {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes.push(data.to_vec());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { self.flushed = true; Ok(()) }
+        }
+        let mut pipe = Pipe::default();
+        render::write_frame(&mut pipe, crate::raster::Frame {
+            ticket: u64::MAX, w: 1, h: 1, pixels: vec![0, 0x12, 0x56, 0x78],
+        }).unwrap();
+        assert!(pipe.flushed && pipe.writes.len() == 2);
+        assert_eq!(pipe.writes[0], format!("DGPIX {} 1 1\n", u64::MAX).as_bytes());
+        pipe.writes[1].extend_from_slice(b"json");
+        let mut input = pipe.writes[1].as_slice();
+        let f = read_frame(pipe.writes[0].strip_prefix(b"DGPIX ").unwrap(), &mut input).unwrap();
+        assert_eq!(f.ticket, u64::MAX);
         assert_eq!(f.pixels, [0,0x12,0x56,0x78]);
         assert_eq!(input,b"json");
         for header in ["12 0 1","12 1 -1","12 4294967295 2","12 4096 4096","1 2 2 extra","1 2"] {

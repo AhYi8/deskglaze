@@ -25,6 +25,18 @@ pub(crate) struct Request {
     pub ops: Vec<Op>,
 }
 impl Request {
+    fn send(&self, feed: &Feed, id: &str) -> bool {
+        // 宿主和共享绘制进程都按行首识别 paint。一次序列化后队列直接接管字符串。
+        #[derive(serde::Serialize)]
+        struct Paint<'a> {
+            t: &'static str,
+            id: &'a str,
+            data: &'a Request,
+        }
+        serde_json::to_string(&Paint { t: "paint", id, data: self })
+            .is_ok_and(|line| feed.send_owned(line) == Fed::New)
+    }
+
     // 过大画布等比降低采样率，绝不允许插件决定任意长度的二进制帧。
     pub fn extent(&self) -> Option<(u32, u32, f32)> {
         let [w, h] = self.size;
@@ -67,11 +79,27 @@ struct Slot {
     bytes: usize,
     used: u64,
 }
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Ready {
+    pub panel: bool,
+    pub island: bool,
+}
+impl Ready {
+    fn mark(&mut self, panel: bool) {
+        if panel { self.panel = true; } else { self.island = true; }
+    }
+    fn drain_into(&mut self, target: &mut Self) {
+        target.panel |= std::mem::take(&mut self.panel);
+        target.island |= std::mem::take(&mut self.island);
+    }
+}
 #[derive(Default)]
 struct Client {
     feed: Weak<Feed>,
     clock: u64,
     slots: HashMap<(&'static str, u32, u32), Slot>,
+    ready: Ready,
+    waiting: Ready,
 }
 #[derive(Default)]
 struct Scope {
@@ -125,6 +153,8 @@ pub fn close_panel(id: &str) {
     CLIENTS.with(|c| {
         if let Some(client) = c.borrow_mut().get_mut(id) {
             client.slots.retain(|_, slot| !slot.panel);
+            client.ready.panel = false;
+            client.waiting.panel = false;
         }
     });
 }
@@ -132,6 +162,8 @@ pub fn reset() {
     CLIENTS.with(|c| {
         for client in c.borrow_mut().values_mut() {
             client.slots.clear();
+            client.ready = Ready::default();
+            client.waiting = Ready::default();
         }
     });
 }
@@ -161,7 +193,20 @@ pub fn receive(id: &str, frame: Frame) -> bool {
         }
         slot.sent = None;
         slot.ready = Some(frame);
+        client.ready.mark(slot.panel);
+        // 两处共享同一插件的并发上限。归还一个名额时，另一处被挡住的首帧也要重试。
+        client.waiting.drain_into(&mut client.ready);
         true
+    })
+}
+
+pub(crate) fn take_ready() -> Ready {
+    CLIENTS.with(|clients| {
+        let mut ready = Ready::default();
+        for client in clients.borrow_mut().values_mut() {
+            client.ready.drain_into(&mut ready);
+        }
+        ready
     })
 }
 
@@ -224,7 +269,10 @@ pub fn composite(g: &Gfx, r: R, k: f32, scale: f32, ops: &[Op]) -> bool {
                     && q.ink == ink
                     && q.ops == ops
             });
-            if !same && slot.sent.is_none() && queued < ACTIVE {
+            let needs_frame = !same && slot.sent.is_none();
+            if needs_frame && queued >= ACTIVE {
+                c.waiting.mark(scope.panel);
+            } else if needs_frame {
                 let q = Request {
                     ticket: c.clock,
                     size: [r.w, r.h],
@@ -234,15 +282,11 @@ pub fn composite(g: &Gfx, r: R, k: f32, scale: f32, ops: &[Op]) -> bool {
                     ops: ops.to_vec(),
                 };
                 if let Some(feed) = c.feed.upgrade().filter(|_| q.extent().is_some()) {
-                    if let Ok(body) = serde_json::to_string(&q) {
-                        let line = format!(
-                            "{{\"t\":\"paint\",\"id\":{},\"data\":{body}}}",
-                            crate::live::quote(&scope.id)
-                        );
-                        if feed.send(&line) == Fed::New {
-                            slot.sent = Some(Instant::now());
-                            slot.request = Some(q);
-                        }
+                    if q.send(&feed, &scope.id) {
+                        slot.sent = Some(Instant::now());
+                        slot.request = Some(q);
+                    } else {
+                        c.waiting.mark(scope.panel);
                     }
                 }
             }
@@ -259,6 +303,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paint_envelope_preserves_the_dispatch_prefix_and_escaped_content() {
+        let id = "窗\"口\\\n";
+        let q = Request {
+            ticket: u64::MAX, size: [40., 20.], scale: 2.5, zoom: 1.25, ink: 2,
+            ops: crate::canvas::parse("text 0 0 40 20 12 c fg 星★"),
+        };
+        let feed = Feed::new(1, 4096);
+        assert!(q.send(&feed, id));
+        assert!(!q.send(&feed, id));
+        let line = feed.next().unwrap();
+        assert!(line.starts_with(r#"{"t":"paint","id":"#) && !line.contains('\n'));
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["id"], id);
+        assert_eq!(msg["data"], serde_json::to_value(&q).unwrap());
+    }
+
+    #[test]
     fn closing_panel_keeps_island_and_rejects_late_pixels() {
         let id = "test-panel";
         let feed = Arc::new(Feed::new(4, 4096));
@@ -272,8 +333,11 @@ mod tests {
         CLIENTS.with(|clients| {
             let mut map = clients.borrow_mut();
             let client = map.get_mut(id).unwrap();
-            client.clock = 2;
-            for (name, ticket, panel) in [("panel", 1, true), ("island", 2, false)] {
+            client.clock = 6;
+            for (name, ticket, panel) in [
+                ("panel", 1, true), ("island", 2, false), ("both", 3, true),
+                ("deferred", 4, false), ("late", 5, true), ("remaining", 6, false),
+            ] {
                 let slot = client.slots.entry((name, 1, 0)).or_default();
                 slot.panel = panel;
                 slot.sent = Some(Instant::now());
@@ -282,11 +346,23 @@ mod tests {
                 });
             }
         });
-        close_panel(id);
         let frame = |ticket| Frame { ticket, w: 1, h: 1, pixels: vec![0; 4] };
+        assert!(!receive(id, Frame { w: 2, ..frame(1) }));
+        assert_eq!(take_ready(), Ready::default());
+        assert!(receive(id, frame(1)));
+        assert_eq!(take_ready(), Ready { panel: true, island: false });
         assert!(!receive(id, frame(1)));
-        assert!(receive(id, frame(2)));
-        assert_eq!(CLIENTS.with(|c| c.borrow()[id].clock), 2);
+        assert_eq!(take_ready(), Ready::default());
+        assert!(receive(id, frame(2)) && receive(id, frame(3)));
+        assert_eq!(take_ready(), Ready { panel: true, island: true });
+        CLIENTS.with(|c| c.borrow_mut().get_mut(id).unwrap().waiting.mark(true));
+        assert!(receive(id, frame(4)));
+        assert_eq!(take_ready(), Ready { panel: true, island: true });
+        close_panel(id);
+        assert!(!receive(id, frame(5)));
+        assert!(receive(id, frame(6)));
+        assert_eq!(take_ready(), Ready { panel: false, island: true });
+        assert_eq!(CLIENTS.with(|c| c.borrow()[id].clock), 6);
         detach(id);
     }
 }

@@ -5,6 +5,7 @@ cargo test --release --bin deskglaze --no-run. Pass the paths to those binaries.
 
 python tests/resident_perf.py --exe TEST.exe --host APP.exe --json group.json
 python tests/resident_perf.py --exe TEST.exe --json no-plugins.json
+python tests/resident_perf.py --exe TEST.exe --wall examples/plugins/js-island/logo.png --seconds 78 --warmup 68 --json wall.json
 python tests/resident_perf.py --exe APP.exe --hidden-layer --json layer.json
 
 Use --baseline OLD.json for an exact frame check against the same workload.
@@ -179,6 +180,12 @@ def measure(args, temp):
     env = dict(os.environ, TEMP=temp, TMP=temp, APPDATA=temp, LOCALAPPDATA=temp,
                DG_IDLE_SECONDS=str(args.seconds), DESKGLAZE_RENDER="gpu", SWITCHER_SCALE="2")
     env.pop("DG_IDLE_PANELS", None)
+    env.pop("DG_IDLE_WALL", None)
+    env.pop("DG_IDLE_QHD", None)
+    if args.qhd:
+        env.update(DG_IDLE_QHD="1", SWITCHER_SCALE="1.5")
+    if args.wall:
+        env["DG_IDLE_WALL"] = str(args.wall.resolve(strict=True))
     if args.pixels:
         env["DG_CANVAS_PIXELS"] = str(args.pixels.resolve())
     if args.hidden_layer:
@@ -190,13 +197,19 @@ def measure(args, temp):
     with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           creationflags=subprocess.CREATE_NO_WINDOW, text=True,
                           encoding="utf-8", errors="replace") as proc:
+        display = "2560x1440" if args.qhd else "3840x2160"
+        confirmed = False
         for line in proc.stdout:
             print(line.strip(), flush=True)
+            if f"DISPLAY {display} wall={str(bool(args.wall)).lower()}" in line:
+                confirmed = True
             ready = re.search(r"RESIDENT (\[.*?\]) (\d+x\d+) (\w+)", line)
             if ready:
                 break
         else:
             raise RuntimeError("Fixture failed to initialize")
+        if (args.qhd or args.wall) and not confirmed:
+            raise RuntimeError("Test executable did not confirm the requested workload")
         pids = json.loads(ready[1])
         if pids[0] != proc.pid or len(set(pids)) != (6 if args.host else 1):
             raise RuntimeError("Unexpected process group")
@@ -206,7 +219,7 @@ def measure(args, temp):
         wake = re.search(r"RESUMED (\d+) (\[.*?\])", out)
         if proc.returncode or not restored or not wake:
             raise RuntimeError(out)
-    return dict(data, dock=ready[2], pixels=ready[3], restored=restored[1],
+    return dict(data, dock=ready[2], display=display, wall=args.wall.name if args.wall else None, pixels=ready[3], restored=restored[1],
                 dock_us=int(wake[1]), panels_us=json.loads(wake[2]))
 
 
@@ -217,11 +230,15 @@ if __name__ == "__main__":
     mode.add_argument("--host", type=Path, help="matching app binary for 4 panel plugins")
     mode.add_argument("--hidden-layer", action="store_true", help="exercise the app's embedded layer worker")
     parser.add_argument("--seconds", type=int, default=52)
+    parser.add_argument("--wall", type=Path, help="retain a desktop wallpaper sample in the UI fixture")
+    parser.add_argument("--qhd", action="store_true", help="use a 2560x1440 screen at 150%% scaling")
     parser.add_argument("--warmup", type=int, default=32)
     parser.add_argument("--json", type=Path, required=True)
     parser.add_argument("--pixels", type=Path, help="new directory for the two Dock BGRA buffers")
     parser.add_argument("--baseline", type=Path, help="check matching workload and both Dock frames")
     args = parser.parse_args()
+    if (args.wall or args.qhd) and args.hidden_layer:
+        parser.error("--wall and --qhd require the Dock fixture")
     if not 1 <= args.warmup < args.seconds - 1:
         parser.error("warmup must allow at least two idle samples")
     if args.baseline and args.json.resolve() == args.baseline.resolve():
@@ -237,7 +254,7 @@ if __name__ == "__main__":
     if args.baseline:
         before = json.loads(args.baseline.read_text(encoding="utf-8"))
         if (len(before["pids"]) != len(data["pids"]) or len(before["samples"]) != len(data["samples"])
-                or any(before.get(k) != data.get(k) for k in ("logical_cpus", "warmup", "dock"))):
+                or any(before.get(k) != data.get(k) for k in ("logical_cpus", "warmup", "dock", "wall", "display"))):
             raise RuntimeError("Different workload")
         if any(before.get(k) != data.get(k) for k in ("pixels", "restored")):
             raise RuntimeError("Dock frame hash mismatch. Run both builds with --pixels for inspection.")

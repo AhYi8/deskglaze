@@ -40,13 +40,19 @@ fn resident_group() {
     let plugins = std::env::var_os("DG_IDLE_PANELS").is_some();
     let root = std::env::temp_dir().join(format!("resident-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
-    a.screen = RECT { left: -24000, top: -24000, right: -20160, bottom: -21840 };
-    a.scale = 2.;
+    let (width, height, scale) = if std::env::var_os("DG_IDLE_QHD").is_some() {
+        (2560, 1440, 1.5)
+    } else { (3840, 2160, 2.) };
+    a.screen = RECT { left: -24000, top: -24000, right: -24000 + width, bottom: -24000 + height };
+    a.scale = scale;
     a.cfg.style = crate::config::SOLID;
     a.cfg.labels = false;
     a.cfg.autohide = false;
     a.cfg.bar_autohide = false;
     a.cfg.previews = false;
+    let _wall = std::env::var("DG_IDLE_WALL").ok()
+        .map(|path| crate::wall::bench_wall(&path, width, height, a.cfg.dock_bends()));
+    println!("DISPLAY {width}x{height} wall={}", _wall.is_some());
     a.bar = crate::bar::Bar::new(&a.g, a.scale).unwrap();
     a.bar.surf.shown.set(true);
     a.draw_bar();

@@ -261,7 +261,8 @@ impl Scene {
                 ctl,
                 self.displays
                     .iter()
-                    .map(|(_, p)| (p.mon, p.rect, (self.cfg.bar_total() * p.scale) as i32))
+                    // 独立图层只取明暗和配色，不绘制 Dock 的壁纸折射。
+                    .map(|(_, p)| (p.mon, p.rect, (self.cfg.bar_total() * p.scale) as i32, false))
                     .collect(),
             );
         }
@@ -411,25 +412,22 @@ impl Scene {
         let Some((w, h, scale)) = req.extent() else {
             return true;
         };
-        if surface.is_none() {
-            *surface = Surface::bare(crate::SURF_CLASS, false, scale).ok();
-        }
-        let Some(buf) = surface else { return true };
         drew();
         let mut files = std::collections::HashMap::new();
+        let (mut pending, mut pixels) = (0, 0);
         for (f, n) in canvas::pics(&req.ops, req.zoom, req.scale) {
-            let image = files.entry((f, n)).or_insert_with(|| {
-                crate::panel::pic_file(&self.id, &self.dir, f).map_or(AppIcon::Missing, |p| {
-                    self.icons.picture(&p.to_string_lossy(), n, true)
-                })
-            });
+            if files.contains_key(&(f, n)) { continue; }
+            // 小图并行排队，大图限制本轮待解码总量。下一次图标通知到达时继续。
+            if pending >= 8 || pixels + n * n > 2048 * 2048 { return false; }
+            let image = self.pic_path(f).map_or(AppIcon::Missing, |p| self.icons.picture(&p, n, true));
             if matches!(image, AppIcon::Wait) {
-                return false;
+                pending += 1;
+                pixels += n * n;
             }
+            files.insert((f, n), image);
         }
-        buf.scale = scale;
-        buf.place(0, 0, w as i32, h as i32);
-        let ok = buf.draw_hidden(&self.g, 255, |g| {
+        if pending > 0 { return false; }
+        let draw = |g: &Gfx| {
             g.ink.set(req.ink);
             canvas::draw(
                 g,
@@ -443,18 +441,24 @@ impl Scene {
                 },
             );
             g.ink.set(0);
-        });
-        if !ok {
-            // 设备丢失时在下一轮重建设备后重试，避免首张面板一直空白。
-            return !self.g.lost.get();
-        }
-        if let Some(px) = buf
-            .pixels()
-            .filter(|b| Some(b.len()) == crate::raster::bytes(w, h))
-        {
+        };
+        let pixels = if self.g.kind == crate::gfx::RENDER_OLD {
+            // 旧版软件绘制需要 DC，保留原有回退路径。
+            if surface.is_none() { *surface = Surface::bare(crate::SURF_CLASS, false, scale).ok(); }
+            let Some(buf) = surface else { return true };
+            buf.scale = scale;
+            buf.place(0, 0, w as i32, h as i32);
+            if !buf.draw_hidden(&self.g, 255, draw) { return !self.g.lost.get(); }
+            buf.pixels()
+        } else {
+            self.g.panel_pixels(w, h, scale, draw)
+        };
+        if let Some(px) = pixels.filter(|b| Some(b.len()) == crate::raster::bytes(w, h)) {
             (self.bridge.0)(Output::Pixels(crate::raster::Frame { ticket: req.ticket, w, h, pixels: px }));
+            return true;
         }
-        true
+        // 设备丢失时在下一轮重建设备后重试，避免首张面板一直空白。
+        !self.g.lost.get()
     }
 }
 
@@ -685,6 +689,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 next = next.max(resume);
             }
         }
+        let untried = canvases.len() > 3;
         for _ in 0..canvases.len().min(3) {
             let q = canvases.pop_front().unwrap();
             if !scene.paint(&mut surface, &q) {
@@ -731,9 +736,14 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             Instant::now(),
             [check, scene.layer_due.then_some(next), trim],
             more,
-            !canvases.is_empty(),
+            untried || scene.g.lost.get(),
         );
-        MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        // 等图片时由 NOTE_ICON 立即唤醒。仅在通知意外丢失时主动取一次队列，
+        // 不把普通空闲或等待下一帧的窗口变成轮询。
+        let waiting = !canvases.is_empty() && !untried && !scene.g.lost.get();
+        let wait = if waiting { wait.min(64) } else { wait };
+        let result = MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if waiting && result == WAIT_TIMEOUT { more = true; }
     }
     if scene.layers.iter().any(|l| l.down) {
         interactive(false);

@@ -260,7 +260,11 @@ impl Layer {
     /// 看不见又放了很久：位图换成一个点的，下次显示时按记着的内容重画
     fn rest(&mut self, g: &Gfx) {
         if self.surf.w.saturating_mul(self.surf.h) <= 1 { return; }
-        if self.surf.direct() { return self.renew(g, self.surf.scale); }
+        if self.surf.direct() {
+            if !self.surf.rest_overlay() { return self.renew(g, self.surf.scale); }
+            (self.dirty, self.reel) = (true, Reel::default());
+            return;
+        }
         let (x, y) = (self.surf.x, self.surf.y);
         self.surf.place(x, y, 1, 1);
         // 系统手里也留着一份，一起换掉；这样不会让窗口露出来

@@ -221,7 +221,7 @@ impl Channel {
                     quote(id),
                     data.trim_end()
                 );
-                if script.send(&msg) == Fed::Full {
+                if script.send_owned(msg) == Fed::Full {
                     break;
                 }
             } else if let Some(m) =
@@ -235,7 +235,10 @@ impl Channel {
 }
 
 pub(crate) fn write_frame(w: &mut impl Write, f: crate::raster::Frame) -> io::Result<()> {
-    writeln!(w, "DGPIX {} {} {}", f.ticket, f.w, f.h)?;
+    // Unbuffered pipes otherwise get separate writes for each number and separator.
+    let mut header = io::Cursor::new([0u8; 64]);
+    writeln!(header, "DGPIX {} {} {}", f.ticket, f.w, f.h)?;
+    w.write_all(&header.get_ref()[..header.position() as usize])?;
     w.write_all(&f.pixels)?;
     w.flush()
 }

@@ -62,6 +62,8 @@ struct Gpu {
     dc: ID2D1DeviceContext,
     canvases: [Canvas; 5],
     grew: std::cell::Cell<bool>,
+    /// 空闲清理做过一次，此后没有再借画布。绘制热路径只清标志，不查询时钟。
+    quiet_since: std::cell::Cell<Option<std::time::Instant>>,
 }
 /// 普通面板、宽条、竖条各自按需分配。横竖方向各有一个备用位置，尺寸悬殊时才用。
 #[derive(Default)]
@@ -72,6 +74,28 @@ struct Canvas {
     back_room: std::cell::Cell<Room>,
 }
 struct Pad { tex: ID3D11Texture2D, bmp: ID2D1Bitmap1 }
+
+/// 映射必须在共享设备锁内解除，且不能把行尾的驱动填充传给调用者。
+struct Readback<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    back: &'a ID3D11Texture2D,
+    data: D3D11_MAPPED_SUBRESOURCE,
+    row_bytes: usize,
+    rows: usize,
+}
+impl Readback<'_> {
+    fn row(&self, y: usize) -> &[u8] {
+        assert!(y < self.rows);
+        // Map 成功的 BGRA8 staging 纹理，读取范围由复制矩形限定。切片不跨出 Unmap。
+        unsafe {
+            let src = (self.data.pData as *const u8).add(y * self.data.RowPitch as usize);
+            std::slice::from_raw_parts(src, self.row_bytes)
+        }
+    }
+}
+impl Drop for Readback<'_> {
+    fn drop(&mut self) { unsafe { self.ctx.Unmap(self.back, 0); } }
+}
 
 /// 公共画布和交换链保留的完整画面都能直接作为 D2D 的绘制目标。
 pub(crate) unsafe fn target_bitmap(dc: &ID2D1DeviceContext, tex: &ID3D11Texture2D) -> Result<ID2D1Bitmap1> {
@@ -86,7 +110,7 @@ struct Room { at: (u32, u32), peak: (u32, u32) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slim { /** 本来就小，不用再看 */ Small, /** 还用得着，过会儿再看 */ Keep, /** 放掉，下次按近期用到的大小建 */ Drop }
 impl Room {
-    /// 保留常用小块。普通面板闲置后最多保留 1 MiB，条形沿用 4 MiB。
+    /// 按像素数分档。普通面板和较厚的条形闲置后每张纹理最多保留 1 MiB。
     const SMALL: u64 = 1 << 20;
     const TINY: u64 = 1 << 18;
     /// 高 DPI 下 Dock 的短边也可能超过 256 个物理像素。
@@ -125,11 +149,12 @@ impl Room {
         self.at = self.grow_to(w, h);
         true
     }
-    /// 顶栏与 Dock 复用时，只画了其中一个也要保留整条。静止的分钟时钟
-    /// 刷新间隔长于回收周期，常用的条形仍保持热状态。
+    /// 顶栏与 Dock 复用时，只画了其中一个也要保留整条。
+    /// 单独给顶栏用的窄条仍保温，分钟时钟不必每分钟重新分配 4K 纹理。
     fn slim_strip(&mut self) -> Slim {
         let active = std::mem::take(&mut self.peak) != (0, 0);
-        if Self::area(self.at) <= Self::SMALL { return Slim::Small; }
+        let limit = if self.at.0.min(self.at.1) <= 128 { Self::SMALL } else { Self::TINY };
+        if Self::area(self.at) <= limit { return Slim::Small; }
         if active { return Slim::Keep; }
         self.at = (0, 0);
         Slim::Drop
@@ -208,7 +233,7 @@ impl Gpu {
     unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
         let dev = Self::device(d2d, warp)?;
         let dc = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), grew: Default::default() })
+        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), grew: Default::default(), quiet_since: Default::default() })
     }
     unsafe fn tex(&self, d: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
         let mut t = None;
@@ -228,6 +253,7 @@ impl Gpu {
     }
     /// 至少 w×h 的画布；不够大才重建
     unsafe fn pad(&self, w: u32, h: u32) -> Result<std::cell::RefMut<'_, Pad>> {
+        self.quiet_since.set(None);
         let c = self.canvas(w, h, false);
         let mut p = c.pad.borrow_mut();
         let mut room = c.room.get();
@@ -243,6 +269,7 @@ impl Gpu {
     }
     /// 读回用的，至少 w×h；真要读回时才建
     unsafe fn back(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        self.quiet_since.set(None);
         let c = self.canvas(w, h, true);
         let mut b = c.back.borrow_mut();
         let mut room = c.back_room.get();
@@ -254,12 +281,27 @@ impl Gpu {
         *b = Some(t.clone());
         Ok(t)
     }
+    /// 在有界的复制期间共享设备，离开后才可写入插件管道。
+    fn readback<T>(&self, pad: &Pad, w: u32, h: u32, copy: impl FnOnce(&Readback<'_>) -> T) -> Result<T> {
+        unsafe {
+            let back = self.back(w, h)?;
+            let _guard = graphics_lock();
+            self.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &pad.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let data = Readback { ctx: &self.ctx, back: &back, data: m, row_bytes: w as usize * 4, rows: h as usize };
+            Ok(copy(&data))
+        }
+    }
     /// 近来用不着这么大的就放掉；返回过会儿还要不要再看
     fn slim(&self) -> bool {
+        // 上次主动归还驱动缓存后整整 20 秒都没有再画，不必因更早的峰值再等一轮。
+        let quiet = self.quiet_since.take().is_some_and(|at| at.elapsed().as_secs() >= 20);
         let mut dropped = false;
         let mut keep = false;
         for (i, c) in self.canvases.iter().enumerate() {
             let (mut a, mut b) = (c.room.get(), c.back_room.get());
+            if quiet { a.peak = (0, 0); b.peak = (0, 0); }
             let slim = if i == 0 { Room::slim } else { Room::slim_strip };
             let v = [slim(&mut a), slim(&mut b)];
             c.room.set(a);
@@ -1087,6 +1129,35 @@ impl Gfx {
     }
     /// 画布刚建过、换大过：过一阵该看看还用不用得着这么大。问过就清掉
     pub fn grew(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.grew.take()) }
+    /// 嵌入插件的面板只需要 BGRA 数据。直接从读回纹理写进消息，省掉临时窗口、DIB 和桌面提交。
+    pub(crate) fn panel_pixels(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&Gfx)) -> Option<Vec<u8>> {
+        let bytes = crate::raster::bytes(w, h)?;
+        let u = self.gpu.as_ref()?;
+        let render = || -> Result<Vec<u8>> {
+            let pad = unsafe { u.pad(w, h)? };
+            unsafe {
+                u.dc.SetTarget(&pad.bmp);
+                self.rt.SetDpi(96. * scale, 96. * scale);
+                self.rt.BeginDraw();
+                self.rt.SetTransform(&Matrix3x2 { M11: 1., M22: 1., ..Default::default() });
+                self.clip(Some(R::new(0., 0., w as f32 / scale, h as f32 / scale)));
+                self.rt.Clear(Some(&rgba(0, 0.)));
+                draw(self);
+                self.clip(None);
+                let result = self.rt.EndDraw(None, None);
+                u.dc.SetTarget(None);
+                result?;
+            }
+            let mut pixels = Vec::with_capacity(bytes);
+            u.readback(&pad, w, h, |data| {
+                for y in 0..h as usize {
+                    pixels.extend_from_slice(data.row(y));
+                }
+            })?;
+            Ok(pixels)
+        };
+        render().inspect_err(|e| self.lost(e)).ok()
+    }
     /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
     pub(crate) fn release_idle_canvases(&self) {
@@ -1109,6 +1180,7 @@ impl Gfx {
         });
         if let Some(u) = &self.gpu {
             // 设备由几个插件共用时，要等整个进程都不画了才能调用，见 worker.rs 的 quiet
+            if PLUGIN_DEVICES.get().is_none() { u.quiet_since.set(Some(std::time::Instant::now())); }
             let _guard = graphics_lock();
             unsafe { u.ctx.Flush(); }
             relax(&u.dev);
@@ -1261,9 +1333,15 @@ impl Gfx {
         }
         self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.50 } else { 0.20 }), 0.8);
     }
+    /// 退出液态玻璃或壁纸失效时，同时归还显卡位图和 CPU 折射工作区。
+    pub(crate) fn clear_refraction(&self) {
+        self.lens.take();
+        self.bend.take();
+    }
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
-        let (Some((ox, oy, s)), Some(w)) = (self.origin.get(), crate::wall::get()) else { return };
+        let Some((ox, oy, s)) = self.origin.get() else { return };
+        let Some(w) = crate::wall::get().filter(|w| w.has_refraction()) else { return };
         if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
         let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
         let (pw, ph) = ((r.w * s).ceil() as i32 + 1, (r.h * s).ceil() as i32 + 1);
@@ -1763,6 +1841,15 @@ impl Surface {
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
     pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, Some(g), vivid) }
     pub fn direct(&self) -> bool { self.swap.borrow().is_some() }
+    /// 隐藏的装饰图层保留窗口和合成器连接。下一次绘制会按新尺寸完整提交。
+    pub(crate) fn rest_overlay(&mut self) -> bool {
+        if self.shown.get() { return false; }
+        let Some(swap) = self.swap.get_mut() else { return false };
+        let _guard = graphics_lock();
+        if swap.shrink_hidden().is_err() { return false; }
+        (self.w, self.h) = (1, 1);
+        true
+    }
     pub fn prefs_frame(&self) -> Option<ID3D11Texture2D> {
         self.swap.borrow().as_ref()?.last_frame(self.w, self.h)
     }
@@ -1791,6 +1878,15 @@ impl Surface {
             // DWM 保留最小化前的预览。还原消息到达前，避免先闪出整张旧画面。
             if let Some(s) = self.swap.borrow_mut().as_mut() { s.alpha(0.); }
         }
+    }
+    /// 最小化的设置窗口仍要向 Shell 提供缩略图，恢复动画也要读上一帧。
+    /// 只归还驱动的闲置资源，不换交换链，也不清掉文字排版或换出工作集。
+    pub(crate) fn trim_minimized_settings(&self, g: &Gfx) {
+        if self.shown.get() { return; }
+        let Some(u) = &g.gpu else { return };
+        let _guard = graphics_lock();
+        unsafe { u.ctx.Flush(); }
+        relax(&u.dev);
     }
     /// 交换链建窗后仍可能在分配、扩容或提交时失败。保留 HWND 和输入注册，
     /// 释放合成目标，下次 place 会为分层窗口分配位图。
@@ -2444,15 +2540,13 @@ impl Surface {
                     return true;
                 };
                 // 读回这一块，写进窗口的位图
-                let back = match u.back(pw, ph) { Ok(b) => b, Err(e) => { g.lost(&e); return false; } };
-                let _guard = graphics_lock();
-                u.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &p.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 }));
-                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                if let Err(e) = u.ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m)) { g.lost(&e); return false; }
                 let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
-                let ok = self.bits(|to, _| for y in 0..ph as usize { to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), n)); });
-                u.ctx.Unmap(&back, 0);
-                if !ok { return false; }
+                let ok = u.readback(&p, pw, ph, |data| self.bits(|to, _| {
+                    for y in 0..ph as usize {
+                        to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(data.row(y));
+                    }
+                }));
+                if !ok.inspect_err(|e| g.lost(e)).unwrap_or(false) { return false; }
             } else if let Err(e) = &done {
                 g.lost(e);
                 return false;
@@ -2758,6 +2852,38 @@ mod idle_canvas;
 mod tests {
     use super::*;
     #[test]
+    fn panel_readback_matches_layered_at_fractional_dpi() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        assert!(g.gpu.is_some());
+        assert!(g.panel_pixels(4097, 1, 1., |_| panic!()).is_none());
+        assert!(g.panel_pixels(0, 1, 1., |_| panic!()).is_none());
+        for (w, h, scale) in [(513, 275, 2.5), (257, 131, 1.25), (389, 217, 2.)] {
+            let mut s = Surface::bare(w!("STATIC"), false, scale).unwrap();
+            s.place(-24000, -24000, w, h);
+            let draw = |g: &Gfx| {
+                let r = R::new(4.5, 2., 119., 70.);
+                g.fill_grad(r, 6., 30., &[(0., rgba(0x99cc88, 0.6)), (1., rgba(0xa04080, 0.7))]);
+                g.text("Dock", r, 13., true, Al::C, rgba(0xffffff, 1.));
+                g.circle(12.5, 20., 8., rgba(0xff3300, 0.8));
+            };
+            assert!(s.draw_hidden(&g, 255, draw));
+            let expected = s.pixels().unwrap();
+            assert!(expected.iter().any(|&b| b != 0));
+            g.grew();
+            for cold in [false, true] {
+                if cold { g.release_idle_canvases(); }
+                let frame = g.panel_pixels(w as u32, h as u32, scale, draw).unwrap();
+                assert_eq!(frame.len(), expected.len());
+                assert!(frame == expected);
+                assert_eq!(g.grew(), cold);
+                let blank = g.panel_pixels(w as u32, h as u32, scale, |_| {}).unwrap();
+                assert!(blank.iter().all(|&b| b == 0));
+                assert!(!g.grew());
+            }
+        }
+    }
+
+    #[test]
     fn text_cache_retains_frequent_labels_and_invalidates_on_reset() {
         let hits = TextHits::new();
         for limit in [LAYOUT_LIMIT, WIDTH_LIMIT] {
@@ -2995,7 +3121,30 @@ mod tests {
             assert!(!u.slim());
             assert!(u.canvases[0].pad.borrow().is_none() && u.canvases[0].back.borrow().is_none());
             assert!(u.canvases[1].pad.borrow().is_some() && u.canvases[1].back.borrow().is_some());
+            assert!(!u.slim());
+            assert!(u.canvases[1].pad.borrow().is_some() && u.canvases[1].back.borrow().is_some());
         }
+    }
+    #[test]
+    fn quiet_period_is_cancelled_by_even_one_new_draw() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let u = g.gpu.as_ref().unwrap();
+        let draw = || unsafe {
+            drop(u.pad(2560, 200).unwrap());
+            drop(u.back(2560, 200).unwrap());
+        };
+        let mark = || u.quiet_since.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(21)));
+        draw();
+        mark();
+        draw();
+        assert!(u.slim());
+        draw();
+        g.relax();
+        assert!(u.slim());
+        draw();
+        mark();
+        assert!(!u.slim());
+        assert!(u.canvases[1].pad.borrow().is_none() && u.canvases[1].back.borrow().is_none());
     }
     #[test]
     fn high_dpi_strip_resize_is_bucketed() {

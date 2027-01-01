@@ -18,14 +18,28 @@ pub struct Swap {
     face: Option<Face>,
 }
 /// 双缓冲 FLIP_SEQUENTIAL。D3D11 的 0 号用于绘制，1 号保留刚提交的帧。
-struct Face { dev: ID3D11Device, chain: IDXGISwapChain1, target: ID2D1Bitmap1, w: u32, h: u32 }
+struct Face { dev: ID3D11Device, chain: IDXGISwapChain1, target: Option<ID2D1Bitmap1>, w: u32, h: u32 }
 
 fn none() -> windows::core::Error { windows::core::Error::empty() }
 
 impl Swap {
+    /// 只供已经隐藏、无需 Shell 缩略图的图层使用。和 bind 一样由调用方保护设备，
+    /// 并保证不在绘制中。保留窗口和交换链，恢复前不能再取旧帧或局部更新。
+    pub(crate) fn shrink_hidden(&mut self) -> Result<()> {
+        let Some(f) = &mut self.face else { return Ok(()) };
+        // 即使 ResizeBuffers 失败，也要让下一次 bind 重新建立目标、整帧覆盖。
+        f.target = None;
+        if (f.w, f.h) != (1, 1) {
+            unsafe { f.chain.ResizeBuffers(0, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?; }
+            (f.w, f.h) = (1, 1);
+        }
+        Ok(())
+    }
+    fn active(&self) -> Option<&Face> { self.face.as_ref().filter(|f| f.target.is_some()) }
+
     /// 设置动画只在启动时借上一帧，复制后立即归还，不能跨 ResizeBuffers 持有。
     pub fn last_frame(&self, w: i32, h: i32) -> Option<ID3D11Texture2D> {
-        let f = self.face.as_ref().filter(|f| (f.w, f.h) == (w as u32, h as u32))?;
+        let f = self.active().filter(|f| (f.w, f.h) == (w as u32, h as u32))?;
         unsafe { f.chain.GetBuffer(1).ok() }
     }
 
@@ -38,6 +52,7 @@ impl Swap {
     /// 下一次 BeginDraw 前截取旧卡片。只复制卡片，不保留第三张面板纹理。
     pub fn snapshot(&self, dc: &ID2D1DeviceContext, rect: D2D_RECT_U) -> Result<ID2D1Bitmap> {
         let f = self.face.as_ref().ok_or_else(none)?;
+        let target = f.target.as_ref().ok_or_else(none)?;
         unsafe {
             // 1 号缓冲只读，不能作为 Direct2D 绘制目标。拷到卡片大小的只采样纹理。
             let prev = f.chain.GetBuffer::<ID3D11Texture2D>(1)?;
@@ -50,7 +65,7 @@ impl Swap {
             let part = part.ok_or_else(none)?;
             let region = D3D11_BOX { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, front: 0, back: 1 };
             f.dev.GetImmediateContext()?.CopySubresourceRegion(&part, 0, 0, 0, 0, &prev, 0, Some(&region));
-            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: f.target.GetPixelFormat(), dpiX: 96., dpiY: 96., ..Default::default() };
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: target.GetPixelFormat(), dpiX: 96., dpiY: 96., ..Default::default() };
             dc.CreateBitmapFromDxgiSurface(&part.cast::<IDXGISurface>()?, Some(&props))?.cast()
         }
     }
@@ -67,7 +82,7 @@ impl Swap {
         }
     }
     /// 手里有没有这么大的完整画面；没有就不能只画一块
-    pub fn ready(&self, dev: &ID3D11Device, w: i32, h: i32) -> bool { self.face.as_ref().is_some_and(|f| f.dev == *dev && (f.w, f.h) == (w as u32, h as u32)) }
+    pub fn ready(&self, dev: &ID3D11Device, w: i32, h: i32) -> bool { self.active().is_some_and(|f| f.dev == *dev && (f.w, f.h) == (w as u32, h as u32)) }
     pub fn bind(&mut self, dev: &ID3D11Device, dc: &ID2D1DeviceContext, w: i32, h: i32, partial: bool) -> Result<()> {
         if !self.ready(dev, w, h) {
             let (w, h) = (w as u32, h as u32);
@@ -76,7 +91,9 @@ impl Swap {
                     Some(f) if f.dev == *dev => {
                         // ResizeBuffers 前释放旧尺寸纹理和所有指向后缓冲的 D2D 引用。
                         drop(f.target);
-                        f.chain.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
+                        if (f.w, f.h) != (w, h) {
+                            f.chain.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
+                        }
                         f.chain
                     }
                     _ => {
@@ -88,7 +105,7 @@ impl Swap {
                     }
                 };
                 let target = crate::gfx::target_bitmap(dc, &chain.GetBuffer::<ID3D11Texture2D>(0)?)?;
-                self.face = Some(Face { dev: dev.clone(), chain, target, w, h });
+                self.face = Some(Face { dev: dev.clone(), chain, target: Some(target), w, h });
             }
         } else if partial {
             // 仅设置页局部重绘时需要从上一帧补齐未绘制的区域。
@@ -99,19 +116,19 @@ impl Swap {
                 dev.GetImmediateContext()?.CopyResource(&back, &prev);
             }
         }
-        unsafe { dc.SetTarget(&self.face.as_ref().ok_or_else(none)?.target); }
+        unsafe { dc.SetTarget(self.face.as_ref().and_then(|f| f.target.as_ref()).ok_or_else(none)?); }
         Ok(())
     }
     /// 整帧重绘时没有额外的纹理复制。
     pub fn present(&self) -> Result<()> {
-        let f = self.face.as_ref().ok_or_else(none)?;
+        let f = self.active().ok_or_else(none)?;
         unsafe {
             f.chain.Present(0, DXGI_PRESENT(0)).ok()
         }
     }
     /// 装饰图层不能因为呈现队列已满卡住主线程。false 表示留到下次动画帧重试。
     pub fn present_now(&self) -> Result<bool> {
-        let f = self.face.as_ref().ok_or_else(none)?;
+        let f = self.active().ok_or_else(none)?;
         let hr = unsafe { f.chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
         if hr == DXGI_ERROR_WAS_STILL_DRAWING { return Ok(false); }
         hr.ok().map(|_| true)
@@ -171,7 +188,7 @@ impl Swap {
     /// 自检用：读回完整画面
     #[cfg(any(test, feature = "shot"))]
     pub fn read(&self, to: &mut [u8]) {
-        let Some(f) = &self.face else { return };
+        let Some(f) = self.active() else { return };
         unsafe {
             let Ok(ctx) = f.dev.GetImmediateContext() else { return };
             let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -187,5 +204,32 @@ impl Swap {
             for (y, row) in to.chunks_exact_mut(n).enumerate().take(f.h as usize) { row.copy_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), n)); }
             ctx.Unmap(&back, 0);
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "shot")))]
+#[test]
+#[ignore = "需要硬件显卡和窗口站，在隐藏图层上验证交换链缩小和恢复"]
+fn hidden_overlay_restores_full_frame_after_shrink() {
+    use crate::gfx::{Gfx, R, RENDER_GPU, Surface, rgba};
+    let g = Gfx::new(RENDER_GPU).unwrap();
+    let mut s = Surface::overlay(&g, windows::core::w!("STATIC"), 1.25).unwrap();
+    let hwnd = s.hwnd;
+    assert!(s.direct() && s.rest_overlay()); // 尚未创建交换链时直接成功
+    for (w, h, color, expected) in [
+        (800, 600, 0x124578, [120, 69, 18, 255]),
+        (800, 600, 0x783412, [18, 52, 120, 255]),
+        (640, 480, 0x00ff00, [0, 255, 0, 255]),
+    ] {
+        s.place(0, 0, w, h);
+        let r = R::new(0., 0., w as f32 / s.scale, h as f32 / s.scale);
+        assert!(s.draw_hidden(&g, 255, |g| g.fill(r, 0., rgba(color, 1.))));
+        assert!(s.direct() && s.prefs_frame().is_some());
+        let pixels = s.test_pixels();
+        assert_eq!(pixels[..4], expected);
+        assert_eq!(pixels[pixels.len() - 4..], expected);
+        assert!(s.rest_overlay() && s.rest_overlay());
+        assert_eq!((s.hwnd, s.w, s.h), (hwnd, 1, 1));
+        assert!(s.prefs_frame().is_none());
     }
 }
