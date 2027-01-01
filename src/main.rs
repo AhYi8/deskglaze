@@ -188,6 +188,7 @@ pub const NOTE_CLIP_COPIED: usize = 86;
 pub const NOTE_CLIP_COPY_FAIL: usize = 87;
 pub const NOTE_CLIP_PREVIEW: usize = 88;
 pub const NOTE_BAR_EDGE: usize = 89;
+pub const NOTE_FOLDER: usize = 90;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -539,7 +540,7 @@ fn main() {
                 Some("task-manager") => helper::pick_file(Some(t!("set.manager.choose"))),
                 Some("idle-player") => helper::pick_file(Some(t!("set.player.choose"))),
                 Some("font") => helper::pick_font(args.get(2).map(String::as_str).unwrap_or("")),
-                Some(k) => helper::pick_many(k == "folder", k == "custom-apps"),
+                Some(k) => helper::pick_many(k),
                 None => helper::pick_file(None),
             }
             return;
