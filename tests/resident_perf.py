@@ -8,6 +8,9 @@ python tests/resident_perf.py --exe TEST.exe --json no-plugins.json
 python tests/resident_perf.py --exe TEST.exe --wall examples/plugins/js-island/logo.png --seconds 78 --warmup 68 --json wall.json
 python tests/resident_perf.py --exe APP.exe --hidden-layer --json layer.json
 
+For A/B comparisons use --fixed-names on both runs. The executable basename
+alone can change driver allocations on Windows. Warm each image name first.
+Use --minutes --seconds 167 --warmup 153 for two top-bar updates and cleanups.
 Use --baseline OLD.json for an exact frame check against the same workload.
 If the hashes differ, repeat both runs with separate --pixels directories to
 inspect the raw BGRA buffers. Do not time the export runs. The 4K fixture
@@ -21,8 +24,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import ExitStack
@@ -241,6 +246,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=52)
     parser.add_argument("--wall", type=Path, help="retain a desktop wallpaper sample in the UI fixture")
     parser.add_argument("--qhd", action="store_true", help="use a 2560x1440 screen at 150%% scaling")
+    parser.add_argument("--fixed-names", action="store_true", help="copy executables to stable names in the isolated test directory")
     parser.add_argument("--minutes", action="store_true", help="redraw the top bar every 60 seconds")
     parser.add_argument("--warmup", type=int, default=32)
     parser.add_argument("--json", type=Path, required=True)
@@ -261,10 +267,18 @@ if __name__ == "__main__":
         args.pixels.mkdir(parents=True)
     args.json.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.json.resolve().parent) as temp:
+        if args.fixed_names:
+            name = "deskglaze-host.exe" if args.hidden_layer else "deskglaze-bench.exe"
+            args.exe = shutil.copyfile(args.exe, Path(temp) / name)
+            if args.host:
+                args.host = shutil.copyfile(args.host, Path(temp) / "deskglaze-host.exe")
         data = measure(args, temp)
+        data["image_names"] = [args.exe.name] + ([args.host.name] if args.host else [])
     args.json.write_text(json.dumps(data, indent=2), encoding="utf-8")
     if args.baseline:
         before = json.loads(args.baseline.read_text(encoding="utf-8"))
+        if before.get("image_names", data["image_names"]) != data["image_names"]:
+            print("Different executable names can affect memory. Recheck both builds with --fixed-names.", file=sys.stderr)
         if (len(before["pids"]) != len(data["pids"]) or len(before["samples"]) != len(data["samples"])
                 or any(before.get(k) != data.get(k) for k in ("logical_cpus", "warmup", "dock", "wall", "display", "minutes"))):
             raise RuntimeError("Different workload")
