@@ -2034,6 +2034,8 @@ impl App {
         if changed || self.dock.items.is_empty() { self.sync_dock(); } else { self.sync_tray_dock(); }
         self.check_icons();
         self.busy_tick();
+        // 窗口退到托盘时句柄可能仍有效，首次进度也可能早于窗口枚举。
+        if changed && self.island.is_some() && self.feat("jobs") { self.isle_progress(); }
         if let Some(h) = focus_new { tasks::activate(h); }
         // 只在看得见的内容变化时重绘（有些应用的标题每秒变很多次）
         let mut names = String::new();

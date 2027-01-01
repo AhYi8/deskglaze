@@ -1739,7 +1739,7 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     },
                     None => {
                         SetTimer(Some(h), 1, 2500, None);
-                        prune_tasks();
+                        if let Some(n) = prune_tasks() { tell_ui(n); }
                         let (pruned, restored) = {
                             let mut icons = ICONS.lock().unwrap();
                             let pruned = prune_orphans(&mut icons);
@@ -1815,11 +1815,17 @@ pub fn heed(h: isize, what: u32, v: isize) -> Option<usize> {
     t.news(was, BADGES.load(Ordering::Relaxed))
 }
 
-/// 窗口可能在发来结束消息前就关闭。跟托盘图标一起清理，不等积到 64 个才检查。
-fn prune_tasks() {
+/// 窗口可能在发来结束消息前就关闭。清掉进度或角标后也要通知界面，避免灵动岛保留最后一帧。
+fn prune_tasks() -> Option<usize> {
     let live = |k: &isize| unsafe { IsWindow(Some(HWND(*k as _))) }.as_bool();
-    TASKS.lock().unwrap().retain(|k, _| live(k));
+    let mut changed = false;
+    TASKS.lock().unwrap().retain(|k, t| {
+        let keep = live(k);
+        changed |= !keep && (t.has_progress() || t.overlay);
+        keep
+    });
     PICS.lock().unwrap().retain(|k, _| live(k));
+    changed.then_some(crate::NOTE_TASKS)
 }
 
 unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -3298,15 +3304,20 @@ mod task_tests {
     }
 
     #[test]
-    fn progress_dies_with_the_window_even_with_a_small_cache() {
-        let h = unsafe { CreateWindowExW(Default::default(), w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
-        let id = h.0 as isize;
-        assert_eq!(heed(id, 64, 32767), Some(crate::NOTE_TASKS));
-        prune_tasks();
-        assert!(TASKS.lock().unwrap()[&id].has_progress());
-        unsafe { DestroyWindow(h).unwrap(); }
-        prune_tasks();
-        assert!(!TASKS.lock().unwrap().contains_key(&id));
+    fn closing_a_progress_window_notifies_the_ui_once_even_when_paused_at_zero() {
+        let update = Some(crate::NOTE_TASKS);
+        for (what, value) in [(64, 32767), (65, 8)] {
+            let h = unsafe { CreateWindowExW(Default::default(), w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+            let id = h.0 as isize;
+            assert_eq!(heed(id, what, value), update);
+            assert_eq!(prune_tasks(), None);
+            assert!(TASKS.lock().unwrap()[&id].has_progress());
+            // 没有发 NOPROGRESS 就退出，单靠清理也要让灵动岛重新读取任务。
+            unsafe { DestroyWindow(h).unwrap(); }
+            assert_eq!(prune_tasks(), update);
+            assert!(!TASKS.lock().unwrap().contains_key(&id));
+            assert_eq!(prune_tasks(), None);
+        }
     }
 
     #[test]
