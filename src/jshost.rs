@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use crate::live::{Fed, Feed};
@@ -584,6 +584,45 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
     format!("[{}]", items.join(","))
 }
 
+/// 直连渲染管道专用零拷贝有界队列：只传递已格式化的 `{"t":"layer",...}\n` 单行，跳过 Feed::sort 扫描与二次拷贝。
+struct DirectPipe {
+    q: Mutex<(VecDeque<String>, usize, bool)>,
+    bell: Condvar,
+}
+impl DirectPipe {
+    const MAX_LINES: usize = 128;
+    const MAX_BYTES: usize = 4 << 20;
+    fn new() -> Self { Self { q: Mutex::new((VecDeque::new(), 0, false)), bell: Condvar::new() } }
+    fn send_owned(&self, line: String) -> Fed {
+        let mut q = self.q.lock().unwrap();
+        if q.2 { return Fed::Shut; }
+        if !q.0.is_empty() && (q.0.len() >= Self::MAX_LINES || q.1 + line.len() > Self::MAX_BYTES) {
+            return Fed::Full;
+        }
+        q.1 += line.len();
+        q.0.push_back(line);
+        self.bell.notify_one();
+        Fed::New
+    }
+    fn pull(&self) -> Option<String> {
+        let mut q = self.q.lock().unwrap();
+        loop {
+            if let Some(s) = q.0.pop_front() {
+                q.1 -= s.len();
+                return Some(s);
+            }
+            if q.2 { return None; }
+            q = self.bell.wait(q).unwrap();
+        }
+    }
+    fn shut(&self, drop_pending: bool) {
+        let mut q = self.q.lock().unwrap();
+        q.2 = true;
+        if drop_pending { q.0.clear(); q.1 = 0; }
+        self.bell.notify_all();
+    }
+}
+
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
@@ -601,7 +640,7 @@ struct Shared {
     motion: Option<(f32, f32)>,
     renderer: Option<crate::layer::Renderer>,
     /// 宿主→渲染进程直连图层写队列（仅在主程序完成首帧握手后开启，绕开主进程管道中转）
-    direct: Option<Arc<Feed>>,
+    direct: Option<Arc<DirectPipe>>,
     /// 等着写盘的数据和最晚什么时候写；磁盘上现在那份的摘要
     store: Option<String>, save_at: Option<Instant>, saved: Option<u64>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
@@ -1040,7 +1079,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
             return Ok(());
         }
         if q.says.len() >= SAYS { return Ok(()); }
-        let mut line = String::with_capacity(48 + q.id.len() + short.len() + v.len());
+        let mut line = String::with_capacity(49 + q.id.len() + short.len() + v.len());
         line.push_str("{\"t\":\"layer\",\"id\":");
         if q.quoted_id.is_empty() { write_quoted(&mut line, &q.id); } else { line.push_str(&q.quoted_id); }
         line.push_str(",\"name\":");
@@ -1053,9 +1092,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         }
         line.push('}');
         if let Some(df) = q.direct.as_ref().filter(|_| q.bridge) {
-            match df.send(&line) {
+            line.push('\n');
+            match df.send_owned(line) {
                 Fed::New | Fed::Over | Fed::Full => return Ok(()),
-                Fed::Shut => { q.direct = None; }
+                Fed::Shut => {
+                    q.direct = None;
+                    return Ok(());
+                }
             }
         }
         q.says.push(line);
@@ -1392,7 +1435,7 @@ struct MotionMsg<'a> {
     x: Option<f64>,
     y: Option<f64>,
 }
-struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant>, direct: Option<(String, Arc<Feed>)> }
+struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant>, direct: Option<(String, Arc<DirectPipe>)> }
 impl Drop for Host {
     fn drop(&mut self) {
         if let Some((_, df)) = self.direct.take() { df.shut(false); }
@@ -1523,16 +1566,11 @@ impl Host {
                     if self.direct.is_none() {
                         use std::os::windows::io::FromRawHandle;
                         let mut w = unsafe { std::fs::File::from_raw_handle(pipe as _) };
-                        let df = Arc::new(Feed::new(128, 4 << 20));
+                        let df = Arc::new(DirectPipe::new());
                         let q = df.clone();
                         let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-                            let mut buf = Vec::new();
                             while let Some(s) = q.pull() {
-                                buf.clear();
-                                buf.reserve(s.len() + 1);
-                                buf.extend_from_slice(s.as_bytes());
-                                buf.push(b'\n');
-                                if w.write_all(&buf).is_err() {
+                                if w.write_all(s.as_bytes()).is_err() {
                                     q.shut(true);
                                     break;
                                 }

@@ -325,228 +325,387 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
     } else { vec![] };
     Line { text: clean("text", 80), compact: clean("compactText", 40), priority: word(o,"priority").parse::<u8>().ok().map(|n|n.min(100)), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
-/// 图层热路径直接用 serde_json 一次解析，绕开 WinRT JsonObject::Parse 与逐字段 COM 查询。
+/// 图层热路径直接用 serde_json 单遍流式解析（不再先切 RawValue 再二次/三次重扫 draw），
 /// 遇到非常规写法返回 None，交回 parse_all 保持完全兼容。
 fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
-    use serde_json::value::RawValue;
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     use std::borrow::Cow;
-    fn some_raw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
-        Ok(Some(serde::Deserialize::deserialize(d)?))
-    }
-    #[derive(serde::Deserialize)]
-    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
-    #[derive(serde::Deserialize)]
-    #[serde(bound(deserialize = "'de: 'a"))]
-    struct LayerFields<'a> {
-        #[serde(default, deserialize_with = "some_raw")] x: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] y: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] w: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] h: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] opacity: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] scale: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] rotate: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] glass: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] near: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] material: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] alpha: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] blur: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] hit: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] level: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] screen: Option<&'a RawValue>,
-        #[serde(default, rename = "acceptDrop", deserialize_with = "some_raw")] accept_drop: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] draw: Option<&'a RawValue>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(bound(deserialize = "'de: 'a"))]
-    struct Whole<'a> {
-        t: &'a str,
-        #[serde(default, borrow)] id: Option<Cow<'a, str>>,
-        #[serde(default, deserialize_with = "some_raw")] name: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] mx: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] my: Option<&'a RawValue>,
-        #[serde(default, deserialize_with = "some_raw")] v: Option<&'a RawValue>,
-    }
-    let m: Whole = serde_json::from_str(s).ok()?;
-    if m.t != "layer" { return None; }
-    if let Some(want) = expected_id {
-        if m.id.as_deref() != Some(want) { return None; }
-    }
-    let num = |raw: &RawValue| -> Result<Option<f32>, ()> {
-        let g = raw.get();
-        let b = g.as_bytes().first().copied();
-        let v = match b {
-            Some(b'n') => return Ok(None),
-            Some(b'-') | Some(b'0'..=b'9') => g.parse::<f32>().ok(),
-            Some(b'"') => serde_json::from_str::<Cow<str>>(g).ok().and_then(|s| s.parse::<f32>().ok()),
-            _ => return Err(()),
-        };
-        Ok(v.filter(|x| x.is_finite()).map(|x| x.clamp(-20000.0, 20000.0)))
-    };
-    let opt_num = |o: Option<&RawValue>| -> Result<Option<f32>, ()> {
-        match o { None => Ok(None), Some(r) => num(r) }
-    };
-    let name_str: String = match m.name {
-        None => String::new(),
-        Some(r) => {
-            let g = r.get();
-            match g.as_bytes().first().copied() {
-                Some(b'n') => String::new(),
-                Some(b'"') => serde_json::from_str::<Cow<str>>(g).ok()?.chars().take(40).collect(),
-                _ => return None,
-            }
-        }
-    };
-    let id = if expected_id.is_some() { String::new() } else { m.id.map(Cow::into_owned).unwrap_or_default() };
-    let coord = |o: Option<&RawValue>| -> Option<f32> {
-        let g = o?.get();
-        if !matches!(g.as_bytes().first().copied(), Some(b'-' | b'0'..=b'9')) { return None; }
-        g.parse::<f64>().ok().map(|v| v as f32).filter(|v| v.is_finite())
-    };
-    let motion = coord(m.mx).zip(coord(m.my));
-    let Some(vr) = m.v else {
-        return Some(Msg { id, what: What::Layer(crate::layer::Put { name: name_str, motion, gone: true, ..Default::default() }) });
-    };
-    let vg = vr.get();
-    if vg == "null" || !vg.starts_with('{') {
-        return if vg == "null" {
-            Some(Msg { id, what: What::Layer(crate::layer::Put { name: name_str, motion, gone: true, ..Default::default() }) })
-        } else { None };
-    }
-    let f: LayerFields = serde_json::from_str(vg).ok()?;
-    let material = match f.material {
-        None => None,
-        Some(r) => {
-            let g = r.get();
-            if g == "null" { Some(None) }
-            else if g.starts_with('"') {
-                use crate::config::{FROST, LIQUID, CLEAR, SOLID};
-                let s: Cow<str> = serde_json::from_str(g).ok()?;
-                match s.as_ref() {
-                    "follow" => Some(None), "frost" => Some(Some(FROST)), "liquid" => Some(Some(LIQUID)),
-                    "clear" => Some(Some(CLEAR)), "solid" => Some(Some(SOLID)), _ => None,
+    use std::fmt;
+
+    struct OptNum(Option<f32>);
+    impl<'de> serde::Deserialize<'de> for OptNum {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptNum;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("number, numeric string, or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptNum(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptNum(None)) }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(OptNum(Some((v as f32).clamp(-20000.0, 20000.0))))
                 }
-            } else { None }
-        }
-    };
-    let unit = |o: Option<&RawValue>| -> Option<Option<f32>> {
-        let g = o?.get();
-        if g == "null" { return Some(None); }
-        if !matches!(g.as_bytes().first().copied(), Some(b'-' | b'0'..=b'9')) { return None; }
-        let n = g.parse::<f64>().ok()?;
-        n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
-    };
-    let draw = match f.draw {
-        None => None,
-        Some(r) => {
-            let g = r.get();
-            if g == "null" { None } else {
-                let list = match g.as_bytes().first().copied() {
-                    Some(b'[') => {
-                        struct DrawOps(Vec<crate::canvas::Op>);
-                        impl<'de> serde::Deserialize<'de> for DrawOps {
-                            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                                struct V;
-                                impl<'de> serde::de::Visitor<'de> for V {
-                                    type Value = DrawOps;
-                                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                                        f.write_str("draw ops array or string")
-                                    }
-                                    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-                                        Ok(DrawOps(crate::canvas::parse(s)))
-                                    }
-                                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                                        let mut ops = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(crate::canvas::MAX));
-                                        let mut seen = 0usize;
-                                        while seen < crate::canvas::MAX {
-                                            let Some(s) = seq.next_element::<Cow<'de, str>>()? else { break };
-                                            seen += 1;
-                                            let parsed = if s.contains(';') {
-                                                crate::canvas::op(&s.replace(';', "；"))
-                                            } else {
-                                                crate::canvas::op(&s)
-                                            };
-                                            if let Some(op) = parsed { ops.push(op); }
-                                        }
-                                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                                        Ok(DrawOps(ops))
-                                    }
-                                }
-                                d.deserialize_any(V)
-                            }
-                        }
-                        serde_json::from_str::<DrawOps>(g).ok()?.0
-                    }
-                    Some(b'"') => {
-                        let s: Cow<str> = serde_json::from_str(g).ok()?;
-                        crate::canvas::parse(&s)
-                    }
-                    _ => return None,
-                };
-                Some(list)
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(OptNum(Some((v as f32).clamp(-20000.0, 20000.0))))
+                }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    let x = v as f32;
+                    Ok(OptNum(x.is_finite().then(|| x.clamp(-20000.0, 20000.0))))
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(OptNum(s.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(-20000.0, 20000.0))))
+                }
             }
+            d.deserialize_any(V)
         }
-    };
-    let hit = match f.hit {
-        None => None,
-        Some(r) => match r.get() {
-            "true" | "1" | "\"1\"" => Some(true),
-            "false" | "0" | "\"0\"" => Some(false),
-            "null" => None,
-            _ => return None,
-        },
-    };
-    let deep = match f.level {
-        None => None,
-        Some(r) => {
-            let g = r.get();
-            if g == "null" { None }
-            else if g.starts_with('"') {
-                let s: Cow<str> = serde_json::from_str(g).ok()?;
-                Some(s == "desktop")
-            } else { return None; }
+    }
+    fn some_opt_num<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<f32>>, D::Error> {
+        Ok(Some(OptNum::deserialize(d)?.0))
+    }
+    struct OptCoord(Option<f32>);
+    impl<'de> serde::Deserialize<'de> for OptCoord {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptCoord;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("coord") }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptCoord(Some(v as f32))) }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptCoord(Some(v as f32))) }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    let x = v as f32;
+                    Ok(OptCoord(x.is_finite().then_some(x)))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptCoord(None)) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(OptCoord(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
+                    Ok(OptCoord(None))
+                }
+            }
+            d.deserialize_any(V)
         }
-    };
-    let screen = match f.screen {
-        None => None,
-        Some(r) => {
-            let g = r.get();
-            if g == "null" { Some(String::new()) }
-            else if g.starts_with('"') {
-                let s: Cow<str> = serde_json::from_str(g).ok()?;
-                Some(s.chars().take(40).collect())
-            } else { return None; }
+    }
+    struct OptUnit(Option<f32>);
+    impl<'de> serde::Deserialize<'de> for OptUnit {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptUnit;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("unit float or null") }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptUnit(Some((v as f64).clamp(0.0, 1.0) as f32))) }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptUnit(Some((v as f64).clamp(0.0, 1.0) as f32))) }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> { Ok(OptUnit(v.is_finite().then(|| v.clamp(0.0, 1.0) as f32))) }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(OptUnit(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
+                    Ok(OptUnit(None))
+                }
+            }
+            d.deserialize_any(V)
         }
+    }
+    fn some_opt_unit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<f32>>, D::Error> {
+        Ok(Some(OptUnit::deserialize(d)?.0))
+    }
+    struct OptMat(Option<u8>);
+    impl<'de> serde::Deserialize<'de> for OptMat {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptMat;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("material or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptMat(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptMat(None)) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    use crate::config::{CLEAR, FROST, LIQUID, SOLID};
+                    match s {
+                        "follow" => Ok(OptMat(None)),
+                        "frost" => Ok(OptMat(Some(FROST))),
+                        "liquid" => Ok(OptMat(Some(LIQUID))),
+                        "clear" => Ok(OptMat(Some(CLEAR))),
+                        "solid" => Ok(OptMat(Some(SOLID))),
+                        _ => Err(de::Error::custom("bad material")),
+                    }
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn some_opt_mat<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u8>>, D::Error> {
+        Ok(Some(OptMat::deserialize(d)?.0))
+    }
+    struct OptHit(Option<bool>);
+    impl<'de> serde::Deserialize<'de> for OptHit {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptHit;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("bool, 0/1, or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptHit(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptHit(None)) }
+                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(OptHit(Some(v))) }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    match v { 1 => Ok(OptHit(Some(true))), 0 => Ok(OptHit(Some(false))), _ => Err(de::Error::custom("bad hit")) }
+                }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    match v { 1 => Ok(OptHit(Some(true))), 0 => Ok(OptHit(Some(false))), _ => Err(de::Error::custom("bad hit")) }
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    match s { "1" => Ok(OptHit(Some(true))), "0" => Ok(OptHit(Some(false))), _ => Err(de::Error::custom("bad hit")) }
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_hit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> { Ok(OptHit::deserialize(d)?.0) }
+    struct OptLevel(Option<bool>);
+    impl<'de> serde::Deserialize<'de> for OptLevel {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptLevel;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("level or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptLevel(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptLevel(None)) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> { Ok(OptLevel(Some(s == "desktop"))) }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_level<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> { Ok(OptLevel::deserialize(d)?.0) }
+    struct OptScreen(Option<String>);
+    impl<'de> serde::Deserialize<'de> for OptScreen {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptScreen;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("screen or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptScreen(Some(String::new()))) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptScreen(Some(String::new()))) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(OptScreen(Some(s.chars().take(40).collect())))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_screen<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> { Ok(OptScreen::deserialize(d)?.0) }
+    struct OptName(String);
+    impl<'de> serde::Deserialize<'de> for OptName {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = OptName;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("name or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptName(String::new())) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptName(String::new())) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(OptName(s.chars().take(40).collect()))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    struct AcceptFiles(bool);
+    impl<'de> serde::Deserialize<'de> for AcceptFiles {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = AcceptFiles;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("acceptDrop") }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut ok = false;
+                    let mut i = 0usize;
+                    while let Some(elem) = seq.next_element::<Cow<'de, str>>()? {
+                        if i < 8 && elem == "files" { ok = true; }
+                        i += 1;
+                    }
+                    Ok(AcceptFiles(ok))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(AcceptFiles(false)) }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
+                    Ok(AcceptFiles(false))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_files<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> { Ok(Some(AcceptFiles::deserialize(d)?.0)) }
+    struct DrawOps(Option<Vec<crate::canvas::Op>>);
+    impl<'de> serde::Deserialize<'de> for DrawOps {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = DrawOps;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("draw ops array, string, or null") }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(DrawOps(None)) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(DrawOps(None)) }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    Ok(DrawOps(Some(crate::canvas::parse(s))))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut ops = Vec::with_capacity(64);
+                    let mut seen = 0usize;
+                    while seen < crate::canvas::MAX {
+                        let Some(s) = seq.next_element::<Cow<'de, str>>()? else { break };
+                        seen += 1;
+                        let parsed = if s.contains(';') {
+                            crate::canvas::op(&s.replace(';', "；"))
+                        } else {
+                            crate::canvas::op(&s)
+                        };
+                        if let Some(op) = parsed { ops.push(op); }
+                    }
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(DrawOps(Some(ops)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    fn opt_draw<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<crate::canvas::Op>>, D::Error> {
+        Ok(DrawOps::deserialize(d)?.0)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct LayerFields {
+        #[serde(default, deserialize_with = "some_opt_num")] x: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] y: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] w: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] h: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] opacity: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] scale: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] rotate: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] glass: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_num")] near: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_mat")] material: Option<Option<u8>>,
+        #[serde(default, deserialize_with = "some_opt_unit")] alpha: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "some_opt_unit")] blur: Option<Option<f32>>,
+        #[serde(default, deserialize_with = "opt_hit")] hit: Option<bool>,
+        #[serde(default, deserialize_with = "opt_level")] level: Option<bool>,
+        #[serde(default, deserialize_with = "opt_screen")] screen: Option<String>,
+        #[serde(default, rename = "acceptDrop", deserialize_with = "opt_files")] accept_drop: Option<bool>,
+        #[serde(default, deserialize_with = "opt_draw")] draw: Option<Vec<crate::canvas::Op>>,
+    }
+
+    struct WholeSeed<'a>(Option<&'a str>);
+    enum ParsedV { Gone, Fields(Box<LayerFields>) }
+    struct ParsedWhole {
+        id: String,
+        name: String,
+        mx: Option<f32>,
+        my: Option<f32>,
+        v: Option<ParsedV>,
+    }
+    impl<'de> de::DeserializeSeed<'de> for WholeSeed<'_> {
+        type Value = Option<ParsedWhole>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct V<'a>(Option<&'a str>);
+            impl<'de> Visitor<'de> for V<'_> {
+                type Value = Option<ParsedWhole>;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("layer envelope") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut t_ok: Option<bool> = None;
+                    let mut id_ok: Option<bool> = self.0.is_none().then_some(true);
+                    let mut id: Option<String> = None;
+                    let mut name = String::new();
+                    let mut mx = None;
+                    let mut my = None;
+                    let mut v: Option<ParsedV> = None;
+                    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                        match k.as_ref() {
+                            "t" => {
+                                let tv = map.next_value::<Cow<'de, str>>()?;
+                                t_ok = Some(tv == "layer");
+                            }
+                            "id" => {
+                                let iv = map.next_value::<Option<Cow<'de, str>>>()?;
+                                if let Some(want) = self.0 {
+                                    id_ok = Some(iv.as_deref() == Some(want));
+                                } else {
+                                    id = iv.map(Cow::into_owned);
+                                }
+                            }
+                            "name" => { name = map.next_value::<OptName>()?.0; }
+                            "mx" => { mx = map.next_value::<OptCoord>()?.0; }
+                            "my" => { my = map.next_value::<OptCoord>()?.0; }
+                            "v" => {
+                                if t_ok == Some(false) || id_ok == Some(false) {
+                                    let _ = map.next_value::<de::IgnoredAny>()?;
+                                    v = None;
+                                } else {
+                                    let f = map.next_value::<Option<LayerFields>>()?;
+                                    v = Some(match f {
+                                        None => ParsedV::Gone,
+                                        Some(f) => ParsedV::Fields(Box::new(f)),
+                                    });
+                                }
+                            }
+                            _ => { let _ = map.next_value::<de::IgnoredAny>()?; }
+                        }
+                    }
+                    if t_ok != Some(true) || id_ok != Some(true) { return Ok(None); }
+                    Ok(Some(ParsedWhole { id: id.unwrap_or_default(), name, mx, my, v }))
+                }
+            }
+            d.deserialize_map(V(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(s);
+    let parsed = de::DeserializeSeed::deserialize(WholeSeed(expected_id), &mut de).ok()??;
+    if de.end().is_err() { return None; }
+    let motion = parsed.mx.zip(parsed.my);
+    let f = match parsed.v {
+        None | Some(ParsedV::Gone) => {
+            return Some(Msg {
+                id: parsed.id,
+                what: What::Layer(crate::layer::Put { name: parsed.name, motion, gone: true, ..Default::default() }),
+            });
+        }
+        Some(ParsedV::Fields(f)) => *f,
     };
-    let files = f.accept_drop.map(|r| {
-        let g = r.get();
-        if !g.starts_with('[') { return false; }
-        serde_json::from_str::<Vec<Text>>(g).ok()
-            .is_some_and(|a| a.iter().take(8).any(|v| v.0 == "files"))
-    });
-    let glass = match f.glass { None => None, Some(r) => Some(num(r).ok()?.unwrap_or(-1.0)) };
-    let near = match f.near { None => None, Some(r) => Some(num(r).ok()?.unwrap_or(0.0)) };
     Some(Msg {
-        id,
+        id: parsed.id,
         what: What::Layer(crate::layer::Put {
-            name: name_str,
+            name: parsed.name,
             motion,
-            material,
-            opacity: opt_num(f.opacity).ok()?,
-            scale: opt_num(f.scale).ok()?,
-            rotate: opt_num(f.rotate).ok()?,
-            files,
-            alpha: unit(f.alpha),
-            blur: unit(f.blur),
-            x: opt_num(f.x).ok()?,
-            y: opt_num(f.y).ok()?,
-            w: opt_num(f.w).ok()?,
-            h: opt_num(f.h).ok()?,
-            draw,
-            hit,
-            deep,
-            glass,
-            near,
-            screen,
+            material: f.material,
+            opacity: f.opacity.flatten(),
+            scale: f.scale.flatten(),
+            rotate: f.rotate.flatten(),
+            files: f.accept_drop,
+            alpha: f.alpha,
+            blur: f.blur,
+            x: f.x.flatten(),
+            y: f.y.flatten(),
+            w: f.w.flatten(),
+            h: f.h.flatten(),
+            draw: f.draw,
+            hit: f.hit,
+            deep: f.level,
+            glass: f.glass.map(|o| o.unwrap_or(-1.0)),
+            near: f.near.map(|o| o.unwrap_or(0.0)),
+            screen: f.screen,
             gone: false,
         }),
     })
@@ -1591,7 +1750,18 @@ mod tests {
             "t": "layer", "id": "audio-visualizer", "name": "rects",
             "v": { "x": 120, "y": 900, "w": 800, "h": 120, "hit": false, "draw": rect_ops }
         }).to_string();
-        for (label, s) in [("bars+curveu", msg.as_str()), ("64_rects", msg_rects.as_str())] {
+        let beats_ops: Vec<String> = (0..340).map(|i| {
+            if i % 5 == 0 {
+                format!("circle {:.1} {:.1} 2.4 #70F6FF39", 10.0 + i as f32 * 3.5, 42.0 + (i % 17) as f32)
+            } else {
+                format!("rect {:.1} {:.1} 4.2 {:.1} 2.1 #FFA7CF", 8.0 + i as f32 * 3.5, 22.0 + (i % 9) as f32, 6.0 + (i % 35) as f32)
+            }
+        }).collect();
+        let msg_beats = serde_json::json!({
+            "t": "layer", "id": "dock-beats", "name": "beats-1",
+            "v": { "x": 120, "y": 900, "w": 1200, "h": 120, "hit": false, "near": 8, "opacity": 0.95, "draw": beats_ops }
+        }).to_string();
+        for (label, s) in [("bars+curveu", msg.as_str()), ("64_rects", msg_rects.as_str()), ("beats_340", msg_beats.as_str())] {
             assert_eq!(parse_layer_fast(s), parse_all(s));
             let n = 5000usize;
             let t0 = Instant::now();

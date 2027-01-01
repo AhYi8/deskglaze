@@ -326,7 +326,7 @@ struct Init {
 }
 
 fn session(r: File, output: File, mut direct_r: Option<File>) -> io::Result<()> {
-    let mut r = BufReader::new(r);
+    let mut r = BufReader::with_capacity(64 * 1024, r);
     let mut line = String::new();
     (&mut r).take(LINE).read_line(&mut line)?;
     let Init {
@@ -371,7 +371,7 @@ fn session(r: File, output: File, mut direct_r: Option<File>) -> io::Result<()> 
                         let sub = renderer.direct();
                         let expected = id.clone();
                         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-                            let mut dr = BufReader::new(dr);
+                            let mut dr = BufReader::with_capacity(64 * 1024, dr);
                             let mut dline = String::new();
                             loop {
                                 dline.clear();
