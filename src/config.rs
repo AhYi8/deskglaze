@@ -153,7 +153,7 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false, lens_extreme = false,
+        desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
     }
     num {
         dock_dot_opacity = 1.0, 0.0, 1.0;

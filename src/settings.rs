@@ -1571,10 +1571,7 @@ impl App {
         r.head(t!("set.global.material"));
         self.material(r);
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
-        if self.cfg.any_liquid() {
-            r.slide(t!("set.lens.power"), "lens_power", pc);
-            r.switch(t!("set.lens.extreme"), t!("set.lens.extreme.sub"), self.cfg.lens_extreme, Act::Toggle("lens_extreme"));
-        }
+        if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
         r.head(t!("set.edge"));
         r.dropdown(t!("set.finish"), "finish", &crate::config::FINISHES);

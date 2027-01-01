@@ -3225,15 +3225,14 @@ impl App {
         self.isle_top();
     }
 
-    /// 同步双模式实时液态玻璃引擎与各屏 Dock 的折射子层 / WDA_EXCLUDEFROMCAPTURE 标记
+    /// 同步壁纸层实时液态玻璃引擎与各屏 Dock 的折射子层
     pub fn sync_lens(&mut self) {
         let mut wants = false;
         if !cfg!(feature = "shot") {
             self.each(|a| wants |= a.cfg.dock_bends());
         }
-        let extreme = self.cfg.lens_extreme;
         let running = if wants {
-            crate::lens::sync(true, extreme, self.g.shared_d3d(), self.ctl)
+            crate::lens::sync(true, self.g.shared_d3d(), self.ctl)
         } else {
             crate::lens::stop();
             false
@@ -3241,7 +3240,6 @@ impl App {
         self.each(|a| {
             let on = running && a.cfg.dock_bends();
             a.dock.surf.attach_lens(&a.g, on);
-            a.dock.surf.set_lens_exclude(on && extreme);
         });
         self.dirty_docks();
     }

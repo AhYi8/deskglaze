@@ -1271,7 +1271,7 @@ impl App {
             }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 && !*over_win && !lens_live { g.origin.set(Some((ox, oy, s))); }
-            g.no_static_refract.set(lens_live || crate::lens::is_extreme());
+            g.no_static_refract.set(lens_live);
             g.lens_active.set(lens_live);
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
             let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);

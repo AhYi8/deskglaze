@@ -1446,7 +1446,7 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlassShape { Single([f32; 4], f32), Cards(i32, i32) }
 
-struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>>, lens: RefCell<Option<(crate::lens::Pane, SpriteVisual, CompositionBrush)>> }
+struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>>, lens: RefCell<Option<(crate::lens::Pane, SpriteVisual, CompositionBrush)>>, lens_vis: std::cell::Cell<bool> }
 
 /// 滚动中的大部分卡片只有上下边界改变。缓存上次提交的数值，不缓存像素。
 struct GlassCard {
@@ -1540,8 +1540,6 @@ pub struct Surface {
     motion: std::cell::Cell<Option<(Transform, f32)>>,
     /// 玻璃自己的不透明度，再乘上动画的
     base: std::cell::Cell<f32>,
-    /// 是否已设为 WDA_EXCLUDEFROMCAPTURE（方案 B 下排除自身避免自折射）
-    excluded: std::cell::Cell<bool>,
 }
 
 /// 本该落在整像素上、只差浮点误差的，对齐过去
@@ -2025,7 +2023,7 @@ impl Surface {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0), excluded: std::cell::Cell::new(false) })
+            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -2045,7 +2043,7 @@ impl Surface {
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
         target.SetRoot(&s)?;
-        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default(), lens: Default::default() })
+        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default(), lens: Default::default(), lens_vis: std::cell::Cell::new(false) })
     }
 
     /// 物理像素位置与大小；尺寸变化才重建位图
@@ -2152,25 +2150,11 @@ impl Surface {
         if let Ok((vis, brush)) = mk() {
             pane.place(self.x, self.y, self.w, self.h);
             pane.show(self.shown.get());
+            gl.lens_vis.set(false);
             *gl.lens.borrow_mut() = Some((pane, vis, brush));
         } else {
             drop(pane);
         }
-    }
-
-    /// 方案 B：设置或恢复 WDA_EXCLUDEFROMCAPTURE（排除自身避免自折射，退出或关闭时立即还原）
-    pub fn set_lens_exclude(&self, on: bool) {
-        if self.excluded.get() == on { return; }
-        let flag = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
-        let mut ok = true;
-        unsafe {
-            for h in std::iter::once(self.hwnd).chain(self.under()) {
-                if IsWindow(Some(h)).as_bool() && SetWindowDisplayAffinity(h, flag).is_err() {
-                    ok = false;
-                }
-            }
-        }
-        if ok { self.excluded.set(on); }
     }
 
     pub fn set_lens_over_win(&self, over: bool) {
@@ -2183,24 +2167,31 @@ impl Surface {
         let Some(gl) = &self.glass else { return };
         let lens = gl.lens.borrow();
         let Some((p, vis, _)) = lens.as_ref() else { return };
-        match r {
+        let show_win = self.shown.get();
+        let vis_now = match r {
             Some(r) if r.w > 8.0 && r.h > 8.0 => {
                 let s = self.scale;
                 p.shape([r.x * s, r.y * s, r.w * s, r.h * s], rad * s, blur, edge, dark);
-                p.show(self.shown.get());
-                let _ = vis.SetIsVisible(self.shown.get() && p.is_live() && crate::lens::power() > 0.005);
+                p.show(show_win);
+                show_win && p.is_live() && crate::lens::power() > 0.005
             }
             _ => {
                 p.show(false);
-                let _ = vis.SetIsVisible(false);
+                false
             }
+        };
+        if gl.lens_vis.replace(vis_now) != vis_now {
+            let _ = vis.SetIsVisible(vis_now);
         }
     }
 
     pub fn sync_lens_visible(&self) {
         if let Some(gl) = &self.glass {
             if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
-                let _ = vis.SetIsVisible(self.shown.get() && p.is_live() && crate::lens::power() > 0.005);
+                let vis_now = self.shown.get() && p.is_live() && crate::lens::power() > 0.005;
+                if gl.lens_vis.replace(vis_now) != vis_now {
+                    let _ = vis.SetIsVisible(vis_now);
+                }
             }
         }
     }
@@ -2346,7 +2337,7 @@ impl Surface {
                 hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
-                shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(), excluded: std::cell::Cell::new(false),
+                shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(),
             };
             if !g.follow_swap(255) { let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA); }
             #[cfg(feature = "shot")]
@@ -2556,7 +2547,10 @@ impl Surface {
         if let Some(gl) = &self.glass {
             if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
                 p.show(on);
-                let _ = vis.SetIsVisible(on && p.is_live());
+                let vis_now = on && p.is_live();
+                if gl.lens_vis.replace(vis_now) != vis_now {
+                    let _ = vis.SetIsVisible(vis_now);
+                }
             }
         }
         #[cfg(feature = "shot")]
@@ -2659,11 +2653,6 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            if self.excluded.get() {
-                for h in std::iter::once(self.hwnd).chain(self.under()) {
-                    let _ = SetWindowDisplayAffinity(h, WDA_NONE);
-                }
-            }
             let _ = DestroyWindow(self.hwnd);
             if let Some(g) = &self.glass { let _ = DestroyWindow(g.hwnd); }
             let _ = DeleteDC(self.dc);
