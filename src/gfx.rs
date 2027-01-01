@@ -62,6 +62,7 @@ struct Gpu {
     dc: ID2D1DeviceContext,
     canvases: [Canvas; 5],
     last_panel: std::cell::Cell<Option<(u64, u32, u32)>>,
+    in_panel: std::cell::Cell<bool>,
     /// 最近一次完整绘制的 Dock。只记窗口标识、物理尺寸及是否保留读回纹理。
     dock_size: std::cell::Cell<(isize, u32, u32, bool)>,
     warm_dock: std::cell::Cell<bool>,
@@ -270,7 +271,7 @@ impl Gpu {
     unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
         let dev = Self::device(d2d, warp)?;
         let dc = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), last_panel: Default::default(), dock_size: Default::default(), warm_dock: Default::default(), grew: Default::default(), quiet_since: Default::default() })
+        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), last_panel: Default::default(), in_panel: Default::default(), dock_size: Default::default(), warm_dock: Default::default(), grew: Default::default(), quiet_since: Default::default() })
     }
     unsafe fn tex(&self, d: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
         let mut t = None;
@@ -817,15 +818,20 @@ impl Gfx {
             let col = self.rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
             let br = self.rt.CreateLinearGradientBrush(&p, None, &col).ok()?;
             if let Some(key) = key {
-                // 动画每帧的透明度可能都不同。优先淘汰只创建过、没复用过的一小批。
-                if cache.len() >= GRADIENT_LIMIT {
+                // 每个面板单独标记本帧命中。不淘汰刚画过的色标，否则整套换色时，
+                // 新画刷也会在同一帧被挤掉。超出容量的部分只绘制，不挤占热集合。
+                let panel = self.gpu.as_ref().is_some_and(|u| u.in_panel.get());
+                if panel && cache.len() >= GRADIENT_LIMIT {
+                    if cache.extract_if(|_, (_, used)| !*used).next().is_none() { return Some(br); }
+                } else if cache.len() >= GRADIENT_LIMIT {
+                    // 普通窗口的动画透明度可能每帧都不同，优先释放一批未复用的画刷。
                     cache.extract_if(|_, (_, used)| !*used).take(12).for_each(drop);
                     if cache.len() >= GRADIENT_LIMIT {
                         cache.extract_if(|_, _| true).take(1).for_each(drop);
                     }
                     for (_, used) in cache.values_mut() { *used = false; }
                 }
-                cache.insert(key, (br.clone(), false));
+                cache.insert(key, (br.clone(), panel));
             }
             Some(br)
         }
@@ -1248,7 +1254,12 @@ impl Gfx {
                 self.rt.SetTransform(&Matrix3x2 { M11: 1., M22: 1., ..Default::default() });
                 self.clip(Some(R::new(0., 0., w as f32 / scale, h as f32 / scale)));
                 self.rt.Clear(Some(&rgba(0, 0.)));
+                if rows {
+                    for (_, used) in self.lin_grads.borrow_mut().values_mut() { *used = false; }
+                    u.in_panel.set(true);
+                }
                 draw(self);
+                u.in_panel.set(false);
                 self.clip(None);
                 let result = self.rt.EndDraw(None, None);
                 u.dc.SetTarget(None);
@@ -3542,6 +3553,30 @@ mod tests {
             let (left, right) = row.split_at(36 * 4);
             assert!(left[2] > left[0] && left[35 * 4] > left[35 * 4 + 2]);
             assert!(left.iter().zip(right).all(|(a, b)| a.abs_diff(*b) <= 1));
+        }
+    }
+    #[test]
+    fn panel_palette_rotation_preserves_every_brush_of_the_new_frame() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let draw = |base: u32, count: usize| {
+            let mut brushes = vec![];
+            g.panel_reply(1, 64, 64, 1., true, |g| {
+                for n in 0..count {
+                    let rgb = base + n as u32;
+                    brushes.push(g.linear_brush(R::new(0., 0., 64., 64.), 15.,
+                        &[(0., rgba(rgb, 1.)), (1., rgba(0xff0000, 1.))]).unwrap());
+                }
+            }).unwrap();
+            brushes
+        };
+        draw(0, GRADIENT_LIMIT);
+        let a = draw(512, GRADIENT_LIMIT);
+        let b = draw(512, GRADIENT_LIMIT + 12);
+        let c = draw(512, GRADIENT_LIMIT);
+        assert_eq!(g.lin_grads.borrow().len(), GRADIENT_LIMIT);
+        for i in 0..GRADIENT_LIMIT {
+            assert_eq!(a[i].as_raw(), b[i].as_raw());
+            assert_eq!(a[i].as_raw(), c[i].as_raw());
         }
     }
     #[test]
