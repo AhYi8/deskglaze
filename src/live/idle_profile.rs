@@ -38,6 +38,7 @@ fn resident_group() {
     assert_eq!(a.g.kind, crate::gfx::RENDER_GPU);
     let seconds: u64 = std::env::var("DG_IDLE_SECONDS").unwrap().parse().unwrap();
     let plugins = std::env::var_os("DG_IDLE_PANELS").is_some();
+    let minutes = std::env::var_os("DG_IDLE_MINUTES").is_some();
     let root = std::env::temp_dir().join(format!("resident-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let (width, height, scale) = if std::env::var_os("DG_IDLE_QHD").is_some() {
@@ -52,7 +53,7 @@ fn resident_group() {
     a.cfg.previews = false;
     let _wall = std::env::var("DG_IDLE_WALL").ok()
         .map(|path| crate::wall::bench_wall(&path, width, height, a.cfg.dock_bends()));
-    println!("DISPLAY {width}x{height} wall={}", _wall.is_some());
+    println!("DISPLAY {width}x{height} wall={} minutes={minutes}", _wall.is_some());
     a.bar = crate::bar::Bar::new(&a.g, a.scale).unwrap();
     a.bar.surf.shown.set(true);
     a.draw_bar();
@@ -115,12 +116,21 @@ fn resident_group() {
     std::io::stdout().flush().unwrap();
     // 只运行本进程的隐藏窗口和绘制资源清理，不注册全局钩子、不改系统任务栏和动画设置。
     let start = Instant::now();
-    let mut schedule = [8, 30, 60].into_iter().peekable();
+    // 整分钟会重画顶栏。沿用原先完全静止的场景，另测顶栏每分钟重画后的驻留量。
+    let mut schedule = [8, 30, 60].into_iter().chain((90..seconds).step_by(30).filter(|_| minutes)).peekable();
+    let mut bars = Vec::new();
     while start.elapsed().as_secs() < seconds {
         if schedule.peek().is_some_and(|&t| start.elapsed().as_secs() >= t) {
             match schedule.next().unwrap() {
                 8 => a.g.relax(),
-                _ => { a.g.slim(); }
+                t => {
+                    a.g.slim();
+                    if minutes && t % 60 == 0 {
+                        let at = Instant::now();
+                        a.draw_bar();
+                        bars.push(at.elapsed().as_micros());
+                    }
+                }
             }
         }
         let next = schedule.peek().copied().unwrap_or(seconds).min(seconds);
@@ -137,6 +147,7 @@ fn resident_group() {
     let start = Instant::now();
     a.draw_dock();
     let wake = start.elapsed().as_micros();
+    if minutes { println!("MINUTES {}", serde_json::to_string(&bars).unwrap()); }
     // 同一阶段在版本间比较，首次绘制与恢复绘制可能有不同的指示点状态。
     println!("RESTORED {:016x}", pixels(&a.dock.surf, "resume"));
     assert_eq!(a.dock.spots().len(), 20);

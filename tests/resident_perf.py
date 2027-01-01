@@ -182,6 +182,9 @@ def measure(args, temp):
     env.pop("DG_IDLE_PANELS", None)
     env.pop("DG_IDLE_WALL", None)
     env.pop("DG_IDLE_QHD", None)
+    env.pop("DG_IDLE_MINUTES", None)
+    if args.minutes:
+        env["DG_IDLE_MINUTES"] = "1"
     if args.qhd:
         env.update(DG_IDLE_QHD="1", SWITCHER_SCALE="1.5")
     if args.wall:
@@ -201,14 +204,15 @@ def measure(args, temp):
         confirmed = False
         for line in proc.stdout:
             print(line.strip(), flush=True)
-            if f"DISPLAY {display} wall={str(bool(args.wall)).lower()}" in line:
+            if (f"DISPLAY {display} wall={str(bool(args.wall)).lower()}" in line
+                    and (not args.minutes or "minutes=true" in line)):
                 confirmed = True
             ready = re.search(r"RESIDENT (\[.*?\]) (\d+x\d+) (\w+)", line)
             if ready:
                 break
         else:
             raise RuntimeError("Fixture failed to initialize")
-        if (args.qhd or args.wall) and not confirmed:
+        if (args.qhd or args.wall or args.minutes) and not confirmed:
             raise RuntimeError("Test executable did not confirm the requested workload")
         pids = json.loads(ready[1])
         if pids[0] != proc.pid or len(set(pids)) != (6 if args.host else 1):
@@ -219,6 +223,11 @@ def measure(args, temp):
         wake = re.search(r"RESUMED (\d+) (\[.*?\])", out)
         if proc.returncode or not restored or not wake:
             raise RuntimeError(out)
+        if args.minutes:
+            bars = re.search(r"MINUTES (\[.*?\])", out)
+            if not bars or len(json.loads(bars[1])) != (args.seconds - 1) // 60:
+                raise RuntimeError("Minute redraws missing")
+            data.update(minutes=True, bar_us=json.loads(bars[1]))
     return dict(data, dock=ready[2], display=display, wall=args.wall.name if args.wall else None, pixels=ready[3], restored=restored[1],
                 dock_us=int(wake[1]), panels_us=json.loads(wake[2]))
 
@@ -232,6 +241,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=52)
     parser.add_argument("--wall", type=Path, help="retain a desktop wallpaper sample in the UI fixture")
     parser.add_argument("--qhd", action="store_true", help="use a 2560x1440 screen at 150%% scaling")
+    parser.add_argument("--minutes", action="store_true", help="redraw the top bar every 60 seconds")
     parser.add_argument("--warmup", type=int, default=32)
     parser.add_argument("--json", type=Path, required=True)
     parser.add_argument("--pixels", type=Path, help="new directory for the two Dock BGRA buffers")
@@ -239,6 +249,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.wall or args.qhd) and args.hidden_layer:
         parser.error("--wall and --qhd require the Dock fixture")
+    if args.minutes and (args.seconds <= 60 or args.hidden_layer):
+        parser.error("--minutes requires the Dock fixture and more than 60 seconds")
     if not 1 <= args.warmup < args.seconds - 1:
         parser.error("warmup must allow at least two idle samples")
     if args.baseline and args.json.resolve() == args.baseline.resolve():
@@ -254,7 +266,7 @@ if __name__ == "__main__":
     if args.baseline:
         before = json.loads(args.baseline.read_text(encoding="utf-8"))
         if (len(before["pids"]) != len(data["pids"]) or len(before["samples"]) != len(data["samples"])
-                or any(before.get(k) != data.get(k) for k in ("logical_cpus", "warmup", "dock", "wall", "display"))):
+                or any(before.get(k) != data.get(k) for k in ("logical_cpus", "warmup", "dock", "wall", "display", "minutes"))):
             raise RuntimeError("Different workload")
         if any(before.get(k) != data.get(k) for k in ("pixels", "restored")):
             raise RuntimeError("Dock frame hash mismatch. Run both builds with --pixels for inspection.")

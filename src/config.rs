@@ -247,8 +247,12 @@ impl Opts {
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
     pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
-    /// 底边的 Dock 会把壁纸折射进玻璃边缘
-    pub fn dock_bends(&self) -> bool { self.dock_on() && self.dock_pos == 0 && self.style == LIQUID }
+    /// 只有底边 Dock 用 glass_plate 绘制液态玻璃时才折射壁纸。STAND 只缩短底板。
+    pub fn dock_bends(&self) -> bool {
+        // 与 Gfx::plate 的玻璃分支一致。TILES 的独立小块由 draw_dock 改用磨砂。
+        self.dock_on() && self.dock_pos == 0 && self.style == LIQUID
+            && !matches!(self.finish, BOLD | NEON | BLEND | WIRE | LIFT | FLAT | TILES)
+    }
     /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
     pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
     /// 任务栏按窗口显示带标题的按钮
@@ -1014,6 +1018,30 @@ mod tests {
         assert_eq!(std::fs::metadata(&now).unwrap().len(), LOG_BYTES);
         assert!(std::fs::read_to_string(&old).unwrap().ends_with("next\n"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn dock_refraction_follows_the_painted_plate_on_each_screen() {
+        let finishes = [
+            (0, true), (BOLD, false), (NEON, false), (BLEND, false), (WIRE, false),
+            (LIFT, false), (TILES, false), (STAND, true), (FLAT, false),
+        ];
+        assert_eq!(finishes.len(), FINISHES.len());
+        for (finish, glass) in finishes {
+            for style in [FROST, LIQUID, CLEAR, SOLID] {
+                for dock_pos in 0..4 {
+                    // 顶栏和面板材质可以独立设置，不改变传给 Dock 底板的材质。
+                    let other = (if style == LIQUID { SOLID } else { LIQUID }) + 1;
+                    let mut c = Opts { finish, style, dock_pos, bar_style: other, panel_style: other, ..Default::default() };
+                    assert_eq!(c.dock_bends(), glass && style == LIQUID && dock_pos == 0,
+                        "finish={finish} style={style} dock_pos={dock_pos}");
+                    c.no_dock = true;
+                    assert!(!c.dock_bends());
+                    c.no_dock = false;
+                    c.dock = false;
+                    assert!(!c.dock_bends());
+                }
+            }
+        }
     }
     #[test]
     fn dock_lock_and_idle_player_round_trip() {

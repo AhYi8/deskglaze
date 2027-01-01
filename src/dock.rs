@@ -553,6 +553,20 @@ impl Dock {
 
     /// 画布重建后封面要重新读
     pub fn forget_cover(&mut self) { self.cover = None; self.faces.clear(); self.gone.clear(); }
+    /// 配置关闭了本屏 Dock。临时收起或全屏仍保留原画布。
+    fn release_disabled(&mut self) {
+        for s in [&mut self.surf, &mut self.sensor] {
+            if s.shown.get() { s.show(false); }
+            s.release_disabled();
+        }
+        if !self.gone.is_empty() { self.go.forget("gone"); }
+        self.forget_cover();
+        self.swung = None;
+        self.spots.clear();
+        self.rects.clear();
+        self.mouse = None;
+        self.painted_plate = None;
+    }
     /// 自动隐藏，已经完全收起
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
     /// 完全露在外面，没有收起也不在半路
@@ -1019,7 +1033,7 @@ impl App {
         if self.cfg.has("tasks") { self.bar.dirty = true; }
         let mut c = self.cfg.o;
         self.dock.pos = c.dock_pos;
-        if !c.dock_on() { self.dock.rects.clear(); self.dock.mouse = None; self.dock.dirty = true; return; }
+        if !c.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0); self.dock.release_disabled(); self.dock.dirty = true; return; }
         // 沿着哪条边、从哪里开始、有多长
         let (a0, sw) = self.dock_span();
         let extra = |c: &Opts| if c.magnify { (c.mag_scale - 1.0) * c.icon * 4.0 } else { 0.0 };
@@ -1077,18 +1091,19 @@ impl App {
 
     pub fn draw_dock(&mut self) {
         if crate::display_power::off() { return; }
+        // 退出全屏等路径可能先收到重绘请求，再收到布局通知。
+        if self.dock.surf.w == 0 && !self.full && self.cfg.dock_on() { self.layout_dock(); }
         self.dock.dirty = false;
         let only_sway = std::mem::take(&mut self.dock.only_sway);
         // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
-        if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
+        if self.full || !self.cfg.dock_on() {
+            self.dock.carry = None;
+            self.dock.sweep.set(vec![], (0, 0), 1.0);
+            if !self.cfg.dock_on() { self.g.dock_size(self.dock.surf.hwnd, 0, 0); return self.dock.release_disabled(); }
+        }
         let spotted = !self.dock.spots.is_empty();
         self.dock.spots.clear();
         if self.full { return self.sync_dock_sensor(); }
-        if !self.cfg.dock_on() {
-            for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
-            return;
-        }
         let appearing = !self.dock.surf.shown.get();
         let mut c = self.cfg.o;
         c.icon = self.dock.icon;
@@ -1460,6 +1475,12 @@ impl App {
             drawn(0);
             tags
         }, |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
+        if part.is_none() {
+            // 4K 屏在较低缩放下也可能只有一条很短的 Dock，仍按大屏的空闲策略回收。
+            let long = (self.screen.right - self.screen.left).max(self.screen.bottom - self.screen.top);
+            let (w, h) = if long <= 2560 { (surf.w, surf.h) } else { (0, 0) };
+            self.g.dock_size(surf.hwnd, w, h);
+        }
         self.dock.buffers = buffers;
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
@@ -2394,6 +2415,78 @@ fn cycle_number(wins: &[isize], fg: isize, mru: &[isize], prev: Option<(Vec<isiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "注册隐藏窗口和绘图设备，需在单独的 Windows 测试进程运行"]
+    fn disabled_chrome_releases_and_redraws_on_the_same_windows() {
+        let (mut a, controls) = crate::app::switcher_bench::init_bench();
+        a.scale = 1.5;
+        a.screen = RECT { left: -24000, top: -24000, right: -21440, bottom: -22560 };
+        a.cfg.style = SOLID;
+        a.cfg.zones = [vec![], vec![], crate::config::zone("clock")];
+        a.cfg.bar_reveal_ms = 0.;
+        a.bar = crate::bar::Bar::new(&a.g, a.scale).unwrap();
+        a.dock = Dock::new(&a.g, a.scale).unwrap();
+        let mut item = Item::pack(vec![]);
+        item.k = K::Apps;
+        a.dock.items.push(item);
+        let windows = |a: &App| [&a.bar.surf, &a.bar.sensor, &a.dock.surf, &a.dock.sensor]
+            .map(|s| (s.hwnd, s.w, s.h));
+        let draw = |a: &mut App| {
+            // 标记已显示以免实际弹窗，并模拟唤醒时收到的第一条是局部重绘请求。
+            a.bar.surf.shown.set(true);
+            a.dock.surf.shown.set(true);
+            a.draw_bar_in(Some(crate::bar::Part::Clock));
+            a.dock.only_sway = true;
+            a.draw_dock();
+            assert_eq!(a.dock.spots().len(), 1);
+            let bar = a.bar.surf.test_pixels();
+            assert!(bar.chunks_exact(4 * a.bar.surf.w as usize).any(|r| r[r.len() / 2 + 3] != 0));
+            a.dock.surf.test_pixels()
+        };
+        a.layout_dock();
+        let pixels = draw(&mut a);
+        assert!(pixels.iter().any(|&p| p != 0));
+        let initial = windows(&a);
+        a.full = true;
+        a.draw_bar();
+        a.draw_dock();
+        assert_eq!(windows(&a), initial);
+        a.full = false;
+        for masked in [true, false] {
+            a.cfg.autohide = true;
+            a.cfg.bar_autohide = true;
+            a.bar.hide = 1.;
+            a.dock.hide = 1.;
+            a.bar.sensor.shown.set(true);
+            a.dock.sensor.shown.set(true);
+            a.draw_bar();
+            a.draw_dock();
+            assert!(windows(&a).iter().all(|&(h, w, n)| w > 0 && n > 0 && !unsafe { IsWindowVisible(h) }.as_bool()));
+            a.dock.cover = Some((1, a.g.bitmap(1, &[255; 4])));
+            if masked { a.cfg.screens.push((a.id.clone(), false, false)); }
+            else { a.cfg.bar = false; a.cfg.dock = false; }
+            a.mask();
+            a.draw_bar();
+            if masked { a.layout_dock(); }
+            a.draw_dock();
+            assert_eq!(windows(&a), initial.map(|(hwnd, _, _)| (hwnd, 0, 0)));
+            assert!(a.dock.cover.is_none() && a.dock.spots().is_empty());
+            a.cfg.screens.clear();
+            a.cfg.bar = true;
+            a.cfg.dock = true;
+            a.cfg.autohide = false;
+            a.cfg.bar_autohide = false;
+            a.mask();
+            a.bar.hide = 0.;
+            a.dock.hide = 0.;
+            assert!(draw(&mut a) == pixels);
+            assert_eq!(windows(&a), initial);
+        }
+        drop(a);
+        for h in controls { unsafe { let _ = DestroyWindow(h); } }
+    }
+
     #[test]
     fn separator_width_changes_spacing_without_resizing_icons() {
         let mut c = Opts::default();

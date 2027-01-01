@@ -563,13 +563,17 @@ impl App {
             self.bar.carry = None;
             self.bar.sweep.set(vec![], (0, 0), 1.0);
         }
-        if self.full {
-            if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
-            self.place_slot(None);
-            return;
-        }
         if !self.cfg.bar_on() {
-            for s in [&self.bar.surf, &self.bar.sensor] { if s.shown.get() { s.show(false); } }
+            // 配置关闭了本屏顶栏。清掉旧帧和离场快照，恢复时即使只更新时钟也要整条重画。
+            for s in [&mut self.bar.surf, &mut self.bar.sensor] {
+                if s.shown.get() { s.show(false); }
+                s.release_disabled();
+            }
+            self.bar.laid = None;
+            if !self.bar.departures.get_mut().is_empty() {
+                self.bar.departures.take();
+                self.bar.go.forget("exit");
+            }
             if !self.away() {
                 *tray::BAR.lock().unwrap() = None;
                 *tray::MORE.lock().unwrap() = None;
@@ -577,6 +581,11 @@ impl App {
             self.place_slot(None);
             self.bar.hits.clear();
             self.bar.eq = None;
+            return;
+        }
+        if self.full {
+            if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
+            self.place_slot(None);
             return;
         }
         // 收起时保留各模块的位置：快捷键打开的面板仍要对准它们

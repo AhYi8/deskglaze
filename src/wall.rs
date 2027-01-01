@@ -69,6 +69,7 @@ struct Cache {
     generation: u64,
     waiting: Vec<isize>,
     filling: Vec<isize>,
+    retry: bool,
     changed: bool,
 }
 static WALL: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
@@ -206,6 +207,7 @@ impl Cache {
     fn begin(&mut self, ui: isize, wanted: Vec<isize>) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.filling.clear();
+        self.retry = false;
         // 独立图层进程中可能有多个窗口等同一批壁纸。只让最后一次请求发布，全部通知。
         if !self.waiting.contains(&ui) { self.waiting.push(ui); }
         self.wanted = wanted;
@@ -219,19 +221,44 @@ impl Cache {
         let notify = std::mem::take(&mut self.waiting);
         Some((notify, self.reconcile()))
     }
+    fn request(&mut self, wanted: Vec<isize>) -> (bool, Vec<Strip>) {
+        let changed = self.wanted != wanted;
+        // 只有创建线程失败才重试，避免文件已失效时每次拖动设置滑块都去读盘。
+        if !changed && !self.retry { return (false, vec![]); }
+        self.retry = false;
+        self.wanted = wanted;
+        (changed, self.reconcile())
+    }
+    fn spawn_failed(&mut self, generation: u64, screens: &[isize]) {
+        if generation != self.generation { return; }
+        self.filling.retain(|id| !screens.contains(id));
+        self.retry = true;
+    }
     /// 允许在载入中途切换样式。旧任务按它开始时的配置取样，发布时重新按最新需求核对。
     fn reconcile(&mut self) -> Vec<Strip> {
         let mut jobs = vec![];
-        for (&mon, wall) in &mut self.walls {
-            let active = self.wanted.contains(&mon);
-            if active != wall.active {
-                let wall = Arc::make_mut(wall);
-                wall.active = active;
-                if !active { wall.px = None; }
-            }
-            if active && self.waiting.is_empty() && wall.px.is_none() && !wall.source.is_empty() && !self.filling.contains(&mon) {
+        // 同批且取样条件相同的屏共用 mini。先把已经可用的像素交给新屏，再释放退出的屏。
+        for &mon in &self.wanted {
+            let Some(wall) = self.walls.get(&mon) else { continue };
+            if wall.px.is_some() { continue; }
+            let same = |w: &Arc<Wall>| Arc::ptr_eq(&w.mini, &wall.mini);
+            let ready = self.walls.values().find_map(|w| if same(w) { w.px.clone() } else { None });
+            if ready.is_none() && self.waiting.is_empty() && !wall.source.is_empty()
+                && !self.filling.iter().any(|id| self.walls.get(id).is_some_and(same)) {
                 self.filling.push(mon);
                 jobs.push(Strip { mon, path: wall.source.clone(), w: wall.w, h: wall.h + wall.y0, y0: wall.y0 });
+            }
+            if !wall.active || ready.is_some() {
+                let wall = Arc::make_mut(self.walls.get_mut(&mon).unwrap());
+                wall.active = true;
+                wall.px = ready;
+            }
+        }
+        for (&mon, wall) in &mut self.walls {
+            if wall.active && !self.wanted.contains(&mon) {
+                let wall = Arc::make_mut(wall);
+                wall.active = false;
+                wall.px = None;
             }
         }
         jobs
@@ -239,10 +266,17 @@ impl Cache {
     fn put_strip(&mut self, generation: u64, mon: isize, px: Option<Vec<u8>>) -> bool {
         if generation != self.generation { return false; }
         self.filling.retain(|id| *id != mon);
-        let (Some(w), Some(px)) = (self.walls.get_mut(&mon), px) else { return false; };
-        if !w.active || w.px.is_some() || px.len() != (w.w * w.h * 4) as usize { return false; }
-        Arc::make_mut(w).px = Some(Arc::new(px));
-        true
+        let (Some(w), Some(px)) = (self.walls.get(&mon), px) else { return false; };
+        if px.len() != (w.w * w.h * 4) as usize { return false; }
+        let (mini, px) = (w.mini.clone(), Arc::new(px));
+        let mut changed = false;
+        for w in self.walls.values_mut() {
+            if w.active && w.px.is_none() && Arc::ptr_eq(&w.mini, &mini) {
+                Arc::make_mut(w).px = Some(px.clone());
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -261,11 +295,10 @@ fn fill_strips(ui: isize, generation: u64, jobs: Vec<Strip>) {
 
 /// 只在液态玻璃 Dock 新启用的屏上补取底边。关闭时立即归还，无需重读整桌的壁纸。
 pub fn refraction(ui: HWND, wanted: Vec<isize>) -> bool {
-    let (generation, jobs) = {
+    let (generation, changed, jobs) = {
         let mut cache = WALL.lock().unwrap();
-        if cache.wanted == wanted { return false; }
-        cache.wanted = wanted;
-        (cache.generation, cache.reconcile())
+        let (changed, jobs) = cache.request(wanted);
+        (cache.generation, changed, jobs)
     };
     if !jobs.is_empty() {
         let ui = ui.0 as isize;
@@ -275,12 +308,31 @@ pub fn refraction(ui: HWND, wanted: Vec<isize>) -> bool {
             fill_strips(ui, generation, jobs);
             if com.is_ok() { CoUninitialize(); }
         });
-        if result.is_err() {
-            let mut cache = WALL.lock().unwrap();
-            for mon in screens { cache.put_strip(generation, mon, None); }
+        if result.is_err() { WALL.lock().unwrap().spawn_failed(generation, &screens); }
+    }
+    changed
+}
+
+/// 同一批只解码一次相同的文件、裁剪尺寸和顶栏取样高度。屏幕原点与是否折射仍然独立。
+fn read_batch(all: Vec<(isize, RECT, i32, bool)>, own: &[(RECT, String)], current: impl Fn() -> bool) -> HashMap<isize, Arc<Wall>> {
+    let mut groups = HashMap::new();
+    for (mon, r, bar, active) in all {
+        if !current() { return HashMap::new(); }
+        let p = own.iter().find(|p| p.0 == r).map(|p| p.1.clone()).unwrap_or_else(path);
+        let key = (p, r.right - r.left, r.bottom - r.top, bar);
+        groups.entry(key).or_insert_with(Vec::new).push((mon, (r.left, r.top), active));
+    }
+    let mut walls = HashMap::new();
+    for ((p, w, h, bar), screens) in groups {
+        if !current() { return HashMap::new(); }
+        let Some(base) = read(&p, w, h, bar, screens.iter().any(|s| s.2)) else { continue };
+        for (mon, org, active) in screens {
+            let mut wall = Wall { org, active, ..base.clone() };
+            if !active { wall.px = None; }
+            walls.insert(mon, Arc::new(wall));
         }
     }
-    true
+    walls
 }
 
 /// 后台载入，完成后通知界面。最后一项表示该屏是否需要 Dock 折射。
@@ -291,11 +343,7 @@ pub fn load(ui: HWND, all: Vec<(isize, RECT, i32, bool)>) {
     let result = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED);
         let own = if all.len() > 1 { each_path().unwrap_or_default() } else { vec![] };
-        let m = all.into_iter().filter_map(|(mon, r, bar, active)| {
-            if WALL.lock().unwrap().generation != generation { return None; }
-            let p = own.iter().find(|p| p.0 == r).map(|p| p.1.clone()).unwrap_or_else(path);
-            read(&p, r.right - r.left, r.bottom - r.top, bar, active).map(|w| (mon, Arc::new(Wall { org: (r.left, r.top), ..w })))
-        }).collect();
+        let m = read_batch(all, &own, || WALL.lock().unwrap().generation == generation);
         let done = WALL.lock().unwrap().finish(generation, m);
         if let Some((listeners, jobs)) = done {
             for id in listeners { notify(id); }
@@ -544,6 +592,49 @@ mod tests {
         assert!(cache.reconcile().is_empty());
         assert!(!cache.put_strip(generation, 1, rows()));
         assert!(cache.walls.values().all(|w| !w.has_refraction() && w.px.is_none()));
+    }
+
+    #[test]
+    fn refraction_shares_matching_screens_only_within_one_batch() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins/js-island/logo.png");
+        let screen = |left, width| RECT { left, top: -48, right: left + width, bottom: 48 };
+        let screens = vec![
+            (1, screen(-128, 128), 12, false), (2, screen(0, 128), 12, true), (3, screen(128, 128), 12, true),
+            (4, screen(256, 96), 12, true), (5, screen(352, 128), 20, true), (6, screen(480, 128), 12, true),
+        ];
+        let files: Vec<_> = screens.iter().map(|&(id, r, _, _)| (r, if id == 6 { String::new() } else { path.into() })).collect();
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let walls = read_batch(screens.clone(), &files, || true);
+        let next = read_batch(screens[..1].to_vec(), &files, || true);
+        if com.is_ok() { unsafe { CoUninitialize(); } }
+        assert!(read_batch(screens, &files, || false).is_empty());
+        let (a, b, c) = (&walls[&1], &walls[&2], &walls[&3]);
+        assert!(Arc::ptr_eq(&a.mini, &b.mini) && Arc::ptr_eq(&b.fog, &c.fog));
+        assert!(!a.active && a.px.is_none());
+        assert!(Arc::ptr_eq(b.px.as_ref().unwrap(), c.px.as_ref().unwrap()));
+        assert_eq!(b.at(26., 36.), c.at(154., 36.));
+        for other in [&walls[&4], &walls[&5], &walls[&6], &next[&1]] {
+            assert!(!Arc::ptr_eq(&a.mini, &other.mini));
+        }
+        // 折射从两个屏切到另一个屏直接接用。全部关闭后，原像素应随最后一个持有者释放。
+        let pixels = Arc::downgrade(b.px.as_ref().unwrap());
+        let mut cache = Cache::default();
+        let generation = cache.begin(42, vec![2, 3, 4, 5, 6]);
+        assert!(cache.finish(generation, walls).unwrap().1.is_empty());
+        assert!(cache.request(vec![1]).1.is_empty());
+        assert!(Arc::ptr_eq(&pixels.upgrade().unwrap(), cache.walls[&1].px.as_ref().unwrap()));
+        assert!(cache.request(vec![]).1.is_empty());
+        assert!(pixels.upgrade().is_none());
+        // 同批补取也只发一个请求。启动失败时相同配置可以重试，在途时允许请求屏退出。
+        let (_, jobs) = cache.request(vec![1, 2]);
+        assert_eq!(jobs.len(), 1);
+        cache.spawn_failed(generation, &[jobs[0].mon]);
+        let (changed, jobs) = cache.request(vec![1, 2]);
+        assert!(!changed && jobs.len() == 1);
+        assert!(cache.request(vec![2, 3]).1.is_empty());
+        assert!(cache.put_strip(generation, jobs[0].mon, Some(vec![1; 64 * 12 * 4])));
+        assert!(cache.walls[&1].px.is_none());
+        assert!(Arc::ptr_eq(cache.walls[&2].px.as_ref().unwrap(), cache.walls[&3].px.as_ref().unwrap()));
     }
 
     #[test]

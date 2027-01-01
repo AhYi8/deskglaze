@@ -61,6 +61,9 @@ struct Gpu {
     ctx: ID3D11DeviceContext,
     dc: ID2D1DeviceContext,
     canvases: [Canvas; 5],
+    /// 最近一次完整绘制的 Dock。只记窗口标识和物理尺寸，缩容时才选择一张可复用的画布。
+    dock_size: std::cell::Cell<(isize, u32, u32)>,
+    warm_dock: std::cell::Cell<bool>,
     grew: std::cell::Cell<bool>,
     /// 空闲清理做过一次，此后没有再借画布。绘制热路径只清标志，不查询时钟。
     quiet_since: std::cell::Cell<Option<std::time::Instant>>,
@@ -105,7 +108,7 @@ pub(crate) unsafe fn target_bitmap(dc: &ID2D1DeviceContext, tex: &ID3D11Texture2
 
 /// 画布的大小：at 是现在的（刚放掉的话是下次要建的），peak 是上次查看以来用到的最宽、最高
 #[derive(Clone, Copy, Default)]
-struct Room { at: (u32, u32), peak: (u32, u32) }
+struct Room { at: (u32, u32), peak: (u32, u32), repeated: bool }
 /// 查看之后画布怎么办
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slim { /** 本来就小，不用再看 */ Small, /** 还用得着，过会儿再看 */ Keep, /** 放掉，下次按近期用到的大小建 */ Drop }
@@ -144,18 +147,21 @@ impl Room {
     }
     /// 要用 w×h；现在的不够大时返回真，at 换成新的大小
     fn need(&mut self, w: u32, h: u32) -> bool {
+        self.repeated |= self.peak != (0, 0);
         self.peak = (self.peak.0.max(w), self.peak.1.max(h));
         if self.at.0 >= w && self.at.1 >= h { return false; }
         self.at = self.grow_to(w, h);
         true
     }
-    /// 顶栏与 Dock 复用时，只画了其中一个也要保留整条。
-    /// 单独给顶栏用的窄条仍保温，分钟时钟不必每分钟重新分配 4K 纹理。
+    /// 每分钟的整条重绘只使用一次长画布，不能让它常驻到下一分钟。
+    /// 连续绘制和小条形保留，厚条在下一次回收时重新评估。
     fn slim_strip(&mut self) -> Slim {
-        let active = std::mem::take(&mut self.peak) != (0, 0);
-        let limit = if self.at.0.min(self.at.1) <= 128 { Self::SMALL } else { Self::TINY };
-        if Self::area(self.at) <= limit { return Slim::Small; }
-        if active { return Slim::Keep; }
+        let peak = std::mem::take(&mut self.peak);
+        let repeated = std::mem::take(&mut self.repeated);
+        let thin = peak.0.min(peak.1) <= 128;
+        let long = self.at.0.max(self.at.1) > 2560;
+        if Self::area(self.at) <= Self::TINY && !long { return Slim::Small; }
+        if peak != (0, 0) && (!long || !thin || repeated) { return Slim::Keep; }
         self.at = (0, 0);
         Slim::Drop
     }
@@ -233,7 +239,7 @@ impl Gpu {
     unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
         let dev = Self::device(d2d, warp)?;
         let dc = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), grew: Default::default(), quiet_since: Default::default() })
+        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), dock_size: Default::default(), warm_dock: Default::default(), grew: Default::default(), quiet_since: Default::default() })
     }
     unsafe fn tex(&self, d: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
         let mut t = None;
@@ -297,13 +303,28 @@ impl Gpu {
     fn slim(&self) -> bool {
         // 上次主动归还驱动缓存后整整 20 秒都没有再画，不必因更早的峰值再等一轮。
         let quiet = self.quiet_since.take().is_some_and(|at| at.elapsed().as_secs() >= 20);
+        // 单个 Dock 的绘制目标最多保温 2.5 MiB。读回纹理另行释放，不让多屏叠加预算。
+        let (_, w, h) = self.dock_size.get();
+        let warm = if Room::strip(w, h) || Room::strip(h, w) {
+            let c = self.canvas(w, h, false);
+            let at = c.room.get().at;
+            (at.0 >= w && at.1 >= h && at.0.max(at.1) <= 2560 && Room::area(at) <= 2560 * 256).then_some(c)
+        } else { None };
+        self.warm_dock.set(warm.is_some());
         let mut dropped = false;
+        let mut dropped_bar = false;
         let mut keep = false;
         for (i, c) in self.canvases.iter().enumerate() {
             let (mut a, mut b) = (c.room.get(), c.back_room.get());
             if quiet { a.peak = (0, 0); b.peak = (0, 0); }
             let slim = if i == 0 { Room::slim } else { Room::slim_strip };
-            let v = [slim(&mut a), slim(&mut b)];
+            let old = a.at;
+            let mut v = [slim(&mut a), slim(&mut b)];
+            if warm.is_some_and(|d| std::ptr::eq(d, c)) {
+                a.at = old;
+                v[0] = Slim::Small;
+            }
+            dropped_bar |= i != 0 && old.0.max(old.1) > 2560 && old.0.min(old.1) <= 128 && v[0] == Slim::Drop;
             c.room.set(a);
             c.back_room.set(b);
             if v[0] == Slim::Drop { *c.pad.borrow_mut() = None; }
@@ -312,7 +333,12 @@ impl Gpu {
             keep |= v.contains(&Slim::Keep);
         }
         // 显卡攒着的指令里还引用着它们，交出去才真的释放
-        if dropped { let _guard = graphics_lock(); unsafe { self.ctx.Flush(); } }
+        if dropped {
+            let _guard = graphics_lock();
+            unsafe { self.ctx.Flush(); }
+            // 分钟更新时通常没有下一次常规清理。只在主界面长条独自退场后归还驱动缓存。
+            if dropped_bar && !keep && PLUGIN_DEVICES.get().is_none() { relax(&self.dev); }
+        }
         keep
     }
 }
@@ -1158,10 +1184,21 @@ impl Gfx {
         };
         render().inspect_err(|e| self.lost(e)).ok()
     }
+    /// 多屏共用一个目标。关闭其他屏不影响保温，也不能在多屏交替绘制时反复推迟回收。
+    pub(crate) fn dock_size(&self, hwnd: HWND, w: i32, h: i32) {
+        let Some(u) = &self.gpu else { return };
+        let key = hwnd.0 as isize;
+        if (w <= 0 || h <= 0) && u.dock_size.get().0 != key { return; }
+        let next = (key, w.max(0) as u32, h.max(0) as u32);
+        let (_, a, b) = u.dock_size.replace(next);
+        if (a, b) != (next.1, next.2) && u.warm_dock.take() { u.grew.set(true); }
+    }
     /// 空闲插件只退还自己的分层画布。共享设备上可能还有别的插件在绘制，
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
     pub(crate) fn release_idle_canvases(&self) {
         let Some(u) = &self.gpu else { return };
+        u.dock_size.set((0, 0, 0));
+        u.warm_dock.set(false);
         for c in &u.canvases {
             *c.pad.borrow_mut() = None;
             *c.back.borrow_mut() = None;
@@ -2222,6 +2259,15 @@ impl Surface {
         }
     }
 
+    /// 只用于配置关闭的分层窗口。把系统保存的上一帧和本地位图一起换成透明的一个点，
+    /// 保留窗口、DC 和输入注册。逻辑尺寸清零，重新启用时必须布局并整帧绘制。
+    pub(crate) fn release_disabled(&mut self) {
+        if self.shown.get() || self.direct() || (self.w, self.h) == (0, 0) { return; }
+        self.place(self.x, self.y, 1, 1);
+        self.patch(RECT { left: 0, top: 0, right: 1, bottom: 1 }, |px, _| px.fill(0));
+        (self.w, self.h) = (0, 0);
+    }
+
     /// 玻璃区域（逻辑坐标）；None 表示无玻璃
     /// op 是模糊强度：小于 1 时与清晰的背景混合，看起来更通透
     pub fn glass(&self, r: Option<R>, rad: f32, op: f32) {
@@ -2852,6 +2898,34 @@ mod idle_canvas;
 mod tests {
     use super::*;
     #[test]
+    fn disabled_layer_discards_full_bitmap_and_reuses_window() {
+        let mut s = Surface::bare(w!("STATIC"), false, 2.).unwrap();
+        let h = s.hwnd;
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        for size in [(3840, 64), (1910, 214), (1910, 214)] {
+            s.place(-24000, -24000, size.0, size.1);
+            assert!(s.draw_hidden(&g, 255, |g| {
+                g.fill(R::new(0., 0., size.0 as f32 / 2., size.1 as f32 / 2.), 0., rgba(0xff0000, 1.));
+            }));
+            assert!(s.bits(|p, dim| {
+                assert_eq!(dim, size);
+                assert_eq!(&p[p.len()-4..], &[0, 0, 255, 255]);
+            }));
+            s.shown.set(true);
+            s.release_disabled();
+            assert_eq!((s.w, s.h), size);
+            s.shown.set(false);
+            s.release_disabled();
+            s.release_disabled();
+            assert_eq!(s.hwnd, h);
+            assert_eq!((s.w, s.h), (0, 0));
+            assert!(s.pixels().is_none());
+            let mut b = BITMAP::default();
+            unsafe { assert_ne!(GetObjectW(s.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _)), 0); }
+            assert_eq!((b.bmWidth, b.bmHeight), (1, 1));
+        }
+    }
+    #[test]
     fn panel_readback_matches_layered_at_fractional_dpi() {
         let g = Gfx::new(RENDER_CPU).unwrap();
         assert!(g.gpu.is_some());
@@ -3116,14 +3190,57 @@ mod tests {
             }
             // 面板闲置后，使用顶栏不会继续保留面板纹理。
             assert!(u.slim());
+            for _ in 0..2 {
+                drop(u.pad(3840, 80).unwrap());
+                drop(u.back(3840, 80).unwrap());
+            }
+            assert!(u.slim());
+            assert!(u.canvases[0].pad.borrow().is_none() && u.canvases[0].back.borrow().is_none());
+            assert!(u.canvases[1].pad.borrow().is_some() && u.canvases[1].back.borrow().is_some());
+            // 下一轮只画过一次分钟时钟，空闲时不再为整条顶栏常驻两张纹理。
             drop(u.pad(3840, 80).unwrap());
             drop(u.back(3840, 80).unwrap());
             assert!(!u.slim());
-            assert!(u.canvases[0].pad.borrow().is_none() && u.canvases[0].back.borrow().is_none());
-            assert!(u.canvases[1].pad.borrow().is_some() && u.canvases[1].back.borrow().is_some());
-            assert!(!u.slim());
-            assert!(u.canvases[1].pad.borrow().is_some() && u.canvases[1].back.borrow().is_some());
+            assert!(u.canvases[1].pad.borrow().is_none() && u.canvases[1].back.borrow().is_none());
         }
+    }
+    #[test]
+    fn idle_dock_keeps_at_most_one_bounded_target() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        let u = g.gpu.as_ref().unwrap();
+        let draw = |w, h| unsafe {
+            drop(u.pad(w, h).unwrap());
+            drop(u.back(w, h).unwrap());
+        };
+        draw(2560, 60);
+        draw(1910, 214);
+        g.dock_size(HWND::default(), 1910, 214);
+        let idle = || {
+            u.quiet_since.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(21)));
+            assert!(!u.slim());
+            assert!(u.canvases.iter().all(|c| c.back.borrow().is_none()));
+            u.canvases.iter().filter_map(|c| c.pad.borrow().as_ref().map(|_| c.room.get().at)).collect::<Vec<_>>()
+        };
+        g.dock_size(HWND(1 as _), 0, 0);
+        assert_eq!(idle(), [(2560, 256)]);
+        g.grew();
+        unsafe { drop(u.pad(1910, 214).unwrap()); }
+        assert!(!g.grew());
+        draw(214, 1910);
+        g.dock_size(HWND::default(), 214, 1910);
+        assert!(g.grew());
+        g.dock_size(HWND(1 as _), 1910, 214);
+        g.dock_size(HWND::default(), 214, 1910);
+        assert!(!g.grew());
+        assert_eq!(idle(), [(256, 2048)]);
+        draw(3840, 60);
+        draw(2546, 286);
+        g.dock_size(HWND::default(), 2546, 286);
+        assert!(idle().is_empty());
+        draw(1910, 214);
+        g.dock_size(HWND::default(), 1910, 214);
+        g.dock_size(HWND::default(), 0, 0);
+        assert!(idle().is_empty());
     }
     #[test]
     fn quiet_period_is_cancelled_by_even_one_new_draw() {
