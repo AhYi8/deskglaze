@@ -1355,7 +1355,7 @@ impl App {
                     crate::bar::mark(g, &c, c.dot(), (q.x, q.y), c.icon * 0.72, on, matches!(pos, 1 | 2), false, it.wins.len());
                 }
                 // 进度条
-                let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
+                let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.has_progress());
                 if let Some(p) = p {
                     let b = R::new(r.x + r.w * 0.12, r.y + r.h * 0.80, r.w * 0.76, 5.0);
                     g.fill(b, 2.5, rgba(0, 0.55));

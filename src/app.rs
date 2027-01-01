@@ -3044,6 +3044,8 @@ impl App {
                 self.timer(T_NET_RECHECK, 1200);
                 self.layer_changed(false);
                 self.anim();
+                // 省电时等待动画的定时器已停，恢复供电时应用未必会再报进度。
+                self.busy_tick();
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
                 self.plugins.tell("power",None,"{}");
                 // 睡醒了：睡着时到点的马上补上

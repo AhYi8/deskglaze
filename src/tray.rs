@@ -110,10 +110,20 @@ fn print_of(p: &(u32, Vec<u8>)) -> u64 {
 pub struct Task { pub progress: u32, pub state: u32, pub overlay: bool, /** 角标图是第几张，图在 PICS 里；0 是没有图 */ pub pic: u64 }
 
 impl Task {
+    /// 应用初始化或复位时可能只报一个 0。普通进度等有了实际数值再画，
+    /// 否则 span 的最小宽度会把空进度画成一截停住的绿条。
+    pub fn has_progress(&self) -> bool {
+        matches!(self.state, 1 | 4 | 8) || self.state == 2 && self.progress > 0
+    }
+    fn set_state(&mut self, state: u32) {
+        self.state = state;
+        // 结束或取消只清进度，保留同一个窗口的角标。下一次只报状态时不能沿用旧值。
+        if state == 0 { self.progress = 0; }
+    }
     /// 和之前比，要告诉界面什么。看不出变化就不用说：有的应用角标是动画，每秒要设几十次。
     /// real 是角标画应用给的图，这时换一帧也只补画角标，不重画整条 Dock
     fn news(self, was: Task, real: bool) -> Option<usize> {
-        let face = |t: Task| (t.progress, t.state, t.overlay, real && t.pic != 0);
+        let face = |t: Task| (t.has_progress().then_some((t.progress, t.state)), t.overlay, real && t.pic != 0);
         if face(self) != face(was) { return Some(crate::NOTE_TASKS); }
         (real && self.pic != was.pic).then_some(crate::NOTE_BADGE)
     }
@@ -1726,6 +1736,7 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     },
                     None => {
                         SetTimer(Some(h), 1, 2500, None);
+                        prune_tasks();
                         let (pruned, restored) = {
                             let mut icons = ICONS.lock().unwrap();
                             let pruned = prune_orphans(&mut icons);
@@ -1797,14 +1808,15 @@ pub fn heed(h: isize, what: u32, v: isize) -> Option<usize> {
     let mut all = TASKS.lock().unwrap();
     let t = all.entry(h).or_default();
     let was = *t;
-    match what { 64 => t.value(v as u32), 65 => t.state = v as u32, _ => (t.overlay, t.pic) = (v != 0, pic) }
-    let news = t.news(was, BADGES.load(Ordering::Relaxed));
-    if all.len() > 64 {
-        let live = |k: &isize| unsafe { IsWindow(Some(HWND(*k as _))) }.as_bool();
-        all.retain(|k, _| live(k));
-        PICS.lock().unwrap().retain(|k, _| live(k));
-    }
-    news
+    match what { 64 => t.value(v as u32), 65 => t.set_state(v as u32), _ => (t.overlay, t.pic) = (v != 0, pic) }
+    t.news(was, BADGES.load(Ordering::Relaxed))
+}
+
+/// 窗口可能在发来结束消息前就关闭。跟托盘图标一起清理，不等积到 64 个才检查。
+fn prune_tasks() {
+    let live = |k: &isize| unsafe { IsWindow(Some(HWND(*k as _))) }.as_bool();
+    TASKS.lock().unwrap().retain(|k, _| live(k));
+    PICS.lock().unwrap().retain(|k, _| live(k));
 }
 
 unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -3119,6 +3131,61 @@ pub mod tests {
 #[cfg(test)]
 mod task_tests {
     use super::*;
+
+    #[test]
+    fn empty_progress_does_not_leave_a_bar_or_mask_another_download() {
+        let mut t = Task { overlay: true, pic: 7, ..Default::default() };
+        let idle = t;
+        // Chrome 在第一批数据到达前连续报 0，下载结束后重复报 NOPROGRESS。
+        for _ in 0..3 {
+            t.value(0);
+            assert!(!t.has_progress());
+            assert_eq!(t.news(idle, true), None);
+        }
+        t.value(7864);
+        assert_eq!(t.news(idle, true), Some(crate::NOTE_TASKS));
+        let downloading = t;
+        for v in [17039, 24903, 33422, 41286, 49805, 57669] {
+            t.value(v);
+            assert!(t.has_progress());
+        }
+        t.set_state(0);
+        assert_eq!(t, idle);
+        assert_eq!(t.news(downloading, true), Some(crate::NOTE_TASKS));
+        t.set_state(0);
+        t.set_state(2);
+        assert!(!t.has_progress());
+        assert_eq!([t, downloading].into_iter().find(Task::has_progress), Some(downloading));
+        t.value(1);
+        assert!(t.has_progress());
+        t.value(0);
+        assert!(!t.has_progress());
+    }
+
+    #[test]
+    fn busy_paused_and_error_do_not_require_a_positive_value() {
+        for state in [1, 4, 8] {
+            let mut t = Task::default();
+            t.set_state(state);
+            assert!(t.has_progress());
+            t.value(0);
+            assert_eq!(t.has_progress(), state != 1);
+            t.set_state(0);
+            assert!(!t.has_progress());
+        }
+    }
+
+    #[test]
+    fn progress_dies_with_the_window_even_with_a_small_cache() {
+        let h = unsafe { CreateWindowExW(Default::default(), w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let id = h.0 as isize;
+        assert_eq!(heed(id, 64, 32767), Some(crate::NOTE_TASKS));
+        prune_tasks();
+        assert!(TASKS.lock().unwrap()[&id].has_progress());
+        unsafe { DestroyWindow(h).unwrap(); }
+        prune_tasks();
+        assert!(!TASKS.lock().unwrap().contains_key(&id));
+    }
 
     #[test]
     fn unknown_progress_moves_inside_the_track() {

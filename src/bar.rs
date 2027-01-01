@@ -932,7 +932,7 @@ impl App {
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
                             } }
                             if list { continue; }
-                            let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
+                            let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.has_progress());
                             if let Some(t) = state { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true, it.wins.len()); }
                         }
@@ -949,7 +949,7 @@ impl App {
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
                             }
                             if wide { g.text(self.wins.iter().find(|w| w.hwnd == *hw).map(|w| w.title.as_str()).unwrap_or(&it.name), R::new(ir.x + n + 7.0, y, p.w - n - 25.0, bh), f - 0.5, false, Al::L, fg); }
-                            if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t, apart.then_some(&mut runs)); }
+                            if let Some(t) = tk.get(hw).filter(|t| t.has_progress()) { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true, 1); }
                         }
                         D::Ime => {
