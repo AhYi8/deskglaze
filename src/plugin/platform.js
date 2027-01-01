@@ -1,7 +1,7 @@
 // Compiled for manifests declaring API 11 and later. Keep state private to this instance.
 (function(api) {
 'use strict';
-const {desk,n,i,call,rpc,on,toBytes,isSpecScaled,hasOtherSpecListeners}=api;
+const {desk,n,i,call,rpc,on,toBytes,isSpecScaled,hasOtherSpecListeners,markSpecScaled}=api;
 const api12=i.level>=12;
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
@@ -125,6 +125,7 @@ const onSpecEvent=d=>{
     }
   }
 };
+if(markSpecScaled)markSpecScaled(onSpecEvent);
 if(api12)listen('spectrum.detail',onSpecEvent);
 function syncSpec(){
   let bands=8,fps=1,wave=false;

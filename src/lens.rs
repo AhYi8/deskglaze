@@ -164,7 +164,8 @@ static CORE: Mutex<Option<Core>> = Mutex::new(None);
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 static POWER: AtomicU32 = AtomicU32::new(100);
-static EXT_WALL: AtomicBool = AtomicBool::new(false);
+static EXT_MONS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static EXT_MONS_HAS: AtomicBool = AtomicBool::new(false);
 static PROBE_GEN: AtomicU64 = AtomicU64::new(1);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "shot")]
@@ -181,8 +182,28 @@ pub fn set_power(v: f32) {
     wake();
 }
 
-/// 是否有第三方壁纸引擎覆盖了桌面（UI 线程无锁查询，用于屏蔽陈旧静态壁纸折射）
-pub fn has_external_wallpaper() -> bool { EXT_WALL.load(Relaxed) }
+/// 指定屏幕物理坐标所在显示器是否有第三方壁纸引擎覆盖（静态壁纸桌面零锁快路径）
+pub fn has_external_wallpaper_at(x: i32, y: i32) -> bool {
+    if !EXT_MONS_HAS.load(Acquire) { return false; }
+    let mon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+    EXT_MONS.lock().unwrap().contains(&mon)
+}
+fn clear_ext_mons() -> bool {
+    let mut v = EXT_MONS.lock().unwrap();
+    let changed = !v.is_empty();
+    v.clear();
+    EXT_MONS_HAS.store(false, Release);
+    changed
+}
+fn set_ext_mons(next: Vec<isize>) -> bool {
+    let mut v = EXT_MONS.lock().unwrap();
+    let changed = v.len() != next.len() || next.iter().any(|m| !v.contains(m));
+    if changed {
+        *v = next;
+        EXT_MONS_HAS.store(!v.is_empty(), Release);
+    }
+    changed
+}
 
 /// 请求重新探测壁纸窗口（壁纸变更、显示器切换、解锁、Explorer 重启时调用）
 pub fn reprobe() {
@@ -245,7 +266,7 @@ pub fn sync(want: bool, dev: Option<(ID3D11Device, ID2D1Multithread)>, ui: HWND)
             if g.as_ref().is_some_and(|c| c.gen == gen) {
                 g.take();
                 drop(g);
-                let mut changed = EXT_WALL.swap(false, Relaxed);
+                let mut changed = clear_ext_mons();
                 for s in SLOTS.lock().unwrap().iter() {
                     if s.live.swap(false, Release) { changed = true; }
                 }
@@ -264,7 +285,7 @@ pub fn sync(want: bool, dev: Option<(ID3D11Device, ID2D1Multithread)>, ui: HWND)
 
 pub fn stop() {
     let ui = CORE.lock().unwrap().take().map(|c| { c.wake.ring(); c.ui });
-    let mut changed = EXT_WALL.swap(false, Relaxed);
+    let mut changed = clear_ext_mons();
     for s in SLOTS.lock().unwrap().iter() {
         if s.live.swap(false, Release) { changed = true; }
     }
@@ -840,6 +861,8 @@ struct MonCap {
     last_probe_gen: u64,
     last_probe_at: Instant,
     last_draw: Instant,
+    pending_present: bool,
+    pending_ts: Option<i64>,
     busy_retries: u8,
 }
 
@@ -853,6 +876,8 @@ impl MonCap {
             last_probe_gen: 0,
             last_probe_at: now - PROBE_COOLDOWN,
             last_draw: now - Duration::from_secs(1),
+            pending_present: false,
+            pending_ts: None,
             busy_retries: 0,
         }
     }
@@ -860,6 +885,8 @@ impl MonCap {
     fn clear_res(&mut self) {
         self.wgc = None;
         self.strip = None;
+        self.pending_present = false;
+        self.pending_ts = None;
         self.busy_retries = 0;
     }
 }
@@ -992,57 +1019,64 @@ fn run_worker(
                 };
                 let need_shape = last_ver.get(&slot.id).copied() != Some(slot.shape_ver);
                 let mut copied_new = false;
-                let mut pending_ts: Option<i64> = None;
-                if let Ok(frame) = cap.pool.TryGetNextFrame() {
-                    let f = Frame(frame);
-                    let ts = f.0.SystemRelativeTime().ok().map(|t| t.Duration);
-                    let strip_ok = mc.strip.as_ref().is_some_and(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd));
-                    if strip_ok && ((ts.is_some() && ts == cap.last_ts) || mc.last_draw.elapsed() < gap) {
-                        drop(f);
-                    } else {
-                        let n = f.0.ContentSize()?;
-                        let src: ID3D11Texture2D = f.0.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-                        if (n.Width, n.Height) != (cap.size.Width, cap.size.Height) && n.Width > 0 && n.Height > 0 {
-                            let mut root_rect = RECT::default();
-                            if GetWindowRect(HWND(cap.cap_hwnd as _), &mut root_rect).is_ok() {
-                                cap.origin = (root_rect.left, root_rect.top);
+                let strip_ok = mc.strip.as_ref().is_some_and(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd));
+                // 限帧窗口内不提前 TryGetNextFrame，保留最新帧在 WGC 队列中待间隔到期后再取并提交，避免壁纸静止后停留在旧画面
+                if (!strip_ok || mc.last_draw.elapsed() >= gap) && !mc.pending_present {
+                    if let Ok(frame) = cap.pool.TryGetNextFrame() {
+                        let f = Frame(frame);
+                        let ts = f.0.SystemRelativeTime().ok().map(|t| t.Duration);
+                        if strip_ok && ts.is_some() && ts == cap.last_ts {
+                            drop(f);
+                        } else {
+                            let n = f.0.ContentSize()?;
+                            let src: ID3D11Texture2D = f.0.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+                            if (n.Width, n.Height) != (cap.size.Width, cap.size.Height) && n.Width > 0 && n.Height > 0 {
+                                let mut root_rect = RECT::default();
+                                if GetWindowRect(HWND(cap.cap_hwnd as _), &mut root_rect).is_ok() {
+                                    cap.origin = (root_rect.left, root_rect.top);
+                                }
+                                cap.size = n;
+                                cap.last_ts = None;
+                                mc.strip = None;
+                                mc.pending_present = false;
+                                mc.pending_ts = None;
+                                drop(src);
+                                drop(f);
+                                cap.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, n)?;
+                                next_wait_ms = next_wait_ms.min(16);
+                                continue;
                             }
-                            cap.size = n;
-                            cap.last_ts = None;
-                            mc.strip = None;
+                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                            src.GetDesc(&mut desc);
+                            if let Err(e) = copy_band_to_strip(dev, &ctx, lock, &mut mc.strip, slot, &src, &desc, cap.origin, mon, target.hwnd) {
+                                log(&format!("壁纸条带拷贝失败: {e}"));
+                                set_slot_live(&slot.live, false, ui);
+                            } else {
+                                mc.pending_ts = ts;
+                                mc.pending_present = true;
+                                copied_new = true;
+                            }
                             drop(src);
                             drop(f);
-                            cap.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, n)?;
-                            next_wait_ms = next_wait_ms.min(16);
-                            continue;
                         }
-                        let mut desc = D3D11_TEXTURE2D_DESC::default();
-                        src.GetDesc(&mut desc);
-                        if let Err(e) = copy_band_to_strip(dev, &ctx, lock, &mut mc.strip, slot, &src, &desc, cap.origin, mon, target.hwnd) {
-                            log(&format!("壁纸条带拷贝失败: {e}"));
-                            set_slot_live(&slot.live, false, ui);
-                        } else {
-                            pending_ts = ts;
-                            copied_new = true;
-                        }
-                        drop(src);
-                        drop(f);
                     }
                 }
 
                 let mut retry_now = false;
-                if copied_new || need_shape {
+                if copied_new || need_shape || mc.pending_present {
                     if let Some(st) = mc.strip.as_ref().filter(|st| st.covers(slot.src_rect(cap_limit), mon, target.hwnd)) {
                         match render_slot_from_strip(dev, &ctx, lock, &pipe, st, slot, &mut rtvs, pwr) {
                             Ok(true) => {
-                                if let Some(ts) = pending_ts { cap.last_ts = Some(ts); }
+                                if let Some(ts) = mc.pending_ts.take() { cap.last_ts = Some(ts); }
+                                let did_bg = mc.pending_present || copied_new;
+                                mc.pending_present = false;
                                 last_ver.insert(slot.id, slot.shape_ver);
                                 set_slot_live(&slot.live, true, ui);
                                 mc.busy_retries = 0;
-                                if copied_new { mc.last_draw = Instant::now(); }
+                                if did_bg { mc.last_draw = Instant::now(); }
                             }
                             Ok(false) => {
-                                // DXGI_ERROR_WAS_STILL_DRAWING：不推进 last_ts 与 shape_ver，指数退避重试并在上限后回退等待
+                                // DXGI_ERROR_WAS_STILL_DRAWING：保留 pending_present/pending_ts 与 shape_ver，指数退避重试
                                 mc.busy_retries = mc.busy_retries.saturating_add(1);
                                 if mc.busy_retries <= 8 {
                                     retry_now = true;
@@ -1051,11 +1085,15 @@ fn run_worker(
                                     throttle_wait = Some(throttle_wait.map_or(d, |cur| cur.min(d)));
                                 } else {
                                     mc.busy_retries = 0;
+                                    mc.pending_present = false;
+                                    mc.pending_ts = None;
                                     next_wait_ms = next_wait_ms.min(100);
                                 }
                             }
                             Err(e) => {
                                 mc.busy_retries = 0;
+                                mc.pending_present = false;
+                                mc.pending_ts = None;
                                 log(&format!("壁纸折射渲染失败: {e}"));
                                 set_slot_live(&slot.live, false, ui);
                             }
@@ -1072,8 +1110,8 @@ fn run_worker(
                 }
             }
 
-            let ext_any = mons.values().any(|m| m.cached_wall.is_some());
-            if EXT_WALL.swap(ext_any, Relaxed) != ext_any {
+            let ext_mons: Vec<isize> = mons.iter().filter_map(|(&m, mc)| mc.cached_wall.is_some().then_some(m)).collect();
+            if set_ext_mons(ext_mons) {
                 let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0));
             }
             if released_any {

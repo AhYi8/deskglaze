@@ -614,9 +614,16 @@ impl Dock {
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
-    pub(crate) fn rect_span(&self) -> (usize, i32, i32) {
+    pub(crate) fn rect_span(&self) -> (usize, i32, i32, u64) {
         let q = |v: f32| (v * 100.0).round() as i32;
-        (self.rects.len(), self.rects.first().map_or(0, |r| q(r.x)), self.rects.last().map_or(0, |r| q(r.x + r.w)))
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for r in &self.rects {
+            for v in [q(r.x), q(r.y), q(r.w), q(r.h)] {
+                h ^= v as u32 as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        (self.rects.len(), self.rects.first().map_or(0, |r| q(r.x)), self.rects.last().map_or(0, |r| q(r.x + r.w)), h)
     }
     fn cursor_pos(&self) -> Option<(f32, f32)> {
         if !live_cursor() || !self.surf.shown.get() { return None; }

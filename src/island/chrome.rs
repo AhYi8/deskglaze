@@ -446,17 +446,17 @@ fn paint_lyric(
     size: f32, color: C, compact: bool,
 ) {
     // 逐字卡拉 OK 30fps 重绘期间，同一字词内的文字总宽与起止宽度不变，缓存避免每帧 3 次 DirectWrite 排版。
-    struct LyricWidths { text: String, from: usize, to: usize, size_bits: u32, font: u8, w: f32, start: f32, end: f32 }
+    struct LyricWidths { text: String, from: usize, to: usize, size_bits: u32, font: u8, font_name: String, w: f32, start: f32, end: f32 }
     thread_local! { static CACHE: std::cell::RefCell<Option<LyricWidths>> = const { std::cell::RefCell::new(None) }; }
     let size_bits = size.to_bits();
     let (w, start, end) = CACHE.with(|c| {
-        if let Some(lw) = c.borrow().as_ref().filter(|lw| lw.size_bits == size_bits && lw.font == g.font && lw.from == from && lw.to == to && lw.text == text) {
+        if let Some(lw) = c.borrow().as_ref().filter(|lw| lw.size_bits == size_bits && lw.font == g.font && lw.font_name == g.font_name && lw.from == from && lw.to == to && lw.text == text) {
             return (lw.w, lw.start, lw.end);
         }
         let w = g.width(text, size, true);
         let start = g.width(&text[..from], size, true);
         let end = g.width(&text[..to], size, true);
-        *c.borrow_mut() = Some(LyricWidths { text: text.to_owned(), from, to, size_bits, font: g.font, w, start, end });
+        *c.borrow_mut() = Some(LyricWidths { text: text.to_owned(), from, to, size_bits, font: g.font, font_name: g.font_name.clone(), w, start, end });
         (w, start, end)
     });
     let sung = start + (end - start) * ratio;

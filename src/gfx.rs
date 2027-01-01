@@ -1399,8 +1399,9 @@ impl Gfx {
     }
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
-        if self.lens_active.get() || crate::lens::has_external_wallpaper() { return; }
+        if self.lens_active.get() { return; }
         let (Some((ox, oy, s)), Some(w)) = (self.origin.get(), crate::wall::get()) else { return };
+        if crate::lens::has_external_wallpaper_at(ox + (r.x * s) as i32, oy + (r.y * s) as i32) { return; }
         if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
         let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
         let (pw, ph) = ((r.w * s).ceil() as i32 + 1, (r.h * s).ceil() as i32 + 1);
@@ -1640,7 +1641,7 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlassShape { Single([f32; 4], f32), Cards(i32, i32) }
 
-struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>>, lens: RefCell<Option<(crate::lens::Pane, SpriteVisual, CompositionBrush)>>, lens_vis: std::cell::Cell<bool> }
+struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>>, lens: RefCell<Option<(crate::lens::Pane, SpriteVisual, CompositionBrush, ID3D11Device)>>, lens_vis: std::cell::Cell<bool> }
 
 /// 滚动中的大部分卡片只有上下边界改变。缓存上次提交的数值，不缓存像素。
 struct GlassCard {
@@ -2261,7 +2262,7 @@ impl Surface {
             let POINT { x, y } = self.pos();
             self.place_under(x, y, w, h);
             if let Some(gl) = &self.glass {
-                if let Some((p, _, _)) = gl.lens.borrow().as_ref() { p.place(x, y, w, h); }
+                if let Some((p, _, _, _)) = gl.lens.borrow().as_ref() { p.place(x, y, w, h); }
             }
         }
     }
@@ -2286,7 +2287,7 @@ impl Surface {
                 gl.visual.Children()?.RemoveAll()?;
                 gl.cards.borrow_mut().clear();
                 gl.visual.SetBrush(&gl.brush)?;
-                if let Some((_, vis, _)) = gl.lens.borrow().as_ref() {
+                if let Some((_, vis, _, _)) = gl.lens.borrow().as_ref() {
                     gl.visual.Children()?.InsertAtTop(vis)?;
                 }
             }
@@ -2318,13 +2319,21 @@ impl Surface {
     pub fn attach_lens(&self, g: &Gfx, on: bool) {
         let Some(gl) = &self.glass else { return };
         if !on {
-            if let Some((_, vis, _)) = gl.lens.borrow_mut().take() {
+            if let Some((_, vis, _, _)) = gl.lens.borrow_mut().take() {
                 if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
             }
             return;
         }
-        if gl.lens.borrow().is_some() { return; }
-        let Some((dev, _)) = g.shared_d3d() else { return };
+        let Some((dev, _)) = g.shared_d3d() else {
+            if let Some((_, vis, _, _)) = gl.lens.borrow_mut().take() {
+                if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
+            }
+            return;
+        };
+        if gl.lens.borrow().as_ref().is_some_and(|(_, _, _, old_dev)| *old_dev == dev) { return; }
+        if let Some((_, vis, _, _)) = gl.lens.borrow_mut().take() {
+            if let Ok(kids) = gl.visual.Children() { let _ = kids.Remove(&vis); }
+        }
         let Some(pane) = crate::lens::Pane::new(&dev, self.scale) else { return };
         let mk = || -> Result<(SpriteVisual, CompositionBrush)> {
             let c = gl.visual.Compositor()?;
@@ -2345,7 +2354,7 @@ impl Surface {
             pane.place(self.x, self.y, self.w, self.h);
             pane.show(self.shown.get());
             gl.lens_vis.set(false);
-            *gl.lens.borrow_mut() = Some((pane, vis, brush));
+            *gl.lens.borrow_mut() = Some((pane, vis, brush, dev));
         } else {
             drop(pane);
         }
@@ -2353,14 +2362,14 @@ impl Surface {
 
     pub fn set_lens_over_win(&self, over: bool) {
         if let Some(gl) = &self.glass {
-            if let Some((p, _, _)) = gl.lens.borrow().as_ref() { p.set_over_win(over); }
+            if let Some((p, _, _, _)) = gl.lens.borrow().as_ref() { p.set_over_win(over); }
         }
     }
 
     pub fn set_lens_shape(&self, r: Option<R>, rad: f32, blur: f32, edge: f32, dark: bool) {
         let Some(gl) = &self.glass else { return };
         let lens = gl.lens.borrow();
-        let Some((p, vis, _)) = lens.as_ref() else { return };
+        let Some((p, vis, _, _)) = lens.as_ref() else { return };
         let show_win = self.shown.get();
         let vis_now = match r {
             Some(r) if r.w > 8.0 && r.h > 8.0 => {
@@ -2381,7 +2390,7 @@ impl Surface {
 
     pub fn sync_lens_visible(&self) {
         if let Some(gl) = &self.glass {
-            if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
+            if let Some((p, vis, _, _)) = gl.lens.borrow().as_ref() {
                 let vis_now = self.shown.get() && p.is_live() && crate::lens::power() > 0.005;
                 if gl.lens_vis.replace(vis_now) != vis_now {
                     let _ = vis.SetIsVisible(vis_now);
@@ -2391,7 +2400,7 @@ impl Surface {
     }
 
     pub fn lens_live(&self) -> bool {
-        self.glass.as_ref().is_some_and(|gl| gl.lens.borrow().as_ref().is_some_and(|(p, _, _)| p.is_live() && crate::lens::power() > 0.005))
+        self.glass.as_ref().is_some_and(|gl| gl.lens.borrow().as_ref().is_some_and(|(p, _, _, _)| p.is_live() && crate::lens::power() > 0.005))
     }
 
     /// 多块互相分离的玻璃：底层透明，每块是一个带圆角裁剪的子图层
@@ -2500,7 +2509,7 @@ impl Surface {
             if (was.1, was.2) != (dx, dy) {
                 self.place_under(at.x, at.y, self.w, self.h);
                 if let Some(gl) = &self.glass {
-                    if let Some((p, _, _)) = gl.lens.borrow().as_ref() { p.place(at.x, at.y, self.w, self.h); }
+                    if let Some((p, _, _, _)) = gl.lens.borrow().as_ref() { p.place(at.x, at.y, self.w, self.h); }
                 }
             }
             if let Some(g) = &self.glass { self.dim(g); }
@@ -2739,7 +2748,7 @@ impl Surface {
     pub fn show(&self, on: bool) {
         self.shown.set(on);
         if let Some(gl) = &self.glass {
-            if let Some((p, vis, _)) = gl.lens.borrow().as_ref() {
+            if let Some((p, vis, _, _)) = gl.lens.borrow().as_ref() {
                 p.show(on);
                 let vis_now = on && p.is_live() && crate::lens::power() > 0.005;
                 if gl.lens_vis.replace(vis_now) != vis_now {

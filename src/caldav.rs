@@ -134,7 +134,17 @@ pub fn sources() -> Vec<Source> {
     if let Some((cp, clen, cmtime, cv)) = g.as_ref() {
         if *cp == p && *clen == len && *cmtime == mtime { return cv.clone(); }
     }
-    let mut v: Vec<Source> = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let raw = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *g = Some((p, len, mtime, Vec::new()));
+            return Vec::new();
+        }
+        Err(_) => return Vec::new(),
+    };
+    let Ok(mut v) = serde_json::from_slice::<Vec<Source>>(&raw) else {
+        return Vec::new();
+    };
     let mut changed = false;
     for s in &mut v {
         let url = normalize_url(&s.url);

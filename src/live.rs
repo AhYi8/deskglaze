@@ -86,6 +86,16 @@ impl Feed {
     }
     /// 不等：放不下就说放不下
     pub(crate) fn send(&self, text: &str) -> Fed { self.put(&mut self.q.lock().unwrap(), text) }
+    /// 有序切换屏障（如 direct_go）：仅在已关闭时返回 Shut，满载时仍紧跟既有消息入队以保证严格 FIFO 且不误杀宿主
+    pub(crate) fn send_barrier(&self, text: &str) -> Fed {
+        let mut q = self.q.lock().unwrap();
+        if q.shut { return Fed::Shut; }
+        let (id, key) = sort(text);
+        q.bytes += text.len();
+        q.v.push_back(Row { id: id.into(), key: key.map(std::borrow::Cow::into_owned), text: text.into() });
+        self.bell.notify_all();
+        Fed::New
+    }
     /// 放不下就等到有空位
     pub(crate) fn wait(&self, text: &str) -> Fed {
         let mut q = self.q.lock().unwrap();
@@ -399,19 +409,11 @@ fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
                 fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("unit float or null") }
                 fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptUnit(Some((v as f64).clamp(0.0, 1.0) as f32))) }
                 fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptUnit(Some((v as f64).clamp(0.0, 1.0) as f32))) }
-                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> { Ok(OptUnit(v.is_finite().then(|| v.clamp(0.0, 1.0) as f32))) }
-                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
-                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    if v.is_finite() { Ok(OptUnit(Some(v.clamp(0.0, 1.0) as f32))) } else { Err(de::Error::custom("non-finite unit float")) }
+                }
                 fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
                 fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(OptUnit(None)) }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-                    Ok(OptUnit(None))
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    while map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
-                    Ok(OptUnit(None))
-                }
             }
             d.deserialize_any(V)
         }
@@ -1009,9 +1011,9 @@ impl Worker {
                                 #[derive(serde::Deserialize)]
                                 struct Ack { id: String }
                                 if serde_json::from_str::<Ack>(s).is_ok_and(|a| a.id == id) {
-                                    // 严格排在所有切换前的 stdout layer 行之后，确保直连线程启动时主管道前序帧已入队。
+                                    // 严格排在所有切换前的 stdout layer 行之后；使用屏障入队，队列满时也不误杀宿主。
                                     let go = format!(r#"{{"t":"direct_go","id":{}}}"#, quote(&id));
-                                    if matches!(draw.feed.send(&go), Fed::Shut | Fed::Full) { break; }
+                                    if matches!(draw.feed.send_barrier(&go), Fed::Shut) { break; }
                                 }
                             } else if let Some(m) = parse(s).filter(|m|m.id==id && !matches!(m.what,What::Layer(_)|What::Desktop(_))) {
                                 tell(m);
@@ -1227,6 +1229,28 @@ mod tests {
     use crate::panel::Tag;
     fn mock() -> Worker {
         Worker { tx: Some(Wire { feed: Arc::new(Feed::new(64, 65536)), child: Default::default(), render: None }), ..Default::default() }
+    }
+    #[test]
+    fn opt_unit_distinguishes_null_from_invalid_and_barrier_bypasses_full() {
+        let clr = parse(r#"{"t":"layer","id":"a","name":"p","v":{"alpha":null,"blur":null}}"#).unwrap();
+        match clr.what {
+            What::Layer(p) => assert_eq!((p.alpha, p.blur), (Some(None), Some(None))),
+            _ => panic!("expected layer"),
+        }
+        for bad in ["false", r#""0.5""#, "[]", "{}"] {
+            let s = format!(r#"{{"t":"layer","id":"a","name":"p","v":{{"alpha":{bad},"blur":{bad}}}}}"#);
+            let m = parse(&s).unwrap();
+            match m.what {
+                What::Layer(p) => assert_eq!((p.alpha, p.blur), (None, None), "bad={bad}"),
+                _ => panic!("expected layer"),
+            }
+        }
+        let f = Feed::new(1, 16);
+        assert_eq!(f.send(r#"{"t":"layer","id":"a","name":"p","v":{"x":1}}"#), Fed::New);
+        assert_eq!(f.send(r#"{"t":"layer","id":"a","name":"q","v":{"x":2}}"#), Fed::Full);
+        assert_eq!(f.send_barrier(r#"{"t":"direct_go","id":"a"}"#), Fed::New);
+        assert!(f.next().unwrap().contains("\"p\""));
+        assert!(f.next().unwrap().contains("direct_go"));
     }
     /// 单独取画布指令的快路，和整条解析的结果必须一样
     #[test]

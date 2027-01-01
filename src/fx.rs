@@ -125,6 +125,7 @@ pub fn stop() {
         v.clear();
         QUIET_PINS_HAS.store(false, Ordering::Release);
     }
+    QUIET_GUARDS.lock().unwrap().clear();
     rescue();
 }
 /// 开始往图标里收了：收起着的 Dock 探出来接
@@ -306,6 +307,26 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 /// vanish() 期间保护指定窗口的系统过渡开关不被 loosen()/tend() 提前恢复
 static QUIET_PINS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static QUIET_PINS_HAS: AtomicBool = AtomicBool::new(false);
+/// 全部活跃 Quiet 守卫的引用计数（包含 plain 与 pin），保证快速还原/再最小化期间由最后一个守卫释放
+static QUIET_GUARDS: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
+fn quiet_guard_inc(id: isize) {
+    let mut g = QUIET_GUARDS.lock().unwrap();
+    match g.iter_mut().find(|x| x.0 == id) {
+        Some(x) => x.1 = x.1.saturating_add(1),
+        None => g.push((id, 1)),
+    }
+}
+fn quiet_guard_dec(id: isize) -> u32 {
+    let mut g = QUIET_GUARDS.lock().unwrap();
+    if let Some(i) = g.iter().position(|x| x.0 == id) {
+        if g[i].1 > 1 {
+            g[i].1 -= 1;
+            return g[i].1;
+        }
+        g.remove(i);
+    }
+    0
+}
 fn quiet_pinned(id: isize) -> bool {
     QUIET_PINS_HAS.load(Ordering::Acquire) && QUIET_PINS.lock().unwrap().contains(&id)
 }
@@ -368,13 +389,15 @@ pub fn helper_back() {
 /// 离开作用域时必定恢复；pin=true 表示保护期内阻止 loosen()/tend() 提前把系统过渡打开
 struct Quiet(HWND, bool);
 impl Quiet {
-    fn plain(h: HWND) -> Self { Quiet(h, false) }
-    fn pin(h: HWND) -> Self { pin_quiet(h.0 as isize); Quiet(h, true) }
+    fn plain(h: HWND) -> Self { quiet_guard_inc(h.0 as isize); Quiet(h, false) }
+    fn pin(h: HWND) -> Self { let id = h.0 as isize; quiet_guard_inc(id); pin_quiet(id); Quiet(h, true) }
 }
 impl Drop for Quiet {
     fn drop(&mut self) {
-        if self.1 { unpin_quiet(self.0.0 as isize); }
-        if !prepped(self.0) && !quiet_pinned(self.0.0 as isize) { quiet(self.0, false); }
+        let id = self.0.0 as isize;
+        if self.1 { unpin_quiet(id); }
+        let rem = quiet_guard_dec(id);
+        if rem == 0 && !prepped(self.0) && !quiet_pinned(id) { quiet(self.0, false); }
     }
 }
 struct Fade(HWND);
@@ -4702,6 +4725,13 @@ mod tests {
         assert!(quiet_pinned(id));
         unpin_quiet(id);
         assert!(!quiet_pinned(id));
+        // 验证 plain + pin 共存引用计数：先释放 pin 时仍由 plain 计数保护直至最后一个守卫释放
+        quiet_guard_inc(id);
+        quiet_guard_inc(id);
+        pin_quiet(id);
+        unpin_quiet(id);
+        assert_eq!(quiet_guard_dec(id), 1);
+        assert_eq!(quiet_guard_dec(id), 0);
     }
     /// 真的建一个窗口：cargo test live_release -- --ignored
     #[test] #[ignore]

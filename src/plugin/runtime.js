@@ -310,10 +310,17 @@ Object.assign(globalThis, {
       ...(extend && {arrayBuffer:async()=>n.bytes(r.body,binary)})};
   }),
 });
-if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,isSpecScaled:()=>preScaled,hasOtherSpecListeners:()=>(on.get('spectrum.detail')?.length??0)>1});
+let scaledSpecFn;
+if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes,isSpecScaled:()=>preScaled,hasOtherSpecListeners:()=>(on.get('spectrum.detail')?.length??0)>1,markSpecScaled:fn=>{scaledSpecFn=fn;}});
 let preScaled=false;
 return {
   event(name, json, pre, scaled) {
+    if (scaled && name === 'spectrum.detail') {
+      const list = on.get(name);
+      if (!list || list.length === 0) return true;
+      // 普通 desk.on('spectrum.detail', fn) 期望原始整数单位；仅当唯一监听器为平台层 onSpecEvent 时走预缩放快路
+      if (list.length !== 1 || list[0] !== scaledSpecFn) return false;
+    }
     const d = pre !== undefined ? pre : parse(json);
     if (name==="response") {
       const q=requests.get(d.seq);

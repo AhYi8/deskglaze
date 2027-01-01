@@ -82,6 +82,8 @@ pub const T_STAY: usize = 41;
 pub const T_ALERT: usize = 36;
 /// 看一眼布局，告诉用图层的插件
 pub const T_LAYER: usize = 39;
+/// Dock 悬停放大/滑出后的轻量补发定时器，避免缩短 T_LAYER 的 120ms 合并窗口
+pub const T_DOCK_SYNC: usize = 56;
 /// 音柱两次重画至少隔这么久：高刷新率的屏幕上也只画每秒 60 到 80 次，60 Hz 的屏幕还是逐帧
 const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 
@@ -1897,6 +1899,8 @@ impl App {
     pub fn repaint(&mut self) {
         if self.away() { return self.home(|a| a.repaint()); }
         if let Err(e) = self.g.revive(self.cfg.render) { return log(&format!("重建画布失败: {e}")); }
+        // 设备重建后同步重启实时折射引擎并卸载重建各屏交换链 Pane
+        self.sync_lens();
         // 设置窗口可能是直接用显卡上屏的：画布换了，窗口也换一个
         self.prefs_rebuild();
         self.icons.clear();
@@ -2891,6 +2895,7 @@ impl App {
             Ev::Timer(T_DRAG) => self.win_drag_late(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
+            Ev::Timer(T_DOCK_SYNC) => self.layer_dock_sync(),
             Ev::Timer(T_DESK) => {
                 self.untimer(T_DESK);
                 if crate::desk::settle() { self.timer(T_DESK, 500); }

@@ -585,35 +585,81 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
 }
 
 /// 直连渲染管道专用零拷贝有界队列：只传递已格式化的 `{"t":"layer",...}\n` 单行，跳过 Feed::sort 扫描与二次拷贝。
+/// 满载时按图层合并非删除增量补丁并保护删除屏障不被淘汰。
+struct DirectEntry {
+    name: String,
+    is_delete: bool,
+    line: String,
+}
+fn merge_layer_line(old: &str, new: &str) -> Option<String> {
+    let mut o: serde_json::Value = serde_json::from_str(old.trim_end()).ok()?;
+    let n: serde_json::Value = serde_json::from_str(new.trim_end()).ok()?;
+    let (Some(om), Some(nm)) = (o.as_object_mut(), n.as_object()) else { return None };
+    let (Some(ov), Some(nv)) = (om.get_mut("v").and_then(|v| v.as_object_mut()), nm.get("v").and_then(|v| v.as_object())) else {
+        return None;
+    };
+    for (k, v) in nv { ov.insert(k.clone(), v.clone()); }
+    for key in ["mx", "my"] {
+        if let Some(v) = nm.get(key) { om.insert(key.to_string(), v.clone()); }
+    }
+    let mut out = serde_json::to_string(&o).ok()?;
+    out.push('\n');
+    Some(out)
+}
 struct DirectPipe {
-    q: Mutex<(VecDeque<String>, usize, bool)>,
+    q: Mutex<(VecDeque<DirectEntry>, usize, bool)>,
     bell: Condvar,
 }
 impl DirectPipe {
     const MAX_LINES: usize = 128;
     const MAX_BYTES: usize = 4 << 20;
+    const MAX_DELETE_EXTRA: usize = 64;
     fn new() -> Self { Self { q: Mutex::new((VecDeque::new(), 0, false)), bell: Condvar::new() } }
-    fn send_owned(&self, line: String, is_delete: bool) -> Fed {
+    fn send_owned(&self, name: &str, line: String, is_delete: bool) -> Fed {
         let mut q = self.q.lock().unwrap();
         if q.2 { return Fed::Shut; }
-        if !q.0.is_empty() && (q.0.len() >= Self::MAX_LINES || q.1 + line.len() > Self::MAX_BYTES) {
-            if !is_delete { return Fed::Full; }
-            // 为 v: null 删除屏障预留额外空间，满载时优先挤掉最旧的非删除帧
-            if q.0.len() >= Self::MAX_LINES + 32 {
-                if let Some(old) = q.0.pop_front() { q.1 = q.1.saturating_sub(old.len()); }
+        let over = !q.0.is_empty() && (q.0.len() >= Self::MAX_LINES || q.1 + line.len() > Self::MAX_BYTES);
+        if is_delete {
+            // 若同图层最近一条已入队消息本身就是删除屏障，直接去重，不占额外槽位
+            if q.0.iter().rev().find(|e| e.name == name).is_some_and(|e| e.is_delete) {
+                return Fed::Over;
             }
+            if over && q.0.len() >= Self::MAX_LINES + Self::MAX_DELETE_EXTRA {
+                // 仅淘汰最旧的非删除消息，绝不丢弃已有删除屏障
+                let Some(idx) = q.0.iter().position(|e| !e.is_delete) else { return Fed::Full };
+                if let Some(old) = q.0.remove(idx) { q.1 = q.1.saturating_sub(old.line.len()); }
+            }
+        } else if over {
+            // 满载时按图层合并至最近的非删除补丁（不跨越同图层删除屏障），避免静默丢状态
+            let cur_bytes = q.1;
+            if let Some(old) = q.0.iter_mut().rev().find(|e| e.name == name) {
+                if !old.is_delete {
+                    if let Some(merged) = merge_layer_line(&old.line, &line) {
+                        let old_len = old.line.len();
+                        let new_len = merged.len();
+                        let next_bytes = cur_bytes.saturating_sub(old_len) + new_len;
+                        if next_bytes <= Self::MAX_BYTES || old_len >= new_len {
+                            old.line = merged;
+                            q.1 = next_bytes;
+                            self.bell.notify_one();
+                            return Fed::Over;
+                        }
+                    }
+                }
+            }
+            return Fed::Full;
         }
         q.1 += line.len();
-        q.0.push_back(line);
+        q.0.push_back(DirectEntry { name: name.to_owned(), is_delete, line });
         self.bell.notify_one();
         Fed::New
     }
     fn pull(&self) -> Option<String> {
         let mut q = self.q.lock().unwrap();
         loop {
-            if let Some(s) = q.0.pop_front() {
-                q.1 -= s.len();
-                return Some(s);
+            if let Some(e) = q.0.pop_front() {
+                q.1 -= e.line.len();
+                return Some(e.line);
             }
             if q.2 { return None; }
             q = self.bell.wait(q).unwrap();
@@ -907,7 +953,11 @@ impl Plug {
         if name == "spectrum.detail" && self.s.borrow().platform.is_some() && data.starts_with(r#"{"seq":"#) {
             let mut miss = false;
             self.turn(|c, p| match parse_and_build_spectrum_js(c, data)? {
-                Some(obj) => p.event.clone().restore(c)?.call((name, "", obj, true)),
+                Some(obj) => {
+                    let r: rquickjs::Value = p.event.clone().restore(c)?.call((name, "", obj, true))?;
+                    if r.as_bool() == Some(false) { miss = true; }
+                    Ok(())
+                }
                 None => { miss = true; Ok(()) }
             });
             if !miss || self.full.get() { return; }
@@ -1098,8 +1148,9 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         let is_delete = v == "null";
         if let Some(df) = q.direct.as_ref().filter(|_| q.bridge) {
             line.push('\n');
-            match df.send_owned(line, is_delete) {
-                Fed::New | Fed::Over | Fed::Full => return Ok(()),
+            match df.send_owned(&short, line, is_delete) {
+                Fed::New | Fed::Over => return Ok(()),
+                Fed::Full => return Err(oops(&c, "layer queue full")),
                 Fed::Shut => {
                     // 直连管道已关闭：回退至主管道而非丢弃触发帧
                     q.direct = None;
@@ -1956,6 +2007,39 @@ mod tests {
         assert!(v.contains("first callback") && v.contains("0.2,-0.5,false"),"{v}");
         let v=t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"bands":[0,0,0,0,0,0,0,0],"wave":[0],"silent":true}}"#);
         assert!(v.contains("0,0,true"),"{v}");
+    }
+    #[test]
+    fn ordinary_spectrum_detail_listener_keeps_raw_units() {
+        let mut t = T::new("raw-spectrum");
+        let _ = t.v12(r#"
+            desk.on('spectrum.detail', d => desk.sub('raw:' + d.bands[0] + ':' + d.wave[0]));
+        "#, &["spectrum", "waveform"]);
+        let v = t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"seq":1,"bands":[200,0],"wave":[-500],"bass":0,"mid":0,"high":0,"peak":0,"silent":false}}"#);
+        assert!(v.contains("raw:200:-500"), "{v}");
+    }
+    #[test]
+    fn direct_pipe_preserves_deletes_and_merges_patches_when_full() {
+        let dp = DirectPipe::new();
+        // 先压入 p 的删除屏障，再压入 170 条 q 的重复删除，p 的删除不得被淘汰
+        assert_eq!(dp.send_owned("p", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":null}\n".into(), true), Fed::New);
+        for _ in 0..170 {
+            let r = dp.send_owned("q", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"q\",\"v\":null}\n".into(), true);
+            assert!(matches!(r, Fed::New | Fed::Over));
+        }
+        let mut drained = Vec::new();
+        while let Some(s) = dp.q.lock().unwrap().0.pop_front() { drained.push(s.line); }
+        assert!(drained.iter().any(|s| s.contains("\"name\":\"p\",\"v\":null")));
+        assert!(drained.iter().any(|s| s.contains("\"name\":\"q\",\"v\":null")));
+        // 满载时非删除增量补丁按图层合并，保留 x 与 y，不静默丢弃
+        let dp2 = DirectPipe::new();
+        for i in 0..DirectPipe::MAX_LINES {
+            let nm = format!("l{i}");
+            let line = format!("{{\"t\":\"layer\",\"id\":\"a\",\"name\":\"{nm}\",\"v\":{{\"x\":{i}}}}}\n");
+            assert_eq!(dp2.send_owned(&nm, line, false), Fed::New);
+        }
+        assert_eq!(dp2.send_owned("l0", "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"l0\",\"v\":{\"y\":99}}\n".into(), false), Fed::Over);
+        let first = dp2.q.lock().unwrap().0.front().unwrap().line.clone();
+        assert!(first.contains("\"x\":0") && first.contains("\"y\":99"), "{first}");
     }
     #[test]
     fn api11_storage_animation_and_schedule() {

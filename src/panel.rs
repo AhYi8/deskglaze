@@ -71,6 +71,14 @@ pub(crate) fn pic_file(id: &str, dir: &std::path::Path, name: &str) -> Option<st
     let found = [crate::plugin::data_dir(id), dir.to_path_buf()].into_iter().map(|d| d.join(name)).find(|f| f.is_file());
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
+        if found.is_none() {
+            // 不缓存未命中结果，确保图片稍后创建后即使在无定时器静态面板中也能立即可见
+            if let Some(v) = c.get_mut(name) {
+                v.retain(|(cid, cdir, _, _)| !(cid == id && cdir == dir));
+                if v.is_empty() { c.remove(name); }
+            }
+            return;
+        }
         if c.len() > 256 {
             c.retain(|_, v| {
                 v.retain(|(_, _, t, _)| now.saturating_duration_since(*t).as_millis() < 1000);

@@ -41,13 +41,13 @@ struct DockSig {
     items: usize,
     first_x: i32,
     last_x: i32,
+    rects_hash: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct LayoutWatch {
     enabled: bool,
     pending: bool,
-    dock_only: bool,
     windows: bool,
     sampled: Option<Instant>,
     bounds: Vec<(usize, isize, RECT)>,
@@ -59,7 +59,6 @@ impl LayoutWatch {
     /// 已经安排的快照不延后，否则持续拖动时会一直等到松手。
     fn request(&mut self, window_only: bool) -> bool {
         if !self.enabled || window_only && !self.windows { return false; }
-        self.dock_only = false;
         if window_only { self.sampled = None; }
         !std::mem::replace(&mut self.pending, true)
     }
@@ -506,7 +505,7 @@ impl App {
     pub fn layer_sync(&mut self) {
         self.layer_watch = LayoutWatch { enabled: self.plugins.layered(), ..Default::default() };
         if self.layer_watch.enabled { self.timer(T_LAYER, VERIFY); self.layer_tick(); }
-        else { self.untimer(T_LAYER); self.layers.clear(); }
+        else { self.untimer(T_LAYER); self.untimer(T_DOCK_SYNC); self.layers.clear(); }
     }
     pub(crate) fn layer_changed(&mut self, window_only: bool) {
         if self.layer_watch.request(window_only) { self.timer(T_LAYER, LOOK); }
@@ -514,10 +513,7 @@ impl App {
     pub fn layer_tick(&mut self) {
         if self.away() { return self.home(|a| a.layer_tick()); }
         if !self.layer_watch.enabled { return; }
-        if std::mem::take(&mut self.layer_watch.dock_only) {
-            self.layer_dock_sync();
-            return;
-        }
+        self.untimer(T_DOCK_SYNC);
         if std::mem::take(&mut self.layer_watch.pending) { self.timer(T_LAYER, VERIFY); }
         self.layer_clean();
         let ([basic, parts, names], layout) = self.plugins.layer_needs();
@@ -572,7 +568,7 @@ impl App {
         let a = self.dock_area();
         let q = |v: f32| (v * 100.0).round() as i32;
         let plate = self.dock.painted_plate.map(|(r, rad)| ([q(r.x), q(r.y), q(r.w), q(r.h)], q(rad)));
-        let (items, first_x, last_x) = self.dock.rect_span();
+        let (items, first_x, last_x, rects_hash) = self.dock.rect_span();
         DockSig {
             risen: self.dock.risen(),
             area: [a.left, a.top, a.right, a.bottom],
@@ -580,6 +576,7 @@ impl App {
             items,
             first_x,
             last_x,
+            rects_hash,
         }
     }
     fn record_dock_sig(&mut self) {
@@ -613,15 +610,13 @@ impl App {
         if let Some(prev) = self.layer_watch.dock_pushed {
             let elapsed = now_at.saturating_duration_since(prev);
             if elapsed < min_gap {
-                // 保留最后停稳帧的补发，且未挂载完整 layer_changed 时仅执行轻量 dock 同步
+                // 使用独立定时器补发停稳帧，不缩短完整 T_LAYER 的 120ms 合并窗口
                 let rem = (min_gap - elapsed).as_millis().max(4) as u32;
-                if !self.layer_watch.pending {
-                    self.layer_watch.dock_only = true;
-                }
-                self.timer(T_LAYER, rem);
+                self.timer(T_DOCK_SYNC, rem);
                 return;
             }
         }
+        self.untimer(T_DOCK_SYNC);
         let cached_wins = if layout { self.layer_watch.cached_wins.clone() } else { Vec::new() };
         let cached_for = |mon: isize| cached_wins.iter().find(|x| x.0 == mon).map(|x| x.1.clone());
         let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
