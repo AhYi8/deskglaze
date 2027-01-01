@@ -268,12 +268,20 @@ fn veiled(h: HWND) -> bool {
 }
 /// 曾在显示时自行清掉 WS_EX_LAYERED 的窗口：后续展开不再改动其分层样式，直接用背景遮罩挡住过渡期
 static STRIP: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-fn stripper(h: HWND) -> bool { STRIP.lock().unwrap().contains(&(h.0 as isize)) }
+static STRIP_HAS: AtomicBool = AtomicBool::new(false);
+fn drop_id(m: &Mutex<Vec<isize>>, has: &AtomicBool, id: isize) {
+    if !has.load(Ordering::Acquire) { return; }
+    let mut v = m.lock().unwrap();
+    v.retain(|x| *x != id);
+    if v.is_empty() { has.store(false, Ordering::Release); }
+}
+fn stripper(h: HWND) -> bool { STRIP_HAS.load(Ordering::Acquire) && STRIP.lock().unwrap().contains(&(h.0 as isize)) }
 fn mark_strip(h: HWND) {
     let id = h.0 as isize;
     let mut v = STRIP.lock().unwrap();
     v.retain(|x| *x != id && unsafe { IsWindow(Some(hw(*x))) }.as_bool());
     v.push(id);
+    STRIP_HAS.store(true, Ordering::Release);
 }
 /// 非 WS_EX_NOREDIRECTIONBITMAP 窗口（或已知会清掉 WS_EX_LAYERED 的窗口）在显示前铺设背景遮罩，
 /// 避免在 SetWindowRgn(empty) + 去分层时触发 Win11 DWM 整窗白闪，也不干扰 WGC 单窗捕获。
@@ -322,6 +330,7 @@ pub fn helper_back() {
     let v = std::mem::take(&mut *HIGH_CALM.lock().unwrap());
     CALMED.lock().unwrap().0.retain(|x| !v.contains(&x.0));
     DULL.lock().unwrap().clear();
+    DULL_HAS.store(false, Ordering::Release);
 }
 /// 离开作用域时必定恢复
 struct Quiet(HWND);
@@ -484,6 +493,7 @@ static EYE: AtomicIsize = AtomicIsize::new(0);
 static HELD: Mutex<Vec<(isize, Instant, bool)>> = Mutex::new(Vec::new());
 /// 还没显示、已关掉系统动画的窗口：(窗口, 何时创建或隐藏, 是否已提前藏好或遮罩, 是否实际施加过 fade, 对应 OPEN 或 MINIMIZE)
 static PREP: Mutex<Vec<(isize, Instant, bool, bool, u32)>> = Mutex::new(Vec::new());
+static PREP_HAS: AtomicBool = AtomicBool::new(false);
 /// 这么久还没显示就不再等，恢复原样
 const WAIT: Duration = Duration::from_secs(4);
 const HOLD: Duration = Duration::from_millis(800);
@@ -514,6 +524,10 @@ static SHIELD: Mutex<ShieldState> = Mutex::new(ShieldState {
     shown_gen: 0,
     visible: false,
 });
+static SHIELD_HAS: AtomicBool = AtomicBool::new(false);
+fn shield_sync_has(st: &ShieldState) {
+    SHIELD_HAS.store(st.target != 0 || st.pending.is_some() || st.until.is_some() || st.visible, Ordering::Release);
+}
 
 fn rect_covers(outer: RECT, inner: Box4) -> bool {
     inner.l >= outer.left as f32 - 2.0
@@ -556,9 +570,11 @@ fn shield_drop(st: &mut ShieldState) -> (isize, bool, u64) {
     }
     st.target = 0;
     st.until = None;
+    shield_sync_has(st);
     (st.hwnd, st.visible, st.shown_gen)
 }
 fn shield_down(id: isize, sync: bool) {
+    if id != 0 && !SHIELD_HAS.load(Ordering::Acquire) { return; }
     let (sh, need_hide, shown_gen) = {
         let mut st = SHIELD.lock().unwrap();
         if id != 0 && st.target != id { return; }
@@ -714,6 +730,7 @@ fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
         st.target = id;
         st.rect = r;
         st.until = Some(Instant::now() + SHIELD_WAIT);
+        SHIELD_HAS.store(true, Ordering::Release);
         g
     };
     let sent = send_shield(sh, WM_SHIELD_SHOW, true, 150, 0, 0);
@@ -733,6 +750,7 @@ fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
                 st.target = 0;
                 st.until = None;
             }
+            shield_sync_has(&st);
             need_hide = st.visible && st.shown_gen == my_gen;
             false
         }
@@ -752,10 +770,19 @@ fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
 /// 新窗口刚创建、还没露面时拍下的背后画面：(窗口, 图, 范围, 何时)。
 /// 应用露面时常常正忙，藏不了它，而系统会先画出一块底色：这段空当用它盖住
 static PLATE: Mutex<Option<(isize, isize, RECT, Instant)>> = Mutex::new(None);
+static PLATE_HAS: AtomicBool = AtomicBool::new(false);
 fn plate_swap(n: Option<(isize, isize, RECT, Instant)>) {
-    if let Some(o) = std::mem::replace(&mut *PLATE.lock().unwrap(), n) { unsafe { let _ = DeleteObject(HGDIOBJ(o.1 as _)); } }
+    let old = {
+        let mut g = PLATE.lock().unwrap();
+        let has = n.is_some();
+        let o = std::mem::replace(&mut *g, n);
+        PLATE_HAS.store(has, Ordering::Release);
+        o
+    };
+    if let Some(o) = old { unsafe { let _ = DeleteObject(HGDIOBJ(o.1 as _)); } }
 }
 fn plate_drop(id: isize) {
+    if !PLATE_HAS.load(Ordering::Acquire) { return; }
     let mine = PLATE.lock().unwrap().is_some_and(|p| p.0 == id);
     if mine { plate_swap(None); }
 }
@@ -767,7 +794,15 @@ fn plate_make(id: isize) {
 }
 /// 窗口露面了却藏不了：先盖住。露面的位置和拍的时候对不上就算了
 fn plate_use(id: isize) -> bool {
-    let p = { let mut p = PLATE.lock().unwrap(); if p.is_some_and(|p| p.0 == id) { p.take() } else { None } };
+    if !PLATE_HAS.load(Ordering::Acquire) { return false; }
+    let p = {
+        let mut p = PLATE.lock().unwrap();
+        if p.is_some_and(|p| p.0 == id) {
+            let x = p.take();
+            PLATE_HAS.store(false, Ordering::Release);
+            x
+        } else { None }
+    };
     let Some((_, b, r, _)) = p else { return false };
     let free = { let s = SHIELD.lock().unwrap(); s.hwnd != 0 && s.until.is_none() };
     if !free || FLYING.load(Ordering::Relaxed) != 0 || expected_rect(hw(id)) != Some(r) {
@@ -778,6 +813,7 @@ fn plate_use(id: isize) -> bool {
 }
 /// 一直没露面的不留着；返回还有没有
 fn plate_tick() -> bool {
+    if !PLATE_HAS.load(Ordering::Acquire) { return false; }
     let old = PLATE.lock().unwrap().map(|p| p.3.elapsed() > WAIT);
     if old == Some(true) { plate_swap(None); }
     old == Some(false)
@@ -791,9 +827,13 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     Some((pg, hbmp, r)) if pg == st.gen => Some((pg, hbmp, r)),
                     Some((_, hbmp, _)) => {
                         let _ = DeleteObject(HGDIOBJ(hbmp as _));
+                        shield_sync_has(&st);
                         None
                     }
-                    None => None,
+                    None => {
+                        shield_sync_has(&st);
+                        None
+                    }
                 }
             };
             if let Some((pg, hbmp, r)) = item {
@@ -821,6 +861,7 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if st.gen == pg {
                         st.shown_gen = pg;
                         st.visible = true;
+                        shield_sync_has(&st);
                     } else {
                         drop(st);
                         let _ = ShowWindow(sh, SW_HIDE);
@@ -836,6 +877,7 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     false
                 } else {
                     st.visible = false;
+                    shield_sync_has(&st);
                     true
                 }
             };
@@ -1019,7 +1061,12 @@ pub fn eye(ui: HWND) {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             if m.hwnd.0.is_null() && m.message == EYE_ON {
                 if hook[0].0.is_null() { hook = watch(); }
-                let disabled: Vec<_> = PREP.lock().unwrap().extract_if(.., |x| !enabled(x.4)).collect();
+                let disabled: Vec<_> = {
+                    let mut p = PREP.lock().unwrap();
+                    let d: Vec<_> = p.extract_if(.., |x| !enabled(x.4)).collect();
+                    if p.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+                    d
+                };
                 for (id, _, _, faded, _) in disabled {
                     shield_down(id, false);
                     plate_drop(id);
@@ -1046,7 +1093,7 @@ pub fn eye(ui: HWND) {
                 shield_down(0, false);
                 plate_swap(None);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
-                let v = std::mem::take(&mut *PREP.lock().unwrap());
+                let v = { let mut p = PREP.lock().unwrap(); PREP_HAS.store(false, Ordering::Release); std::mem::take(&mut *p) };
                 for (id, _, _, faded, _) in v { release_or_defer(id, faded); }
             } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
@@ -1199,7 +1246,7 @@ fn prep_pid(pid: u32) -> bool {
             let mut v = PREP.lock().unwrap();
             match v.iter_mut().find(|x| x.0 == id) {
                 Some(x) => { x.1 = Instant::now(); x.2 = true; x.3 = faded; x.4 = action; }
-                None => v.push((id, Instant::now(), true, faded, action)),
+                None => { v.push((id, Instant::now(), true, faded, action)); PREP_HAS.store(true, Ordering::Release); }
             }
             touched = true;
         }
@@ -1215,7 +1262,13 @@ fn awake(h: HWND, ms: u32) -> bool { unsafe { SendMessageTimeoutW(h, WM_NULL, WP
 /// 趁窗口还没显示、应用又恰好在处理消息，提前藏好；返回还有没有要等的
 fn early() -> bool {
     // 没等到「销毁了」的通知就消失的窗口不再留着
-    let v = { let mut v = PREP.lock().unwrap(); v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool()); v.clone() };
+    let v = {
+        if !PREP_HAS.load(Ordering::Acquire) { return false; }
+        let mut v = PREP.lock().unwrap();
+        v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool());
+        if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+        v.clone()
+    };
     let mut left = false;
     for (id, t, done, _faded, _) in v {
         let h = hw(id);
@@ -1228,10 +1281,14 @@ fn early() -> bool {
         if t.elapsed() > WAIT {
             // 最小化的窗口一直没能藏住（自带透明效果、应用没响应）：放手，还原时照旧由系统来播
             if iconic {
-                PREP.lock().unwrap().retain(|x| x.0 != id);
+                {
+                    let mut v = PREP.lock().unwrap();
+                    v.retain(|x| x.0 != id);
+                    if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+                }
                 quiet(h, false);
                 let mut d = DULL.lock().unwrap();
-                if !d.contains(&id) { d.push(id); }
+                if !d.contains(&id) { d.push(id); DULL_HAS.store(true, Ordering::Release); }
             }
             continue;
         }
@@ -1251,7 +1308,11 @@ fn sweep() {
     let mut seen = SEEN.lock().unwrap();
     for (id, faded) in &now {
         if seen.contains(id) {
-            PREP.lock().unwrap().retain(|x| x.0 != *id);
+            {
+                let mut v = PREP.lock().unwrap();
+                v.retain(|x| x.0 != *id);
+                if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+            }
             shield_down(*id, false);
             release_or_defer(*id, *faded);
             miss("打开", hw(*id), "没收到窗口显示的通知，已恢复原样");
@@ -1277,33 +1338,43 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     let id = h.0 as isize;
     if ev != EVENT_OBJECT_SHOW && ev != EVENT_OBJECT_UNCLOAKED && ev != EVENT_SYSTEM_MINIMIZEEND {
         if ev == EVENT_OBJECT_DESTROY {
-            STRIP.lock().unwrap().retain(|x| *x != id);
-            PREP.lock().unwrap().retain(|x| x.0 != id);
-            FRESH.lock().unwrap().retain(|x| *x != id);
+            drop_id(&STRIP, &STRIP_HAS, id);
+            if PREP_HAS.load(Ordering::Acquire) {
+                let mut v = PREP.lock().unwrap();
+                v.retain(|x| x.0 != id);
+                if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+            }
+            drop_id(&FRESH, &FRESH_HAS, id);
             plate_drop(id);
-            DULL.lock().unwrap().retain(|x| *x != id);
+            drop_id(&DULL, &DULL_HAS, id);
             shield_down(id, false);
             return;
         }
         // 藏起来过的不再算新窗口：再露面时画面是现成的
         if ev == EVENT_OBJECT_HIDE {
-            FRESH.lock().unwrap().retain(|x| *x != id);
+            drop_id(&FRESH, &FRESH_HAS, id);
             // 收进托盘：不再预先关着，再露面时按新窗口处理
             if calmed(h) { CALMED.lock().unwrap().0.retain(|x| x.0 != id); calm(h, false); }
         }
         // 刚创建或刚隐藏。已经在显示的来不及了
         let action = if IsIconic(h).as_bool() { MINIMIZE } else { OPEN };
         if enabled(action) && ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !crate::compat::native(h) && quiet(h, true) {
-            if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
+            if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); FRESH_HAS.store(true, Ordering::Release); }
             if ev == EVENT_OBJECT_CREATE && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 { plate_make(id); }
             let faded = veiled(h);
             let done = faded || shield_active(id);
             let mut v = PREP.lock().unwrap();
             v.retain(|x| x.0 != id);
             v.push((id, Instant::now(), done, faded, action));
+            PREP_HAS.store(true, Ordering::Release);
             tick();
             // 处理的空当里它已经显示了：系统动画可能已开始
-            if shown(h) && ev == EVENT_OBJECT_CREATE { v.retain(|x| x.0 != id); drop(v); quiet(h, false); }
+            if shown(h) && ev == EVENT_OBJECT_CREATE {
+                v.retain(|x| x.0 != id);
+                if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+                drop(v);
+                quiet(h, false);
+            }
         }
         return;
     }
@@ -1315,14 +1386,28 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         let t = Instant::now();
         while IsIconic(h).as_bool() && t.elapsed() < Duration::from_millis(60) { std::thread::sleep(Duration::from_millis(1)); }
     }
-    let Some((since, done, faded, action)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2, x.3, x.4) }) }) else { return };
+    let Some((since, done, faded, action)) = ({
+        if !PREP_HAS.load(Ordering::Acquire) { return; }
+        let mut v = PREP.lock().unwrap();
+        v.iter().position(|x| x.0 == id).map(|i| {
+            let x = v.remove(i);
+            if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+            (x.1, x.2, x.3, x.4)
+        })
+    }) else { return };
     // 遮了很久才揭开：多半是从别的虚拟桌面切回来，不是刚打开
     if ev == EVENT_OBJECT_UNCLOAKED && since.elapsed() > WAIT {
         shield_down(id, false);
         release_or_defer(id, faded);
         return;
     }
-    let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
+    let fresh = if FRESH_HAS.load(Ordering::Acquire) {
+        let mut f = FRESH.lock().unwrap();
+        let n = f.len();
+        f.retain(|x| *x != id);
+        if f.is_empty() { FRESH_HAS.store(false, Ordering::Release); }
+        f.len() < n
+    } else { false };
     let held = enabled(action) && hold(h, at, done, faded, fresh);
     plate_drop(id);
     if held { return; }
@@ -1457,7 +1542,11 @@ pub fn tend(wins: &[isize]) {
     if ARMED.load(Ordering::Relaxed) {
         for h in wins { if unsafe { IsIconic(hw(*h)) }.as_bool() { stow(hw(*h), false); } }
     }
-    DULL.lock().unwrap().retain(|x| unsafe { IsIconic(hw(*x)) }.as_bool());
+    if DULL_HAS.load(Ordering::Acquire) {
+        let mut d = DULL.lock().unwrap();
+        d.retain(|x| unsafe { IsIconic(hw(*x)) }.as_bool());
+        if d.is_empty() { DULL_HAS.store(false, Ordering::Release); }
+    }
 }
 /// 我们自己展开完的窗口：系统的动画没有在播，马上就能照看，不必等界面巡检两轮。
 /// 这样刚打开、刚还原就按 Win+D 或 Win+↓，收起时也是神奇效果
@@ -1476,11 +1565,17 @@ fn adopt(h: HWND) {
 
 /// 试过、藏不住的最小化窗口：还原之前不再试
 static DULL: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-fn prepped(h: HWND) -> bool { PREP.lock().unwrap().iter().any(|x| x.0 == h.0 as isize) }
+static DULL_HAS: AtomicBool = AtomicBool::new(false);
+fn prepped(h: HWND) -> bool { PREP_HAS.load(Ordering::Acquire) && PREP.lock().unwrap().iter().any(|x| x.0 == h.0 as isize) }
 /// 动画线程自己来还原这个窗口：不再等「显示了」的通知。返回它是不是已经藏好
 fn unprep(h: HWND) -> Option<bool> {
+    if !PREP_HAS.load(Ordering::Acquire) { return None; }
     let mut v = PREP.lock().unwrap();
-    v.iter().position(|x| x.0 == h.0 as isize).map(|i| v.remove(i).3)
+    v.iter().position(|x| x.0 == h.0 as isize).map(|i| {
+        let r = v.remove(i).3;
+        if v.is_empty() { PREP_HAS.store(false, Ordering::Release); }
+        r
+    })
 }
 /// 还原时做得了展开动画的窗口：和露面时 hold() 的要求一致，免得藏了又不做
 fn restorable(h: HWND) -> bool {
@@ -1491,12 +1586,13 @@ fn restorable(h: HWND) -> bool {
 fn stow(h: HWND, wait: bool) {
     if !enabled(MINIMIZE) { return; }
     let id = h.0 as isize;
-    if !restorable(h) || layered(h) || stripper(h) || DULL.lock().unwrap().contains(&id) || crate::compat::native(h) { return; }
+    if !restorable(h) || layered(h) || stripper(h) || (DULL_HAS.load(Ordering::Acquire) && DULL.lock().unwrap().contains(&id)) || crate::compat::native(h) { return; }
     {
         let mut v = PREP.lock().unwrap();
         if v.iter().any(|x| x.0 == id) { return; }
         if !quiet(h, true) { return; }
         v.push((id, Instant::now() + Duration::from_millis(if wait { 350 } else { 0 }), false, false, MINIMIZE));
+        PREP_HAS.store(true, Ordering::Release);
     }
     let t = EYE_TID.load(Ordering::Relaxed);
     if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_TICK, WPARAM(0), LPARAM(0)); } }
@@ -1767,6 +1863,7 @@ fn keep(h: HWND, faded: bool) {
 }
 /// 刚创建、还没露过面的窗口
 static FRESH: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static FRESH_HAS: AtomicBool = AtomicBool::new(false);
 /// 露面时应用正忙、暂时藏不了的新窗口：(窗口, 何时露面)
 static SLOW: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
 /// 最多等这么久；再久第一帧多半已经画出来，藏了反而会闪一下
@@ -4682,7 +4779,7 @@ mod tests {
                 let s = SHIELD.lock().unwrap();
                 assert!(s.target == 0 && !s.visible && !IsWindowVisible(hw(s.hwnd)).as_bool());
                 drop(s);
-                PREP.lock().unwrap().clear();
+                { PREP.lock().unwrap().clear(); PREP_HAS.store(false, Ordering::Release); }
                 let _ = DestroyWindow(m);
                 let _ = DestroyWindow(a);
             }

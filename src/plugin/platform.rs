@@ -605,12 +605,12 @@ mod tests {
     #[test]
     fn cover_is_cleared_when_session_ends() {
         let mut host = Host::default();
-        assert!(host.set_cover(Some(2), Some((1, vec![1;4]))));
+        assert!(host.set_cover(Some(2), Some(std::sync::Arc::new((1, vec![1;4])))));
         let first = host.cover_msg.clone();
         assert!(host.set_cover(None, None));
         assert_eq!(host.cover_msg, r#"{"rev":0,"size":0,"b64":""}"#);
         assert!(!host.set_cover(None, None));
-        assert!(host.set_cover(Some(2), Some((1, vec![2;4]))));
+        assert!(host.set_cover(Some(2), Some(std::sync::Arc::new((1, vec![2;4])))));
         assert_ne!(host.cover_msg, first);
     }
 }

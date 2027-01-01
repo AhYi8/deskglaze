@@ -1527,13 +1527,16 @@ impl Host {
             None => self.set_cover(None, None),
         }
     }
-    fn set_cover(&mut self, rev: Option<u64>, cover: Option<crate::tasks::Pixels>) -> bool {
+    fn set_cover(&mut self, rev: Option<u64>, cover: Option<std::sync::Arc<crate::tasks::Pixels>>) -> bool {
         if rev == self.cover_rev { return false; }
         self.cover_rev = rev;
         self.cover_msg = match (rev, cover) {
-            (Some(rev), Some((sz, px))) if sz > 0 && sz <= 256 && px.len() == (sz as usize) * (sz as usize) * 4 => {
-                format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":\"{}\"}}", crate::jshost::b64_encode(&px))
-            }
+            (Some(rev), Some(arc)) => match arc.as_ref() {
+                (sz, px) if *sz > 0 && *sz <= 256 && px.len() == (*sz as usize) * (*sz as usize) * 4 => {
+                    format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":\"{}\"}}", crate::jshost::b64_encode(px))
+                }
+                _ => r#"{"rev":0,"size":0,"b64":""}"#.into(),
+            },
             _ => r#"{"rev":0,"size":0,"b64":""}"#.into(),
         };
         true

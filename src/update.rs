@@ -631,6 +631,10 @@ fn exact(f: &mut impl std::io::Read, n: usize) -> std::io::Result<Vec<u8>> {
 }
 /// 列出压缩包文件里的所有文件。内容不对时错误是 InvalidData，太多太大是 FileTooLarge
 pub(crate) fn list(f: &mut std::fs::File, max: usize, count: usize) -> std::io::Result<Vec<Member>> {
+    list_in(f, max, count, |b| String::from_utf8(b.to_vec()).ok())
+}
+/// 列出压缩包文件里的所有文件，允许自定义文件名解码（例如图标包的 GBK 文件名）
+pub(crate) fn list_in(f: &mut std::fs::File, max: usize, count: usize, text: impl Fn(&[u8]) -> Option<String>) -> std::io::Result<Vec<Member>> {
     use std::io::{Read, Seek, SeekFrom::Start};
     let big = || std::io::Error::from(std::io::ErrorKind::FileTooLarge);
     let len = f.metadata()?.len();
@@ -645,7 +649,7 @@ pub(crate) fn list(f: &mut std::fs::File, max: usize, count: usize) -> std::io::
     for _ in 0..n {
         let h = exact(&mut r, 46)?;
         if !h.starts_with(b"PK\x01\x02") { return Err(bad()); }
-        let name = String::from_utf8(exact(&mut r, le(&h, 28, 2))?).map_err(|_| bad())?;
+        let name = text(&exact(&mut r, le(&h, 28, 2))?).ok_or_else(bad)?;
         exact(&mut r, le(&h, 30, 2) + le(&h, 32, 2))?;
         let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(&name)).ok_or_else(bad)?;
         if name.ends_with(['/', '\\']) { continue; }

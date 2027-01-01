@@ -109,19 +109,45 @@ fn forget(id: &str) {
     s.by_source.remove(id);
 }
 
+type SourcesCache = Option<(PathBuf, u64, u128, Vec<Source>)>;
+fn sources_cache() -> &'static Mutex<SourcesCache> {
+    static C: OnceLock<Mutex<SourcesCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+fn source_stamp(p: &std::path::Path) -> (u64, u128) {
+    match std::fs::metadata(p).ok() {
+        Some(m) => (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())),
+        None => (0, u128::MAX),
+    }
+}
+fn write_sources_locked(p: &std::path::Path, v: &[Source]) -> Result<(), String> {
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::write(p, serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
 pub fn sources() -> Vec<Source> {
-    let mut v: Vec<Source> = std::fs::read(source_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let p = source_file();
+    let mut g = sources_cache().lock().unwrap();
+    let (len, mtime) = source_stamp(&p);
+    if let Some((cp, clen, cmtime, cv)) = g.as_ref() {
+        if *cp == p && *clen == len && *cmtime == mtime { return cv.clone(); }
+    }
+    let mut v: Vec<Source> = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut changed = false;
     for s in &mut v {
         let url = normalize_url(&s.url);
         if url != s.url { s.url = url; changed = true; }
     }
-    if changed { let _ = save_sources(&v); }
+    let (clen, cmtime) = if changed && write_sources_locked(&p, &v).is_ok() { source_stamp(&p) } else { (len, mtime) };
+    *g = Some((p, clen, cmtime, v.clone()));
     v
 }
 fn save_sources(v: &[Source]) -> Result<(), String> {
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-    std::fs::write(source_file(), serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let p = source_file();
+    let mut g = sources_cache().lock().unwrap();
+    write_sources_locked(&p, v)?;
+    let (len, mtime) = source_stamp(&p);
+    *g = Some((p, len, mtime, v.to_vec()));
+    Ok(())
 }
 pub fn has_enabled() -> bool { sources().iter().any(|s| s.enabled) }
 /// 只读取各来源的本地缓存，不访问网络；用于程序启动和打开日历时立即显示。

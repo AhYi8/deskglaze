@@ -34,7 +34,7 @@ pub struct Now {
     raw: (i64, i64),
     /// 切歌时上一首放到了哪里：有的播放器（QQ 音乐）切歌后会把旧位置再报一次，不能当成新歌的进度
     old: Option<(f64, Instant)>,
-    pub cover: Option<Pixels>,
+    pub cover: Option<std::sync::Arc<Pixels>>,
     cover_hash: u64,
     /// 换歌或封面更新时递增
     pub rev: u64,
@@ -270,7 +270,7 @@ pub fn fake(playing: bool) {
     FAKE.store(true, Relaxed);
     let px: Vec<u8> = (0..64 * 64).flat_map(|i| { let (x, y) = (i % 64, i / 64); [(200 - x * 2) as u8, (60 + y) as u8, (x * 3 + 40) as u8, 255] }).collect();
     *NOW.lock().unwrap() = Some(Now {
-        title: if std::env::var_os("DESKGLAZE_DPI").is_some() { "星光旅行" } else { "星光旅行 | icon=x" }.into(), artist: "示例歌手".into(), playing, pos: 62.0, dur: 269.0, at: Some(Instant::now()), cover: Some((64, px)), rev: 7,
+        title: if std::env::var_os("DESKGLAZE_DPI").is_some() { "星光旅行" } else { "星光旅行 | icon=x" }.into(), artist: "示例歌手".into(), playing, pos: 62.0, dur: 269.0, at: Some(Instant::now()), cover: Some(std::sync::Arc::new((64, px))), rev: 7,
         lyrics: vec![(60.0, "这里显示正在唱的歌词".into()), (68.0, "下一句歌词会提前出现在这里".into()), (76.0, "再下一句".into())], tone: 0xC85A3C, seek: true, app: "QQMusic.exe".into(), video: false, ..Default::default()
     });
     tell();
@@ -697,8 +697,8 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
         }
         n
     };
-    n.cover = n.local.as_ref().and_then(|(_, _, f)| f.as_ref()).and_then(|f| crate::tasks::image_icon(f.to_str()?, 128));
-    n.tone = n.cover.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
+    n.cover = n.local.as_ref().and_then(|(_, _, f)| f.as_ref()).and_then(|f| crate::tasks::image_icon(f.to_str()?, 128)).map(std::sync::Arc::new);
+    n.tone = n.cover.as_deref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
     n.rev = next_cover_rev();
     *song = key;
     if fresh { n.lyrics_pending = start_lyrics(&n, song, tx); }
@@ -804,7 +804,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                         let c = crate::tasks::image_bytes(&b, 128);
                         if fresh || c.is_some() {
                             n.tone = c.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
-                            n.cover = c;
+                            n.cover = c.map(std::sync::Arc::new);
                             n.cover_hash = if n.cover.is_some() { h } else { 0 };
                             n.rev = next_cover_rev();
                         }
@@ -841,7 +841,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
             Stand::Show => {
                 n.title = label(&n.app);
                 if !std::mem::replace(&mut n.plain, true) && n.cover.is_none() {
-                    n.cover = crate::tasks::shell_icon(&target_of(&n.app), 128);
+                    n.cover = crate::tasks::shell_icon(&target_of(&n.app), 128).map(std::sync::Arc::new);
                     n.rev = next_cover_rev();
                 }
             }

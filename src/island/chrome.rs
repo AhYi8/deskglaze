@@ -559,7 +559,7 @@ impl Resources {
                 if self.bitmap.as_ref().map(|c| c.0) != Some(n.rev) {
                     drop(self.bitmap.take());
                     self.bitmap =
-                        Some((n.rev, n.cover.as_ref().and_then(|(k, px)| g.bitmap(*k, px))));
+                        Some((n.rev, n.cover.as_deref().and_then(|(k, px)| g.bitmap(*k, px))));
                 }
             })
             .is_none()
