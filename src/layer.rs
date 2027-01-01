@@ -1044,17 +1044,21 @@ impl Scene {
                 l.dirty = false;
                 continue;
             }
-            // 同一张精灵图可能出现多次，查缓存、等解码和实际绘制共享一次路径解析。
-            let mut files = std::collections::HashMap::new();
-            for (f, _) in canvas::pics(&l.draw, 1.0, s) {
-                files.entry(f).or_insert_with(|| self.pic_path(f));
+            // 同一张精灵图可能出现多次，查缓存、等解码和实际绘制共享一次路径解析；纯矢量图层跳过分配与遍历。
+            let has_pics = l.draw.iter().any(|o| matches!(o, Op::Img(a, _) if a[2] > 0.0 && a[3] > 0.0) || matches!(o, Op::Sprite(..)));
+            let mut files: Option<std::collections::HashMap<&str, Option<String>>> = None;
+            if has_pics {
+                let map = files.insert(std::collections::HashMap::new());
+                for (f, _) in canvas::pics(&l.draw, 1.0, s) {
+                    map.entry(f).or_insert_with(|| self.pic_path(f));
+                }
             }
-            let file = |f: &str| files.get(f).and_then(Option::as_deref);
+            let file = |f: &str| files.as_ref().and_then(|m| m.get(f)).and_then(Option::as_deref);
             let pic = |f: &str, n: i32| file(f).map_or(AppIcon::Missing, |path| self.icons.picture(path, n, true));
             let (x, y) = pos(q, s, l.follow.display.unwrap_or(l.at));
             let size = ((l.size.0 * s).ceil() as i32, l.high(s, tall));
             let was_shown = l.surf.shown.get();
-            let reel = (!l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| file(f).map_or(0, |path| self.icons.pic_stamp(path).0)).collect::<Vec<_>>());
+            let reel = (has_pics && !l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| file(f).map_or(0, |path| self.icons.pic_stamp(path).0)).collect::<Vec<_>>());
             if let Some(px) = reel.as_ref().and_then(|t| l.reel.get(&l.draw, t, size)) {
                 l.surf.place(x, y, size.0, size.1);
                 l.surf.poke(|to, _, _| if to.len() == px.len() { to.copy_from_slice(px) });
@@ -1064,11 +1068,13 @@ impl Scene {
             // 只为仍在加载的图保留上一帧。缺图时画其余内容，不把残缺帧放进缓存。
             let mut wait = false;
             let mut complete = true;
-            for (f, n) in canvas::pics(&l.draw, 1.0, s) {
-                match pic(f, n) {
-                    AppIcon::Ready(_) => {}
-                    AppIcon::Wait => wait = true,
-                    AppIcon::Missing => complete = false,
+            if has_pics {
+                for (f, n) in canvas::pics(&l.draw, 1.0, s) {
+                    match pic(f, n) {
+                        AppIcon::Ready(_) => {}
+                        AppIcon::Wait => wait = true,
+                        AppIcon::Missing => complete = false,
+                    }
                 }
             }
             // 完全透明的装饰层可以预取图片，但无需分配画布、读回或向桌面提交空帧。

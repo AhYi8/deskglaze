@@ -582,12 +582,11 @@ impl Gfx {
         // 浅色面板上底色要深一点，流光才看得见
         if !self.lit() { self.fill(r, rad, rgba(0x000000, 0.05)); }
         let x = r.x - w + (r.w + 2.0 * w) * t;
-        unsafe {
-            let s: Vec<_> = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } }).collect();
-            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: x - w / 2.0, Y: r.y }, endPoint: Vector2 { X: x + w / 2.0, Y: r.y + r.h * 0.35 } };
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
-                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
-            }
+        let stops = [(0.0, C { a: 0.0, ..c }), (0.5, c), (1.0, C { a: 0.0, ..c })];
+        let p0 = Vector2 { X: x - w / 2.0, Y: r.y };
+        let p1 = Vector2 { X: x + w / 2.0, Y: r.y + r.h * 0.35 };
+        if let Some(b) = self.linear_brush_pts(p0, p1, &stops) {
+            unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b); }
         }
     }
     fn round_cap_style(&self) -> Option<&ID2D1StrokeStyle> {
@@ -605,13 +604,16 @@ impl Gfx {
         }).as_ref()
     }
     fn linear_brush(&self, r: R, angle_deg: f32, stops: &[(f32, C)]) -> Option<ID2D1LinearGradientBrush> {
-        if stops.len() < 2 || stops.len() > 4 { return None; }
         let rad = angle_deg.to_radians();
         let (ux, uy) = (rad.cos(), rad.sin());
         let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
         let proj = (r.w * 0.5 * ux.abs() + r.h * 0.5 * uy.abs()).max(0.5);
         let p0 = Vector2 { X: cx - ux * proj, Y: cy - uy * proj };
         let p1 = Vector2 { X: cx + ux * proj, Y: cy + uy * proj };
+        self.linear_brush_pts(p0, p1, stops)
+    }
+    fn linear_brush_pts(&self, p0: Vector2, p1: Vector2, stops: &[(f32, C)]) -> Option<ID2D1LinearGradientBrush> {
+        if stops.len() < 2 || stops.len() > 4 { return None; }
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mix = |h: &mut u64, v: u32| { *h = (*h ^ v as u64).wrapping_mul(0x100_0000_01b3); };
         mix(&mut h, stops.len() as u32);
@@ -949,10 +951,20 @@ impl Gfx {
     /// 圆弧，从正上方顺时针走 v 圈（0..1）；大小不限，边缘平滑
     pub fn arc(&self, at: (f32, f32), rad: f32, v: f32, c: C, w: f32) {
         if v >= 0.999 { return self.stroke(R::new(at.0 - rad, at.1 - rad, 2.0 * rad, 2.0 * rad), rad, c, w); }
+        thread_local! { static ARC_PTS: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) }; }
         let n = (v * 96.0).ceil().max(1.0);
-        let p: Vec<_> = (0..=n as usize).map(|i| { let a = v * i as f32 / n * std::f32::consts::TAU; (at.0 + rad * a.sin(), at.1 - rad * a.cos()) }).collect();
-        self.poly(&p, c, w);
-        for q in [p[0], p[p.len() - 1]] { self.circle(q.0, q.1, w / 2.0, c); }
+        let steps = n as usize;
+        ARC_PTS.with(|buf| {
+            let mut p = buf.borrow_mut();
+            p.clear();
+            p.reserve(steps + 1);
+            for i in 0..=steps {
+                let a = v * i as f32 / n * std::f32::consts::TAU;
+                p.push((at.0 + rad * a.sin(), at.1 - rad * a.cos()));
+            }
+            self.poly(&p, c, w);
+            for q in [p[0], p[steps]] { self.circle(q.0, q.1, w / 2.0, c); }
+        });
     }
     /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
     pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
@@ -999,8 +1011,18 @@ impl Gfx {
     pub fn gradient(&self, r: R, rad: f32, c: &[C], end: (f32, f32)) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         let n = (c.len() - 1).max(1) as f32;
+        let p0 = Vector2 { X: r.x, Y: r.y };
+        let p1 = Vector2 { X: end.0, Y: end.1 };
+        if (2..=4).contains(&c.len()) {
+            let mut stops = [(0.0f32, rgba(0, 0.0)); 4];
+            for (i, &color) in c.iter().enumerate() { stops[i] = (i as f32 / n, color); }
+            if let Some(b) = self.linear_brush_pts(p0, p1, &stops[..c.len()]) {
+                unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b); }
+            }
+            return;
+        }
         let s: Vec<_> = c.iter().enumerate().map(|(i, &color)| D2D1_GRADIENT_STOP { position: i as f32 / n, color }).collect();
-        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: end.0, Y: end.1 } };
+        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: p0, endPoint: p1 };
         unsafe {
             if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
@@ -1107,8 +1129,13 @@ impl Gfx {
         let old = self.lines.borrow().get(&k).cloned();
         let l = old.or_else(|| {
             let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
-            let u: Vec<u16> = s.encode_utf16().collect();
-            let l = unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()?;
+            thread_local! { static UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
+            let l = UTF16.with(|buf| {
+                let mut u = buf.borrow_mut();
+                u.clear();
+                u.extend(s.encode_utf16());
+                unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()
+            })?;
             let mut m = self.lines.borrow_mut();
             // 够放下整个插件商店，来回滚不用重新排字；时钟、网速这些一直在变，满了就重来
             if m.len() >= 900 { m.clear(); }
@@ -1146,13 +1173,18 @@ impl Gfx {
     }
     fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
         let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, Al::L) else { return 0.0 };
-        let u: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let Ok(l) = self.dw.CreateTextLayout(&u, &f, 4000.0, 100.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            let _ = l.GetMetrics(&mut m);
-            m.widthIncludingTrailingWhitespace
-        }
+        thread_local! { static UTF16_M: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
+        UTF16_M.with(|buf| {
+            let mut u = buf.borrow_mut();
+            u.clear();
+            u.extend(s.encode_utf16());
+            unsafe {
+                let Ok(l) = self.dw.CreateTextLayout(&u, &f, 4000.0, 100.0) else { return 0.0 };
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = l.GetMetrics(&mut m);
+                m.widthIncludingTrailingWhitespace
+            }
+        })
     }
 
     pub fn bitmap(&self, size: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
@@ -1228,12 +1260,11 @@ impl Gfx {
         let k = if r.w.min(r.h) > 120.0 { 0.45 } else { 1.0 };
         // 色相转过去一截，单一强调色也能过渡出两种颜色
         let b = C { r: (a.r + a.b) / 2.0, g: (a.g + a.r) / 2.0 * 0.6, b: (a.b + a.g) / 2.0, a: 1.0 };
-        let s = [(0.0, C { a: 0.50 * k, ..a }), (0.5, C { a: 0.26 * k, ..b }), (1.0, C { a: 0.50 * k, ..b })].map(|(position, color)| D2D1_GRADIENT_STOP { position, color });
-        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x + r.w, Y: r.y + r.h } };
-        unsafe {
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
-                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
-            }
+        let stops = [(0.0, C { a: 0.50 * k, ..a }), (0.5, C { a: 0.26 * k, ..b }), (1.0, C { a: 0.50 * k, ..b })];
+        let p0 = Vector2 { X: r.x, Y: r.y };
+        let p1 = Vector2 { X: r.x + r.w, Y: r.y + r.h };
+        if let Some(br) = self.linear_brush_pts(p0, p1, &stops) {
+            unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &br); }
         }
     }
     /// 浅色下这几种画法的底板垫一层强调色：图标多半是白底的，放在白板上看不清。面板里字多，不动

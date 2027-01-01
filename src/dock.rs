@@ -1113,8 +1113,9 @@ impl App {
         {
             let d = &mut self.dock;
             d.go.still.set(calm);
-            let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
-            if keys != d.keys {
+            let keys_same = d.keys.len() == d.items.len() && d.keys.iter().zip(&d.items).all(|(k, it)| k == &it.key);
+            if !keys_same {
+                let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
                 // 只换了先后（拖动排序）时由 carry 管；头一次画直接就位
                 let same = keys.len() == d.keys.len() && keys.iter().all(|k| d.keys.contains(k));
                 d.flow = !d.keys.is_empty() && !same && carry.is_none() && !calm && d.surf.shown.get();
@@ -1133,8 +1134,10 @@ impl App {
             }
             let ends = ((left - PAD).min(w / 2.0 - half) - from, (left + base + PAD).max(w / 2.0 + half) - from);
             let mut a = left - from;
+            let (mut key, mut grow) = (String::new(), String::new());
             for (i, it) in d.items.iter().enumerate() {
-                let (key, grow) = (format!("x{}", it.key), format!("in{}", it.key));
+                key.clear(); key.push('x'); key.push_str(&it.key);
+                grow.clear(); grow.push_str("in"); grow.push_str(&it.key);
                 if d.flow { off[i] = d.go.at(&key, a) - a; born[i] = d.go.come(&grow); } else { d.go.put(&key, a); d.go.put(&grow, 1.0); }
                 a += sizes[i];
             }
@@ -1193,8 +1196,38 @@ impl App {
             }
         }
         let menu_open = self.pop.is_some();
-        let tk = tray::TASKS.lock().unwrap().clone();
-        let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
+        // 复用快照容器容量，悬停放大高帧率重绘时避免每帧分配/释放哈希表
+        struct ReuseMap<K: 'static, V: 'static>(std::mem::ManuallyDrop<HashMap<K, V>>, &'static std::thread::LocalKey<std::cell::RefCell<HashMap<K, V>>>);
+        impl<K: 'static, V: 'static> std::ops::Deref for ReuseMap<K, V> {
+            type Target = HashMap<K, V>;
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+        impl<K: 'static, V: 'static> Drop for ReuseMap<K, V> {
+            fn drop(&mut self) {
+                let mut map = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+                // 释放 Arc<Pic> 引用但保留哈希表容量
+                map.clear();
+                self.1.with(|b| { *b.borrow_mut() = map; });
+            }
+        }
+        thread_local! {
+            static TK_BUF: std::cell::RefCell<HashMap<isize, tray::Task>> = Default::default();
+            static PIC_BUF: std::cell::RefCell<HashMap<isize, std::sync::Arc<tray::Pic>>> = Default::default();
+        }
+        let mut tk_map = TK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        {
+            let src = tray::TASKS.lock().unwrap();
+            if src.is_empty() { tk_map.clear(); } else { tk_map.clone_from(&src); }
+        }
+        let tk = ReuseMap(std::mem::ManuallyDrop::new(tk_map), &TK_BUF);
+        let mut pic_map = PIC_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        if c.badges {
+            let src = tray::PICS.lock().unwrap();
+            if src.is_empty() { pic_map.clear(); } else { pic_map.clone_from(&src); }
+        } else {
+            pic_map.clear();
+        }
+        let pics = ReuseMap(std::mem::ManuallyDrop::new(pic_map), &PIC_BUF);
         let icon_px = self.dock_pixels();
         let idle_app = !self.cfg.idle_player.is_empty() && !media::playing();
         let idle_icon = |p: &plugin::Plugin| idle_app && p.cover && p.cover_player && !p.cover_hide;

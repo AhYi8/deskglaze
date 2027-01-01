@@ -97,14 +97,22 @@ const onSpecEvent=d=>{
     wave=new Array(wl);
     for(let i=0;i<wl;i++)wave[i]=d.wave[i]*0.001;
   }
-  for(const s of [...specSubs]){
-    if(!specSubs.has(s)||bl<s.bands||(!d.silent&&now+2<s.due))continue;
+  const deliver=s=>{
+    if(bl<s.bands||(!d.silent&&now+2<s.due))return;
     const gap=1000/s.fps;
     s.due=d.silent?0:(s.due+gap<=now?now+gap:s.due+gap);
     try{
-      const result=s.fn({...d,bands:downBands(bands,s.bands),wave:s.wave?wave.slice():[]});
+      const result=s.fn({...d,bands:single&&bl<=s.bands?bands:downBands(bands,s.bands),wave:s.wave?(single?wave:wave.slice()):[]});
       if(result?.then)Promise.resolve(result).catch(n.fail);
     }catch(e){n.fail(e);}
+  };
+  const single=specSubs.size===1;
+  if(single){
+    deliver(specSubs.values().next().value);
+  }else{
+    for(const s of [...specSubs]){
+      if(specSubs.has(s))deliver(s);
+    }
   }
 };
 if(api12)listen('spectrum.detail',onSpecEvent);

@@ -122,14 +122,16 @@ fn paint(s: &str) -> Option<Paint> {
     if let Some(inner) = s.strip_prefix("g(").and_then(|t| t.strip_suffix(')')) {
         let mut parts = inner.split(',');
         let deg = parts.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?.rem_euclid(360.0);
-        let mut colors = Vec::with_capacity(4);
+        let mut colors = [(Ink::Fg, 1.0f32); 4];
+        let mut len = 0usize;
         for p in parts {
-            if colors.len() >= 4 { return None; }
-            colors.push(ink_alpha(p)?);
+            if len >= 4 { return None; }
+            colors[len] = ink_alpha(p)?;
+            len += 1;
         }
-        if colors.len() < 2 { return None; }
-        let last = (colors.len() - 1) as f32;
-        return Some(Paint::Grad(deg, colors.into_iter().enumerate().map(|(i, (c, a))| (i as f32 / last, c, a)).collect()));
+        if len < 2 { return None; }
+        let last = (len - 1) as f32;
+        return Some(Paint::Grad(deg, colors[..len].iter().enumerate().map(|(i, &(c, a))| (i as f32 / last, c, a)).collect()));
     }
     let (c, a) = ink_alpha(s)?;
     Some(Paint::Solid(c, a))

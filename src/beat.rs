@@ -595,6 +595,8 @@ unsafe fn listen() -> Result<()> {
     let mut heard = Instant::now();
     let mut check = Instant::now();
 
+    let mut was_silent = false;
+
     while need() {
         let req = unpack_req();
         if req.is_some() && fft.is_none() {
@@ -604,7 +606,21 @@ unsafe fn listen() -> Result<()> {
             fft = None;
         }
         let fft_silent = fft.as_ref().is_some_and(|f| f.emitted_silent);
-        let wait_ms = if THROTTLE.load(Relaxed) { 40 } else if req.is_some() && !fft_silent { 6 } else if req.is_some() && !ON.load(Relaxed) { 35 } else { 9 };
+        let want_b = ON.load(Relaxed);
+        // 按下一帧 FFT 输出时刻计算睡眠时长，避免 30/60fps 订阅下按 6ms 固定频率空转唤醒
+        let wait_ms = if THROTTLE.load(Relaxed) {
+            40
+        } else if let Some(r) = req.filter(|_| !fft_silent) {
+            let gap = Duration::from_secs_f32(1.0 / r.fps.max(1) as f32);
+            let rem = gap.saturating_sub(last_emit.elapsed()).as_nanos().div_ceil(1_000_000) as u32;
+            rem.clamp(2, if want_b { 16 } else { 40 })
+        } else if req.is_some() && !want_b {
+            35
+        } else if was_silent {
+            20
+        } else {
+            12
+        };
         if let Some(t) = hr.as_ref().filter(|_| wait_ms <= 16) { t.sleep_ms(wait_ms); }
         else { std::thread::sleep(Duration::from_millis(wait_ms as u64)); }
         while cap.GetNextPacketSize()? > 0 {
@@ -650,7 +666,8 @@ unsafe fn listen() -> Result<()> {
         }
         // WASAPI 回环在所有播放流暂停后会直接停止吐包（不再发静音包），须直接按无声时长判定静音
         let no_audio = heard.elapsed() > Duration::from_millis(120);
-        if no_audio { put([0.0; N]); }
+        if no_audio && !was_silent { put([0.0; N]); }
+        was_silent = no_audio;
         if let (Some(req), Some(fm)) = (req, fft.as_mut()) {
             let gap = Duration::from_secs_f32(1.0 / req.fps.max(1) as f32);
             let now = Instant::now();

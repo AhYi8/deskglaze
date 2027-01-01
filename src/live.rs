@@ -323,39 +323,202 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
     } else { vec![] };
     Line { text: clean("text", 80), compact: clean("compactText", 40), priority: word(o,"priority").parse::<u8>().ok().map(|n|n.min(100)), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
-/// 图层的画布指令一帧有几百条，逐条向系统取太慢：先单独取出来，剩下的字段照旧解析。
-/// 写法不常见的返回 None，整条走原来的路
-fn split_draw(s: &str) -> Option<(String, Vec<crate::canvas::Op>)> {
+/// 图层热路径直接用 serde_json 一次解析，绕开 WinRT JsonObject::Parse 与逐字段 COM 查询。
+/// 遇到非常规写法返回 None，交回 parse_all 保持完全兼容。
+fn parse_layer_fast(s: &str) -> Option<Msg> {
     use serde_json::value::RawValue;
-    use std::{borrow::Cow, collections::BTreeMap};
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Whole<'a> {
-        t: &'a str,
-        #[serde(borrow)] id: Option<&'a RawValue>,
-        #[serde(borrow)] name: &'a RawValue,
-        #[serde(borrow)] mx: Option<&'a RawValue>,
-        #[serde(borrow)] my: Option<&'a RawValue>,
-        #[serde(borrow)] v: BTreeMap<Cow<'a, str>, &'a RawValue>,
+    use std::borrow::Cow;
+    fn some_raw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+        Ok(Some(serde::Deserialize::deserialize(d)?))
     }
     #[derive(serde::Deserialize)]
     struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
-    let mut m: Whole = serde_json::from_str(s).ok()?;
+    #[derive(serde::Deserialize)]
+    #[serde(bound(deserialize = "'de: 'a"))]
+    struct LayerFields<'a> {
+        #[serde(default, deserialize_with = "some_raw")] x: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] y: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] w: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] h: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] opacity: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] scale: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] rotate: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] glass: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] near: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] material: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] alpha: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] blur: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] hit: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] level: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] screen: Option<&'a RawValue>,
+        #[serde(default, rename = "acceptDrop", deserialize_with = "some_raw")] accept_drop: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] draw: Option<&'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(bound(deserialize = "'de: 'a"))]
+    struct Whole<'a> {
+        t: &'a str,
+        #[serde(default, borrow)] id: Option<Cow<'a, str>>,
+        #[serde(default, deserialize_with = "some_raw")] name: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] mx: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] my: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "some_raw")] v: Option<&'a RawValue>,
+    }
+    let m: Whole = serde_json::from_str(s).ok()?;
     if m.t != "layer" { return None; }
-    let draw: Vec<Text> = serde_json::from_str(m.v.remove("draw")?.get()).ok()?;
-    let ops = draw.iter().take(crate::canvas::MAX).filter_map(|d| if d.0.contains(';') { crate::canvas::op(&d.0.replace(';', "；")) } else { crate::canvas::op(&d.0) }).collect();
-    let mut rest = format!("{{\"t\":\"layer\",\"name\":{}", m.name.get());
-    for (k, v) in [("id", m.id), ("mx", m.mx), ("my", m.my)] { if let Some(v) = v { rest += &format!(",\"{k}\":{}", v.get()); } }
-    let v: Vec<_> = m.v.iter().map(|(k, v)| format!("{}:{}", quote(k), v.get())).collect();
-    Some((rest + ",\"v\":{" + &v.join(",") + "}}", ops))
+    let num = |raw: &RawValue| -> Result<Option<f32>, ()> {
+        let g = raw.get();
+        let b = g.as_bytes().first().copied();
+        let v = match b {
+            Some(b'n') => return Ok(None),
+            Some(b'-') | Some(b'0'..=b'9') => g.parse::<f32>().ok(),
+            Some(b'"') => serde_json::from_str::<Cow<str>>(g).ok().and_then(|s| s.parse::<f32>().ok()),
+            _ => return Err(()),
+        };
+        Ok(v.filter(|x| x.is_finite()).map(|x| x.clamp(-20000.0, 20000.0)))
+    };
+    let opt_num = |o: Option<&RawValue>| -> Result<Option<f32>, ()> {
+        match o { None => Ok(None), Some(r) => num(r) }
+    };
+    let name_str: String = match m.name {
+        None => String::new(),
+        Some(r) => {
+            let g = r.get();
+            match g.as_bytes().first().copied() {
+                Some(b'n') => String::new(),
+                Some(b'"') => serde_json::from_str::<Cow<str>>(g).ok()?.chars().take(40).collect(),
+                _ => return None,
+            }
+        }
+    };
+    let id = m.id.map(Cow::into_owned).unwrap_or_default();
+    let coord = |o: Option<&RawValue>| -> Option<f32> {
+        let g = o?.get();
+        if !matches!(g.as_bytes().first().copied(), Some(b'-' | b'0'..=b'9')) { return None; }
+        g.parse::<f64>().ok().map(|v| v as f32).filter(|v| v.is_finite())
+    };
+    let motion = coord(m.mx).zip(coord(m.my));
+    let Some(vr) = m.v else {
+        return Some(Msg { id, what: What::Layer(crate::layer::Put { name: name_str, motion, gone: true, ..Default::default() }) });
+    };
+    let vg = vr.get();
+    if vg == "null" || !vg.starts_with('{') {
+        return if vg == "null" {
+            Some(Msg { id, what: What::Layer(crate::layer::Put { name: name_str, motion, gone: true, ..Default::default() }) })
+        } else { None };
+    }
+    let f: LayerFields = serde_json::from_str(vg).ok()?;
+    let material = match f.material {
+        None => None,
+        Some(r) => {
+            let g = r.get();
+            if g == "null" { Some(None) }
+            else if g.starts_with('"') {
+                use crate::config::{FROST, LIQUID, CLEAR, SOLID};
+                let s: Cow<str> = serde_json::from_str(g).ok()?;
+                match s.as_ref() {
+                    "follow" => Some(None), "frost" => Some(Some(FROST)), "liquid" => Some(Some(LIQUID)),
+                    "clear" => Some(Some(CLEAR)), "solid" => Some(Some(SOLID)), _ => None,
+                }
+            } else { None }
+        }
+    };
+    let unit = |o: Option<&RawValue>| -> Option<Option<f32>> {
+        let g = o?.get();
+        if g == "null" { return Some(None); }
+        if !matches!(g.as_bytes().first().copied(), Some(b'-' | b'0'..=b'9')) { return None; }
+        let n = g.parse::<f64>().ok()?;
+        n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
+    };
+    let draw = match f.draw {
+        None => None,
+        Some(r) => {
+            let g = r.get();
+            match g.as_bytes().first().copied() {
+                Some(b'[') => {
+                    let list: Vec<Text> = serde_json::from_str(g).ok()?;
+                    Some(list.iter().take(crate::canvas::MAX).filter_map(|d| {
+                        if d.0.contains(';') { crate::canvas::op(&d.0.replace(';', "；")) }
+                        else { crate::canvas::op(&d.0) }
+                    }).collect())
+                }
+                Some(b'"') => {
+                    let s: Cow<str> = serde_json::from_str(g).ok()?;
+                    Some(crate::canvas::parse(&s))
+                }
+                Some(b'n') => None,
+                _ => return None,
+            }
+        }
+    };
+    let hit = match f.hit {
+        None => None,
+        Some(r) => match r.get() {
+            "true" | "1" | "\"1\"" => Some(true),
+            "false" | "0" | "\"0\"" => Some(false),
+            "null" => None,
+            _ => return None,
+        },
+    };
+    let deep = match f.level {
+        None => None,
+        Some(r) => {
+            let g = r.get();
+            if g == "null" { None }
+            else if g.starts_with('"') {
+                let s: Cow<str> = serde_json::from_str(g).ok()?;
+                Some(s == "desktop")
+            } else { return None; }
+        }
+    };
+    let screen = match f.screen {
+        None => None,
+        Some(r) => {
+            let g = r.get();
+            if g == "null" { Some(String::new()) }
+            else if g.starts_with('"') {
+                let s: Cow<str> = serde_json::from_str(g).ok()?;
+                Some(s.chars().take(40).collect())
+            } else { return None; }
+        }
+    };
+    let files = f.accept_drop.map(|r| {
+        let g = r.get();
+        if !g.starts_with('[') { return false; }
+        serde_json::from_str::<Vec<Text>>(g).ok()
+            .is_some_and(|a| a.iter().take(8).any(|v| v.0 == "files"))
+    });
+    let glass = match f.glass { None => None, Some(r) => Some(num(r).ok()?.unwrap_or(-1.0)) };
+    let near = match f.near { None => None, Some(r) => Some(num(r).ok()?.unwrap_or(0.0)) };
+    Some(Msg {
+        id,
+        what: What::Layer(crate::layer::Put {
+            name: name_str,
+            motion,
+            material,
+            opacity: opt_num(f.opacity).ok()?,
+            scale: opt_num(f.scale).ok()?,
+            rotate: opt_num(f.rotate).ok()?,
+            files,
+            alpha: unit(f.alpha),
+            blur: unit(f.blur),
+            x: opt_num(f.x).ok()?,
+            y: opt_num(f.y).ok()?,
+            w: opt_num(f.w).ok()?,
+            h: opt_num(f.h).ok()?,
+            draw,
+            hit,
+            deep,
+            glass,
+            near,
+            screen,
+            gone: false,
+        }),
+    })
 }
 pub fn parse(s: &str) -> Option<Msg> {
     if s.starts_with(r#"{"t":"layer","#) {
-        if let Some((rest, ops)) = split_draw(s) {
-            let mut m = parse_all(&rest)?;
-            if let What::Layer(p) = &mut m.what { p.draw = Some(ops); }
-            return Some(m);
-        }
+        if let Some(m) = parse_layer_fast(s) { return Some(m); }
     }
     parse_all(s)
 }
@@ -846,7 +1009,7 @@ mod tests {
         let mut quick = 0;
         for d in draws { for r in rests { for head in [r#""id":"a","name":"p""#, r#""name":"p\"\n","mx":3,"my":-4.5"#, r#""id":null,"name":7,"mx":null,"my":"1""#, r#""name":"p","other":1"#] { for end in ["}}", "}}x", "}"] {
             let s = format!(r#"{{"t":"layer",{head},"v":{{{r}"draw":{d}{end}"#);
-            quick += split_draw(&s).is_some() as u32;
+            quick += parse_layer_fast(&s).is_some() as u32;
             assert_eq!(parse(&s), parse_all(&s), "{}", &s[..s.len().min(400)]);
         } } } }
         assert!(quick > 60, "{quick}");
@@ -1364,5 +1527,38 @@ mod tests {
         assert!(m[0].sub[2].check && m[0].sub[2].sub.is_empty());
         let u = o.ui.unwrap();
         assert_eq!((u[0].indent, u[1].indent, u[2].indent), (false, true, false));
+    }
+    #[test]
+    #[ignore = "性能基准：对比旧 WinRT parse_all 与新 serde_json parse_layer_fast"]
+    fn layer_parse_bench() {
+        let vals = "fA".repeat(64);
+        let msg = format!(
+            r#"{{"t":"layer","id":"audio-visualizer","name":"bars","v":{{"x":120,"y":900,"w":800,"h":120,"hit":false,"draw":["bars u 0 120 800 3 9 100 0 2 6 0.5 g(90,#4FACFE,#00F2FE) {vals}","curveu 2 #FFFFFF@0.8 g(90,#4FACFE@0.4,#00F2FE@0) 0 12 110 80 0.35 4 0 {vals}"]}}}}"#
+        );
+        let rect_ops: Vec<String> = (0..64).map(|i| format!("rect {} 40 8 60 4 #4FACFE", i * 12)).collect();
+        let msg_rects = serde_json::json!({
+            "t": "layer", "id": "audio-visualizer", "name": "rects",
+            "v": { "x": 120, "y": 900, "w": 800, "h": 120, "hit": false, "draw": rect_ops }
+        }).to_string();
+        for (label, s) in [("bars+curveu", msg.as_str()), ("64_rects", msg_rects.as_str())] {
+            assert_eq!(parse_layer_fast(s), parse_all(s));
+            let n = 5000usize;
+            let t0 = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..n {
+                let m = parse_all(s).unwrap();
+                if let What::Layer(p) = m.what { sink = sink.wrapping_add(p.draw.map_or(0, |d| d.len())); }
+            }
+            let old_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            let t1 = Instant::now();
+            let mut sink2 = 0usize;
+            for _ in 0..n {
+                let m = parse_layer_fast(s).unwrap();
+                if let What::Layer(p) = m.what { sink2 = sink2.wrapping_add(p.draw.map_or(0, |d| d.len())); }
+            }
+            let new_us = t1.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("LIVE_LAYER_PARSE label={label} n={n} bytes={} old_winrt_us={old_us:.2} new_serde_us={new_us:.2} speedup={:.2}x sink=({sink},{sink2})",
+                s.len(), old_us / new_us);
+        }
     }
 }

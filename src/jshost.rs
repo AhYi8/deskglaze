@@ -1234,7 +1234,14 @@ impl Door {
         Ok(())
     }
 }
-struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
+#[derive(serde::Deserialize)]
+struct MotionMsg<'a> {
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -1246,11 +1253,10 @@ impl Drop for Host {
 impl Host {
     fn new() -> Option<(Host, Receiver<Msg>)> {
         let (tx, rx) = channel();
-        let sort = Context::full(&Runtime::new().ok()?).ok()?;
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
+        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
@@ -1272,35 +1278,71 @@ impl Host {
             }
             return;
         }
-        // (类型, 标识, 事件名, 事件内容或数据目录, 载入时的字段)
-        let got = self.sort.with(|c| {
-            let r = (|| -> rquickjs::Result<_> {
-                let o: Object = c.json_parse(l)?.get()?;
-                let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
-                let v: Value = o.get("data")?;
-                let motion = v.as_object().and_then(|obj| {
-                    if obj.get::<_, String>("type").ok()? != "move" { return None; }
-                    Some((obj.get::<_, f64>("x").ok()? as f32, obj.get::<_, f64>("y").ok()? as f32))
-                });
-                let data = if v.is_null() && s("name")? == "media.progress" { "null".into() }
-                    else if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() }
-                    else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
-                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default(), o.get::<_, Option<bool>>("bridge")?.unwrap_or_default(), motion))
-            })();
-            if r.is_err() { c.catch(); }
-            r
-        });
-        let Ok((t, id, name, data, dir, file, perms, rev,level,quiet,bridge,motion)) = got else { return };
-        match t.as_str() {
+        // 直接用 serde_json 借用原始 data 切片，避免额外 QuickJS 运行时的解析与重序列化开销
+        use serde_json::value::RawValue;
+        use std::borrow::Cow;
+        fn some_raw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+            Ok(Some(serde::Deserialize::deserialize(d)?))
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(bound(deserialize = "'de: 'a"))]
+        struct Envelope<'a> {
+            #[serde(default, borrow)] t: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] id: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] name: Option<Cow<'a, str>>,
+            #[serde(default, deserialize_with = "some_raw")] data: Option<&'a RawValue>,
+            #[serde(default, borrow)] dir: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] file: Option<Cow<'a, str>>,
+            #[serde(default)] perms: Option<Vec<String>>,
+            #[serde(default)] rev: Option<u32>,
+            #[serde(default)] level: Option<u32>,
+            #[serde(default)] quiet: Option<bool>,
+            #[serde(default)] bridge: Option<bool>,
+            #[serde(default, deserialize_with = "some_raw")] layout: Option<&'a RawValue>,
+        }
+        let Ok(env) = serde_json::from_str::<Envelope>(l) else { return };
+        let t = env.t.as_deref().unwrap_or("");
+        let id = env.id.as_deref().unwrap_or("");
+        let name = env.name.as_deref().unwrap_or("");
+        let dir = env.dir.as_deref().unwrap_or("");
+        let file = env.file.as_deref().unwrap_or("");
+        let perms = env.perms.unwrap_or_default();
+        let rev = env.rev.unwrap_or_default();
+        let level = env.level.unwrap_or_default();
+        let quiet = env.quiet.unwrap_or_default();
+        let bridge = env.bridge.unwrap_or_default();
+        let raw_data = env.data.map(RawValue::get).unwrap_or("");
+        let owned_data: Option<String>;
+        let data: &str = match raw_data.as_bytes().first().copied() {
+            Some(b'"') => {
+                owned_data = serde_json::from_str::<String>(raw_data).ok();
+                owned_data.as_deref().unwrap_or("{}")
+            }
+            Some(b'{') | Some(b'[') | Some(b't') | Some(b'f') | Some(b'-') | Some(b'0'..=b'9') => raw_data,
+            Some(b'n') if name == "media.progress" => "null",
+            _ => "{}",
+        };
+        let motion = if name == "layer" && raw_data.starts_with('{') {
+            serde_json::from_str::<MotionMsg>(raw_data).ok().and_then(|m| {
+                if m.kind != Some("move") { return None; }
+                Some((m.x? as f32, m.y? as f32))
+            })
+        } else {
+            None
+        };
+        match t {
             "load" => {
-                self.unload(&id);
+                self.unload(id);
                 self.gen += 1;
-                let platform=(level>=11).then(||Box::new(platform::State::new(&id,self.gen,self.tx.clone(),quiet)));
-                let layout = bridge.then(|| serde_json::from_str::<serde_json::Value>(l).ok()).flatten()
-                    .and_then(|mut v| serde_json::from_value::<crate::layer::Layout>(v["layout"].take()).ok());
+                let platform=(level>=11).then(||Box::new(platform::State::new(id,self.gen,self.tx.clone(),quiet)));
+                let layout = if bridge {
+                    env.layout.and_then(|r| serde_json::from_str::<crate::layer::Layout>(r.get()).ok())
+                } else {
+                    None
+                };
                 let mut renderer = layout.and_then(|layout| {
                     let (tx,gen) = (self.tx.clone(), self.gen);
-                    crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
+                    crate::layer::Renderer::new(id.into(), dir.into(), level >= 8,
                         level >= 11 && perms.iter().any(|p| p == "files"), layout,
                         move |out| {
                             if let crate::layer::Output::Pixels(frame) = out {
@@ -1313,36 +1355,36 @@ impl Host {
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
                 }
-                let s = Shared { renderer,platform,bridge,id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
-                match Plug::new(l, &file, s, self.gen) {
+                let s = Shared { renderer,platform,bridge,id: id.into(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                match Plug::new(l, file, s, self.gen) {
                     Ok(p) => self.list.push(p),
-                    Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
+                    Err(e) => { self.unload(id); let mut s = Shared { id: id.into(), ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
                 }
             }
-            "unload" => self.unload(&id),
-            "reset" => if let Some(p) = self.at(&id) { p.s.borrow_mut().rev = rev; },
+            "unload" => self.unload(id),
+            "reset" => if let Some(p) = self.at(id) { p.s.borrow_mut().rev = rev; },
             "event" if name == "@layers" => {
-                let Ok(list) = serde_json::from_str::<Vec<PeerLayer>>(&data) else { return };
+                let Ok(list) = serde_json::from_str::<Vec<PeerLayer>>(data) else { return };
                 for p in &self.list {
-                    if let Some(r) = p.s.borrow().renderer.as_ref() { r.peer(&id, &list); }
+                    if let Some(r) = p.s.borrow().renderer.as_ref() { r.peer(id, &list); }
                 }
                 let mut map = self.peer_layers.borrow_mut();
-                if list.is_empty() { map.remove(&id); } else { map.insert(id.clone(), list); }
+                if list.is_empty() { map.remove(id); } else { map.insert(id.into(), list); }
                 let mut dirty = self.peers_dirty.borrow_mut();
-                if !dirty.contains(&id) { dirty.push(id); }
+                if !dirty.iter().any(|x| x == id) { dirty.push(id.into()); }
             }
             "event" if name.starts_with('@') && name != "@reply" => {
-                if let Some(p) = self.at(&id) {
-                    if let Some(r) = p.s.borrow_mut().renderer.as_mut() { r.command(&name, &data); }
+                if let Some(p) = self.at(id) {
+                    if let Some(r) = p.s.borrow_mut().renderer.as_mut() { r.command(name, data); }
                 }
             }
-            "event" => if let Some(p) = self.at(&id) {
+            "event" => if let Some(p) = self.at(id) {
                 {
                     let mut s = p.s.borrow_mut();
                     if name == "layer" { s.motion = motion; }
-                    s.peer_depth = match name.as_str() { "peer" => 1, "@reply" => 2, _ => 0 };
+                    s.peer_depth = match name { "peer" => 1, "@reply" => 2, _ => 0 };
                 }
-                p.event(if name == "@reply" { "peer" } else { &name }, &data);
+                p.event(if name == "@reply" { "peer" } else { name }, data);
                 let mut s = p.s.borrow_mut();
                 s.motion = None;
                 s.peer_depth = 0;
@@ -1357,9 +1399,9 @@ impl Host {
                 match output {
                     crate::layer::Output::Pixels(_) => unreachable!("frames bypass the JS queue"),
                     crate::layer::Output::Input(data) => {
-                        let point = serde_json::from_str::<serde_json::Value>(&data).ok().and_then(|v| {
-                            if v["type"] != "move" { return None; }
-                            Some((v["x"].as_f64()? as f32, v["y"].as_f64()? as f32))
+                        let point = serde_json::from_str::<MotionMsg>(&data).ok().and_then(|m| {
+                            if m.kind != Some("move") { return None; }
+                            Some((m.x? as f32, m.y? as f32))
                         });
                         p.s.borrow_mut().motion = point;
                         p.event("layer", &data);
@@ -1502,11 +1544,13 @@ fn run_host() {
         let _ = tx.send(Msg::End);
     });
     h.out.push("{\"t\":\"ready\"}".into());
+    let mut out_buf = String::new();
     loop {
         if !h.out.is_empty() {
-            let s = h.out.drain(..).fold(String::new(), |s, l| s + &l + "\n");
+            out_buf.clear();
+            for l in h.out.drain(..) { out_buf.push_str(&l); out_buf.push('\n'); }
             let mut o = std::io::stdout().lock();
-            if o.write_all(s.as_bytes()).and_then(|_| o.flush()).is_err() { return; }
+            if o.write_all(out_buf.as_bytes()).and_then(|_| o.flush()).is_err() { return; }
         }
         if !h.step(&rx, Duration::from_secs(3600)) { return; }
     }
@@ -2290,5 +2334,70 @@ mod tests {
         assert!(t.h.peers_at.is_none() && t.h.due().is_none());
         t.act("c", "off");
         assert!(!t.h.at("c").unwrap().s.borrow().want_peers && t.h.at("b").unwrap().s.borrow().want_peers);
+    }
+    #[test]
+    #[ignore = "性能基准：对比旧 QuickJS sort 运行时与新 serde_json RawValue 零拷贝解析"]
+    fn envelope_parse_bench() {
+        use serde_json::value::RawValue;
+        use std::borrow::Cow;
+        let bands: Vec<u16> = (0..64).map(|i| ((i * 17) % 1000) as u16).collect();
+        let wave: Vec<i16> = (0..128).map(|i| ((i * 31) % 2000) as i16 - 1000).collect();
+        let msg = serde_json::json!({
+            "t": "event",
+            "id": "audio-visualizer",
+            "name": "spectrum.detail",
+            "data": { "seq": 1234, "bands": bands, "wave": wave, "bass": 0.42, "mid": 0.31, "high": 0.18, "peak": 0.77, "silent": false }
+        }).to_string();
+        let n = 5000usize;
+        // 测量单个额外 QuickJS Runtime+Context 的内存开销
+        let mem_now = || -> (u64, u64) {
+            use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+            use windows::Win32::System::Threading::GetCurrentProcess;
+            let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+            m.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, m.cb); }
+            (m.PrivateWorkingSetSize as u64, m.PrivateUsage as u64)
+        };
+        let (pws0, priv0) = mem_now();
+        let rt = Runtime::new().unwrap();
+        let sort = Context::full(&rt).unwrap();
+        let (pws1, priv1) = mem_now();
+        let old_t0 = Instant::now();
+        let mut old_sum = 0usize;
+        for _ in 0..n {
+            let got = sort.with(|c| -> rquickjs::Result<String> {
+                let o: Object = c.json_parse(msg.as_str())?.get()?;
+                let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
+                let v: Value = o.get("data")?;
+                let data = if v.is_object() || v.is_bool() || v.is_number() {
+                    c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default()
+                } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
+                let _ = (s("t")?, s("id")?, s("name")?);
+                Ok(data)
+            }).unwrap();
+            old_sum = old_sum.wrapping_add(got.len());
+        }
+        let old_us = old_t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        drop(sort);
+        drop(rt);
+        #[derive(serde::Deserialize)]
+        #[serde(bound(deserialize = "'de: 'a"))]
+        struct Env<'a> {
+            #[serde(default, borrow)] t: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] id: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] name: Option<Cow<'a, str>>,
+            #[serde(default, borrow)] data: Option<&'a RawValue>,
+        }
+        let new_t0 = Instant::now();
+        let mut new_sum = 0usize;
+        for _ in 0..n {
+            let env: Env = serde_json::from_str(&msg).unwrap();
+            let raw = env.data.map(RawValue::get).unwrap_or("");
+            let _ = (env.t.as_deref(), env.id.as_deref(), env.name.as_deref());
+            new_sum = new_sum.wrapping_add(raw.len());
+        }
+        let new_us = new_t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("JSHOST_ENVELOPE n={n} bytes={} old_qjs_us={old_us:.2} new_serde_us={new_us:.2} speedup={:.2}x extra_qjs_pws_kb={} extra_qjs_priv_kb={} sink=({old_sum},{new_sum})",
+            msg.len(), old_us / new_us, (pws1.saturating_sub(pws0)) / 1024, (priv1.saturating_sub(priv0)) / 1024);
     }
 }
