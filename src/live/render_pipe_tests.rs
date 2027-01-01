@@ -13,9 +13,79 @@ fn render_config_is_minimal_and_scoped() {
     let s = ch.feed.next().unwrap();
     assert!(!s.contains("password") && !s.contains("omit"));
     let init: Init = serde_json::from_str(&s).unwrap();
-    assert!(init.layers && !init.files && init.wide);
+    assert!(init.layers && !init.files && init.wide && init.repeated_rows);
+    let mut legacy: serde_json::Value = serde_json::from_str(&s).unwrap();
+    legacy.as_object_mut().unwrap().remove("repeated_rows");
+    assert!(!serde_json::from_value::<Init>(legacy).unwrap().repeated_rows);
     ch.feed.shut(true);
     assert!(!ch.wait_for_draw());
+}
+
+#[test]
+fn shared_frames_preserve_mixed_pixels_and_legacy_boundaries() {
+    use crate::raster::Frame;
+    // An odd stride in pixels, a partial final mask byte, transparency, and
+    // differences confined to the last channel of the last pixel of each row.
+    let frame = |ticket, row: fn(u32) -> u8| {
+        let (w, h) = (101u32, 61u32);
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        for (y, scan) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+            scan[8..12].copy_from_slice(&[2, 4, 8, 16]);
+            *scan.last_mut().unwrap() = row(y as u32);
+        }
+        Frame { ticket, w, h, pixels }
+    };
+    let mut stream = vec![];
+    let mut expected = vec![];
+    for (f, negotiated, compact) in [
+        (frame(1, |_| 0), false, false),
+        (frame(2, |y| (y / 4) as u8), true, true),
+        (frame(3, |y| y as u8), true, false),
+        // Probes find repeats, but fewer than a quarter of the rows repeat.
+        (frame(4, |y| y.saturating_sub(10) as u8), true, false),
+        (frame(5, |y| if y < 16 { y as u8 } else { 255 }), true, true),
+        (Frame { ticket: u64::MAX, w: 1, h: 4096, pixels: vec![7; 16384] }, true, true),
+        (Frame { ticket: 6, w: 1, h: 1, pixels: vec![0; 4] }, true, false),
+    ] {
+        let start = stream.len();
+        let source = Frame { pixels: f.pixels.clone(), ..f };
+        write_reply(&mut stream, source, negotiated).unwrap();
+        let packet = &stream[start..];
+        if compact {
+            assert!(packet.starts_with(b"DGROWS ") && packet.len() < f.pixels.len());
+        } else {
+            assert!(packet.starts_with(b"DGPIX ") && packet.ends_with(&f.pixels));
+        }
+        expected.push(f);
+    }
+    let mut input = stream.as_slice();
+    for f in expected {
+        let mut line = vec![];
+        input.read_until(b'\n', &mut line).unwrap();
+        assert!(read_reply(&line, &mut input).unwrap() == f, "ticket {}", f.ticket);
+    }
+    assert!(input.is_empty());
+}
+
+#[test]
+fn shared_rows_reject_invalid_shapes_masks_and_truncation() {
+    let payload = [2, 5, 4, 3, 2];
+    for header in [
+        "DGROWS 1 1 2", "DGROWS 1 1 2 1 extra", "DGROWS 1 0 2 1", "DGROWS 1 4097 2 1",
+        "DGROWS 1 1 4097 1", "DGROWS 1 1025 1024 1", "DGROWS 1 1 2 0", "DGROWS 1 1 2 2",
+        "DGROWS 1 1 2 18446744073709551615", "DGROWS 1 1 3 1", "DGROWS BAD 1 2 1",
+    ] {
+        assert!(read_reply(header.as_bytes(), &mut payload.as_slice()).is_none(), "{header}");
+    }
+    let line = b"DGROWS 1 1 2 1\n";
+    for bit in [0, 1, 4, 0x82] {
+        let bytes = [bit, 5, 4, 3, 2];
+        assert!(read_reply(line, &mut bytes.as_slice()).is_none());
+    }
+    for n in 0..payload.len() {
+        assert!(read_reply(line, &mut &payload[..n]).is_none());
+    }
+    assert_eq!(read_reply(line, &mut payload.as_slice()).unwrap().pixels, [5, 4, 3, 2].repeat(2));
 }
 
 #[test]

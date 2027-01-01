@@ -1,33 +1,79 @@
 //! 用真实的插件宿主和绘制进程验证空闲与恢复。由 tests/resident_perf.py 启动独立测试进程。
 use super::*;
 use crate::gfx::{rgba, Surface, R};
+use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLIENTS: [&str; 4] = ["clock", "weather", "search", "audio"];
 
-fn paint(link: &mut Link, id: &str, ticket: u64) -> u128 {
+// 隐藏 ctl 的窗口过程不启动主程序。在这里识别真实的插件通知，其余消息照常分发。
+fn pump(ui: isize, ms: u32) -> bool {
+    let mut ready = false;
+    unsafe {
+        assert_ne!(MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE), WAIT_FAILED);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            ready |= ui != 0 && msg.hwnd.0 as isize == ui && msg.message == crate::WM_NOTE && msg.wParam.0 == crate::NOTE_PLUGIN;
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    ready
+}
+
+fn mixed_ops() -> Vec<crate::canvas::Op> {
+    use std::fmt::Write;
+    let mut s = String::new();
+    for i in 0..12 {
+        let y = i * 32;
+        let color = ["ff0000", "00ff00", "0000ff", "ffff00"][i % 4];
+        write!(s, "rect 8 {} 368 24 6 #{color};circle 24 {} 8 #ffffff;", y + 4, y + 16).unwrap();
+    }
+    crate::canvas::parse(&s)
+}
+
+fn paint(link: &mut Link, id: &str, ticket: u64, mixed: Option<&OnceCell<u64>>) -> u128 {
     let req = crate::raster::Request {
         ticket, size: [384., 384.], zoom: 1., scale: 2., ink: 0,
-        ops: crate::canvas::parse("rect 0 0 384 384 0 #ff0000"),
+        ops: if mixed.is_some() { mixed_ops() } else { crate::canvas::parse("rect 0 0 384 384 0 #ff0000") },
     };
     let data = serde_json::to_string(&req).unwrap();
     let message = format!(r#"{{"t":"paint","id":"{id}","data":{data}}}"#);
     let start = Instant::now();
     assert_eq!(link.workers[id].tx.as_ref().unwrap().paint_queue().send(&message), Fed::New);
     loop {
+        if link.ui != 0 {
+            let left = Duration::from_secs(10).saturating_sub(start.elapsed());
+            assert!(!left.is_zero(), "plugin {id} notification timed out");
+            if !pump(link.ui, left.as_millis().max(1) as u32) { continue; }
+        }
         for m in link.take() {
             if let What::Pixels(f) = m.what {
                 let elapsed = start.elapsed().as_micros();
                 assert_eq!((&m.id[..], f.ticket, f.w, f.h), (id, ticket, 768, 768));
                 assert_eq!(f.pixels.len(), 768 * 768 * 4);
-                assert!(f.pixels.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+                if let Some(reference) = mixed {
+                    let colors = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [0, 255, 255, 255]];
+                    let pixel = |x: usize, y: usize| &f.pixels[(y * 768 + x) * 4..][..4];
+                    for i in 0..12 {
+                        assert_eq!(pixel(384, i * 64 + 32), colors[i % 4]);
+                        assert_eq!(pixel(48, i * 64 + 32), [255; 4]);
+                        assert_eq!(pixel(384, i * 64 + 2), [0; 4]);
+                    }
+                    let mut h = DefaultHasher::new();
+                    f.pixels.hash(&mut h);
+                    let hash = h.finish();
+                    assert_eq!(*reference.get_or_init(|| hash), hash, "{id} ticket {ticket}");
+                } else {
+                    assert!(f.pixels.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+                }
                 return elapsed;
             }
             assert!(!matches!(m.what, What::Dead | What::Err(..)), "{m:?}");
         }
         assert!(start.elapsed() < Duration::from_secs(10), "plugin {id} timed out");
-        std::thread::sleep(Duration::from_millis(1));
+        if link.ui == 0 { std::thread::sleep(Duration::from_millis(1)); }
     }
 }
 
@@ -38,6 +84,9 @@ fn resident_group() {
     assert_eq!(a.g.kind, crate::gfx::RENDER_GPU);
     let seconds: u64 = std::env::var("DG_IDLE_SECONDS").unwrap().parse().unwrap();
     let plugins = std::env::var_os("DG_IDLE_PANELS").is_some();
+    let notify = std::env::var_os("DG_IDLE_NOTIFY").is_some();
+    let mixed = std::env::var_os("DG_IDLE_MIXED_PANEL").map(|_| OnceCell::new());
+    assert!(plugins || !notify && mixed.is_none());
     let minutes = std::env::var_os("DG_IDLE_MINUTES").is_some();
     let root = std::env::temp_dir().join(format!("resident-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -90,8 +139,8 @@ fn resident_group() {
         let rest = format!(r#""dir":{dir},"file":"panel.js","data":{dir},"perms":[],"sets":{{}},"level":11,"lang":"en","api":11"#);
         let mut renderer = None;
         for id in CLIENTS {
-            link.launch(false, 0, id, &rest, &[]).unwrap();
-            paint(&mut link, id, 1);
+            link.launch(false, if notify { controls[0].0 as isize } else { 0 }, id, &rest, &[]).unwrap();
+            paint(&mut link, id, 1, mixed.as_ref());
             let wire = link.workers[id].tx.as_ref().unwrap();
             pids.push(wire.child.lock().unwrap().as_ref().unwrap().id());
             let pid = wire.render.as_ref().unwrap().pid.load(std::sync::atomic::Ordering::Acquire);
@@ -124,7 +173,7 @@ fn resident_group() {
             match schedule.next().unwrap() {
                 8 => a.g.relax(),
                 t => {
-                    a.g.slim();
+                    a.slim_ui();
                     if minutes && t % 60 == 0 {
                         let at = Instant::now();
                         a.draw_bar();
@@ -135,12 +184,10 @@ fn resident_group() {
         }
         let next = schedule.peek().copied().unwrap_or(seconds).min(seconds);
         let ms = Duration::from_secs(next).saturating_sub(start.elapsed()).as_millis().clamp(1, 60000) as u32;
-        unsafe {
-            MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if pump(link.ui, ms) {
+            // Link 合并通知。空闲时也要消费，避免下一帧因为上次通知尚未确认而收不到唤醒。
+            for m in link.take() {
+                assert!(!matches!(m.what, What::Dead | What::Err(..) | What::Pixels(_)), "{m:?}");
             }
         }
     }
@@ -151,7 +198,9 @@ fn resident_group() {
     // 同一阶段在版本间比较，首次绘制与恢复绘制可能有不同的指示点状态。
     println!("RESTORED {:016x}", pixels(&a.dock.surf, "resume"));
     assert_eq!(a.dock.spots().len(), 20);
-    let resumed: Vec<_> = if plugins { CLIENTS.map(|id| paint(&mut link, id, 2)).into() } else { vec![] };
+    let resumed: Vec<_> = if plugins { CLIENTS.map(|id| paint(&mut link, id, 2, mixed.as_ref())).into() } else { vec![] };
+    if notify { println!("NOTIFIED"); }
+    if let Some(hash) = mixed { println!("MIXED {:016x}", hash.get().unwrap()); }
     println!("RESUMED {wake} {}", serde_json::to_string(&resumed).unwrap());
     link.keep(&[]);
     drop(a);

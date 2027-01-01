@@ -1089,6 +1089,26 @@ impl App {
         if matches!(self.cfg.dock_pos, 0 | 3) { (0.0, w) } else { (self.cfg.bar_top(), h - self.cfg.bar_total()) }
     }
 
+    /// 复用 UI 的空闲清理时机。角标局部更新要取回底色，有活动角标时保留位图。
+    pub(crate) fn slim_ui(&mut self) -> bool {
+        let again = self.g.slim();
+        if !cfg!(feature = "shot") && self.g.kind == crate::gfx::RENDER_GPU {
+            self.each(|a| {
+                let long = (a.screen.right - a.screen.left).max(a.screen.bottom - a.screen.top);
+                let d = &mut a.dock;
+                if long <= 2560 || a.full || !a.cfg.dock_on() || !d.surf.shown.get()
+                    || i64::from(d.surf.w) * i64::from(d.surf.h) < 512 * 512
+                    || d.last.elapsed().as_secs() < 20 || d.mouse.is_some() || d.drag.is_some()
+                    || d.dirty || d.gliding(&a.cfg) || d.swaying() || !d.spots.is_empty() { return; }
+                if d.surf.discard_dock_bitmap() {
+                    d.swung = None;
+                    d.only_sway = false;
+                }
+            });
+        }
+        again
+    }
+
     pub fn draw_dock(&mut self) {
         if crate::display_power::off() { return; }
         // 退出全屏等路径可能先收到重绘请求，再收到布局通知。
@@ -1104,6 +1124,10 @@ impl App {
         let spotted = !self.dock.spots.is_empty();
         self.dock.spots.clear();
         if self.full { return self.sync_dock_sensor(); }
+        if !self.dock.surf.ensure_dock_bitmap(&mut self.dock.dirty) {
+            self.dock.swung = None;
+            return;
+        }
         let appearing = !self.dock.surf.shown.get();
         let mut c = self.cfg.o;
         c.icon = self.dock.icon;
@@ -2415,6 +2439,62 @@ fn cycle_number(wins: &[isize], fg: isize, mru: &[isize], prev: Option<(Vec<isiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "需要硬件绘图设备和独立隐藏窗口"]
+    fn idle_dock_bitmap_keeps_the_window_and_rebuilds_a_complete_frame() {
+        let (mut a, controls) = crate::app::switcher_bench::init_bench();
+        assert_eq!(a.g.kind, crate::gfx::RENDER_GPU);
+        a.scale = 2.;
+        a.screen = RECT { left: -24000, top: -24000, right: -20160, bottom: -21840 };
+        a.cfg.style = SOLID;
+        a.cfg.autohide = false;
+        a.cfg.labels = false;
+        a.dock = Dock::new(&a.g, a.scale).unwrap();
+        for i in 0..20 {
+            let mut it = Item::pack(vec![]);
+            it.k = K::Prefs;
+            it.key = format!("idle{i}");
+            a.dock.items.push(it);
+        }
+        a.layout_dock();
+        a.dock.surf.shown.set(true);
+        for _ in 0..8 {
+            a.dock.step(&a.cfg);
+            a.draw_dock();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let window = |d: &Dock| (d.surf.hwnd, d.surf.x, d.surf.y, d.surf.w, d.surf.h);
+        let pos = window(&a.dock);
+        let expected = a.dock.surf.test_pixels();
+        assert!(expected.iter().any(|&v| v != 0));
+        a.slim_ui();
+        assert!(a.dock.surf.pixels().is_some());
+        a.dock.last = Instant::now() - std::time::Duration::from_secs(21);
+        a.screen.right = a.screen.left + 2560;
+        a.slim_ui();
+        assert!(a.dock.surf.pixels().is_some());
+        a.screen.right = a.screen.left + 3840;
+        a.dock.spots.push(Spot { win: 1, at: (0, 0, 1), under: vec![0; 4], rev: 1 });
+        a.slim_ui();
+        assert!(a.dock.surf.pixels().is_some());
+        a.dock.spots.clear();
+        for _ in 0..3 {
+            a.slim_ui();
+            a.slim_ui();
+            assert!(a.dock.surf.pixels().is_none());
+            assert_eq!(window(&a.dock), pos);
+            assert_eq!(a.dock.spots().len(), 20);
+            a.dock.only_sway = true;
+            a.draw_dock();
+            assert!(a.dock.surf.test_pixels() == expected);
+            assert_eq!(window(&a.dock), pos);
+            assert!(!unsafe { IsWindowVisible(pos.0) }.as_bool());
+        }
+        drop(a);
+        for h in controls { unsafe { let _ = DestroyWindow(h); } }
+    }
+
     #[cfg(not(feature = "shot"))]
     #[test]
     #[ignore = "注册隐藏窗口和绘图设备，需在单独的 Windows 测试进程运行"]

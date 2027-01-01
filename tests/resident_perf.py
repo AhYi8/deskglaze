@@ -4,6 +4,7 @@ Build the app and the matching test executable with cargo build --release and
 cargo test --release --bin deskglaze --no-run. Pass the paths to those binaries.
 
 python tests/resident_perf.py --exe TEST.exe --host APP.exe --json group.json
+python tests/resident_perf.py --exe TEST.exe --host APP.exe --notify --mixed-panel --json panels.json
 python tests/resident_perf.py --exe TEST.exe --json no-plugins.json
 python tests/resident_perf.py --exe TEST.exe --wall examples/plugins/js-island/logo.png --seconds 78 --warmup 68 --json wall.json
 python tests/resident_perf.py --exe APP.exe --hidden-layer --json layer.json
@@ -188,6 +189,12 @@ def measure(args, temp):
     env.pop("DG_IDLE_WALL", None)
     env.pop("DG_IDLE_QHD", None)
     env.pop("DG_IDLE_MINUTES", None)
+    env.pop("DG_IDLE_NOTIFY", None)
+    env.pop("DG_IDLE_MIXED_PANEL", None)
+    if args.notify:
+        env["DG_IDLE_NOTIFY"] = "1"
+    if args.mixed_panel:
+        env["DG_IDLE_MIXED_PANEL"] = "1"
     if args.minutes:
         env["DG_IDLE_MINUTES"] = "1"
     if args.qhd:
@@ -228,13 +235,25 @@ def measure(args, temp):
         wake = re.search(r"RESUMED (\d+) (\[.*?\])", out)
         if proc.returncode or not restored or not wake:
             raise RuntimeError(out)
+        panels = json.loads(wake[2])
+        if len(panels) != (4 if args.host else 0):
+            raise RuntimeError("Unexpected number of restored plugin panels")
+        if args.notify:
+            if "NOTIFIED" not in out.splitlines():
+                raise RuntimeError("Fixture did not confirm plugin notifications")
+            data.update(notify=True)
+        if args.mixed_panel:
+            mixed = re.search(r"^MIXED ([0-9a-f]{16})$", out, re.MULTILINE)
+            if not mixed:
+                raise RuntimeError("Mixed panel frame hash missing")
+            data.update(mixed_panel=True, panel_pixels=mixed[1])
         if args.minutes:
             bars = re.search(r"MINUTES (\[.*?\])", out)
             if not bars or len(json.loads(bars[1])) != (args.seconds - 1) // 60:
                 raise RuntimeError("Minute redraws missing")
             data.update(minutes=True, bar_us=json.loads(bars[1]))
     return dict(data, dock=ready[2], display=display, wall=args.wall.name if args.wall else None, pixels=ready[3], restored=restored[1],
-                dock_us=int(wake[1]), panels_us=json.loads(wake[2]))
+                dock_us=int(wake[1]), panels_us=panels)
 
 
 if __name__ == "__main__":
@@ -243,6 +262,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--host", type=Path, help="matching app binary for 4 panel plugins")
     mode.add_argument("--hidden-layer", action="store_true", help="exercise the app's embedded layer worker")
+    parser.add_argument("--notify", action="store_true", help="wait for real plugin window messages with --host")
+    parser.add_argument("--mixed-panel", action="store_true", help="draw multicolor bands, gaps and circles with --host")
     parser.add_argument("--seconds", type=int, default=52)
     parser.add_argument("--wall", type=Path, help="retain a desktop wallpaper sample in the UI fixture")
     parser.add_argument("--qhd", action="store_true", help="use a 2560x1440 screen at 150%% scaling")
@@ -253,6 +274,8 @@ if __name__ == "__main__":
     parser.add_argument("--pixels", type=Path, help="new directory for the two Dock BGRA buffers")
     parser.add_argument("--baseline", type=Path, help="check matching workload and both Dock frames")
     args = parser.parse_args()
+    if (args.notify or args.mixed_panel) and not args.host:
+        parser.error("--notify and --mixed-panel require --host")
     if (args.wall or args.qhd) and args.hidden_layer:
         parser.error("--wall and --qhd require the Dock fixture")
     if args.minutes and (args.seconds <= 60 or args.hidden_layer):
@@ -280,10 +303,13 @@ if __name__ == "__main__":
         if before.get("image_names", data["image_names"]) != data["image_names"]:
             print("Different executable names can affect memory. Recheck both builds with --fixed-names.", file=sys.stderr)
         if (len(before["pids"]) != len(data["pids"]) or len(before["samples"]) != len(data["samples"])
-                or any(before.get(k) != data.get(k) for k in ("logical_cpus", "warmup", "dock", "wall", "display", "minutes"))):
+                or any(before.get(k) != data.get(k) for k in
+                       ("logical_cpus", "warmup", "dock", "wall", "display", "minutes", "notify", "mixed_panel"))):
             raise RuntimeError("Different workload")
         if any(before.get(k) != data.get(k) for k in ("pixels", "restored")):
             raise RuntimeError("Dock frame hash mismatch. Run both builds with --pixels for inspection.")
+        if before.get("panel_pixels") != data.get("panel_pixels"):
+            raise RuntimeError("Mixed panel frame hash mismatch")
     print("Aggregate MiB, CPU % and cycles/s", data["median_mib_and_cpu"]["all"])
     for key in ("layer_us", "dock_us", "panels_us"):
         if key in data:

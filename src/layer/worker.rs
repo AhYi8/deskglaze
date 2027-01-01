@@ -675,7 +675,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             scene.layer_redraw();
         }
         let painting = !canvases.is_empty();
-        let worked = uploaded || scene.layer_due || painting || !windows.is_empty() && scene.layers.is_empty();
+        // 仅删除最后一个玻璃图层时，其余静止图层未必重绘。窗口减少也要重新安排清理。
+        let worked = uploaded || scene.layer_due || painting || windows.len() > scene.layers.len();
         if scene.layer_due && now >= next {
             scene.layer_frame();
             let hz = scene
@@ -714,9 +715,14 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             } else {
                 scene.icons.pics_trim(&[], false);
             }
-            let again = if idle && now >= last_work + QUIET {
-                scene.g.release_idle_canvases();
+            let rested = !worked && now >= last_work + QUIET;
+            // 最后一块玻璃图层关闭后，即使普通图层仍在，也能放掉这条线程的合成器。
+            // 下次玻璃请求会在创建窗口前通过 prepare_glass 重新同步材质。
+            if rested && scene.g.has_glass() && !check_glass(&scene.layers, &[]) {
                 scene.g.enable_glass(false);
+            }
+            let again = if idle && rested {
+                scene.g.release_idle_canvases();
                 false
             } else {
                 scene.g.slim()

@@ -87,6 +87,13 @@ struct Readback<'a> {
     rows: usize,
 }
 impl Readback<'_> {
+    /// 读回矩形恰好占满映射行时可以一次复制。复用较宽的画布时必须逐行跳过填充。
+    fn contiguous(&self) -> Option<&[u8]> {
+        if self.data.RowPitch as usize != self.row_bytes { return None; }
+        // 与 row 相同，Map 的生命期覆盖切片，最后一行不多读一个字节。
+        let len = self.row_bytes.checked_mul(self.rows)?;
+        Some(unsafe { std::slice::from_raw_parts(self.data.pData.cast::<u8>(), len) })
+    }
     fn row(&self, y: usize) -> &[u8] {
         assert!(y < self.rows);
         // Map 成功的 BGRA8 staging 纹理，读取范围由复制矩形限定。切片不跨出 Unmap。
@@ -312,7 +319,7 @@ impl Gpu {
         } else { None };
         self.warm_dock.set(warm.is_some());
         let mut dropped = false;
-        let mut dropped_bar = false;
+        let mut dropped_strip = false;
         let mut keep = false;
         for (i, c) in self.canvases.iter().enumerate() {
             let (mut a, mut b) = (c.room.get(), c.back_room.get());
@@ -324,7 +331,8 @@ impl Gpu {
                 a.at = old;
                 v[0] = Slim::Small;
             }
-            dropped_bar |= i != 0 && old.0.max(old.1) > 2560 && old.0.min(old.1) <= 128 && v[0] == Slim::Drop;
+            dropped_strip |= i != 0 && old.0.max(old.1) > 2560 && v[0] == Slim::Drop
+                && (old.0.min(old.1) <= 128 || (quiet && warm.is_none()));
             c.room.set(a);
             c.back_room.set(b);
             if v[0] == Slim::Drop { *c.pad.borrow_mut() = None; }
@@ -336,8 +344,8 @@ impl Gpu {
         if dropped {
             let _guard = graphics_lock();
             unsafe { self.ctx.Flush(); }
-            // 分钟更新时通常没有下一次常规清理。只在主界面长条独自退场后归还驱动缓存。
-            if dropped_bar && !keep && PLUGIN_DEVICES.get().is_none() { relax(&self.dev); }
+            // 上一次 Trim 时大纹理还在用。只在主界面释放长顶栏或安静的大屏画布后归还驱动缓存。
+            if dropped_strip && !keep && PLUGIN_DEVICES.get().is_none() { relax(&self.dev); }
         }
         keep
     }
@@ -1176,8 +1184,12 @@ impl Gfx {
             }
             let mut pixels = Vec::with_capacity(bytes);
             u.readback(&pad, w, h, |data| {
-                for y in 0..h as usize {
-                    pixels.extend_from_slice(data.row(y));
+                if let Some(block) = data.contiguous() {
+                    pixels.extend_from_slice(block);
+                } else {
+                    for y in 0..h as usize {
+                        pixels.extend_from_slice(data.row(y));
+                    }
                 }
             })?;
             Ok(pixels)
@@ -1197,6 +1209,8 @@ impl Gfx {
     /// 这里不提交命令、不 Trim，也不销毁已预热的设备和 D2D 上下文。
     pub(crate) fn release_idle_canvases(&self) {
         let Some(u) = &self.gpu else { return };
+        // 面板退出后不再持有最多 96 个不同色标的设备画刷。保留字体和共享设备。
+        self.lin_grads.borrow_mut().clear();
         u.dock_size.set((0, 0, 0));
         u.warm_dock.set(false);
         for c in &u.canvases {
@@ -1690,6 +1704,10 @@ pub struct Surface {
     swap: RefCell<Option<crate::swap::Swap>>,
     dc: HDC,
     bmp: HBITMAP,
+    /// 内存 DC 自带的位图。归还大位图时选回它，系统负责其生命周期。
+    stock: HGDIOBJ,
+    /// 调整尺寸时可能还握着旧位图，不能只看句柄判断新画布已就绪。
+    dib_failed: bool,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -2213,7 +2231,7 @@ impl Surface {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), stock: HGDIOBJ::default(), dib_failed: false, x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -2241,22 +2259,53 @@ impl Surface {
         unsafe {
             // 直接上屏的窗口用不着位图；自检要从里面取画面
             let direct = cfg!(not(feature = "shot")) && self.swap.borrow().is_some();
-            if !direct && ((w, h) != (self.w, self.h) || self.bmp.is_invalid()) {
+            if !direct && ((w, h) != (self.w, self.h) || self.bmp.is_invalid() || self.dib_failed) {
+                self.dib_failed = true;
                 let bi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
                     ..Default::default()
                 };
                 let mut bits = std::ptr::null_mut();
                 if let Ok(b) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                    SelectObject(self.dc, b.into());
-                    if !self.bmp.is_invalid() { let _ = DeleteObject(self.bmp.into()); }
-                    self.bmp = b;
+                    let old = SelectObject(self.dc, b.into());
+                    if old.is_invalid() {
+                        let _ = DeleteObject(b.into());
+                    } else {
+                        if self.bmp.is_invalid() { self.stock = old; }
+                        else { let _ = DeleteObject(self.bmp.into()); }
+                        self.bmp = b;
+                        self.dib_failed = false;
+                    }
                 }
             }
             (self.x, self.y, self.w, self.h) = (x, y, w, h);
             let POINT { x, y } = self.pos();
             self.place_under(x, y, w, h);
         }
+    }
+
+    /// 系统已经保留 UpdateLayeredWindow 的画面。只退还本地副本，不能提交空白帧。
+    /// 只适合下次会完整重绘的分层窗口。窗口、玻璃、命中与逻辑尺寸均保持原状。
+    pub(crate) fn discard_dock_bitmap(&mut self) -> bool {
+        if self.bmp.is_invalid() || self.stock.is_invalid() || self.direct() { return false; }
+        unsafe {
+            if SelectObject(self.dc, self.stock).is_invalid() { return false; }
+            if !DeleteObject(self.bmp.into()).as_bool() {
+                SelectObject(self.dc, self.bmp.into());
+                return false;
+            }
+        }
+        self.bmp = HBITMAP::default();
+        true
+    }
+
+    /// 第一次唤醒申请失败仅补一帧重试，不让持续的内存压力触发忙循环。
+    pub(crate) fn ensure_dock_bitmap(&mut self, dirty: &mut bool) -> bool {
+        if (!self.dib_failed && !self.bmp.is_invalid()) || self.direct() { return true; }
+        let retry = !self.dib_failed;
+        self.place(self.x, self.y, self.w, self.h);
+        if self.dib_failed && retry { *dirty = true; }
+        !self.dib_failed
     }
 
     /// 只用于配置关闭的分层窗口。把系统保存的上一帧和本地位图一起换成透明的一个点，
@@ -2444,7 +2493,7 @@ impl Surface {
             let mut swap = self.swap.take();
             if swap.as_mut().is_some_and(|s| s.onto(hwnd).is_err()) { let _ = DestroyWindow(hwnd); return None; }
             let g = Surface {
-                hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
+                hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), stock: std::mem::take(&mut self.stock), dib_failed: self.dib_failed, x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
                 shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(),
@@ -2898,6 +2947,26 @@ mod idle_canvas;
 mod tests {
     use super::*;
     #[test]
+    fn dock_bitmap_retries_stale_size_and_bounds_failed_wake() {
+        let mut s = Surface::bare(w!("STATIC"), false, 2.).unwrap();
+        s.place(-24000, -24000, 256, 32);
+        let mut dirty = false;
+        // 模拟换屏时上一次分配失败，句柄仍是旧尺寸。
+        s.w = 512;
+        s.dib_failed = true;
+        assert!(s.ensure_dock_bitmap(&mut dirty));
+        assert!(s.bits(|_, size| assert_eq!(size, (512, 32))));
+        assert!(!dirty && s.discard_dock_bitmap());
+        // 0 宽不能分配 DIB。只在第一次失败时安排重试，尺寸恢复后照常重建。
+        s.w = 0;
+        assert!(!s.ensure_dock_bitmap(&mut dirty) && dirty);
+        dirty = false;
+        assert!(!s.ensure_dock_bitmap(&mut dirty) && !dirty);
+        s.w = 512;
+        assert!(s.ensure_dock_bitmap(&mut dirty) && !dirty);
+    }
+
+    #[test]
     fn disabled_layer_discards_full_bitmap_and_reuses_window() {
         let mut s = Surface::bare(w!("STATIC"), false, 2.).unwrap();
         let h = s.hwnd;
@@ -2931,7 +3000,7 @@ mod tests {
         assert!(g.gpu.is_some());
         assert!(g.panel_pixels(4097, 1, 1., |_| panic!()).is_none());
         assert!(g.panel_pixels(0, 1, 1., |_| panic!()).is_none());
-        for (w, h, scale) in [(513, 275, 2.5), (257, 131, 1.25), (389, 217, 2.)] {
+        for (w, h, scale) in [(513, 275, 2.5), (257, 131, 1.25), (389, 217, 2.), (768, 768, 2.), (767, 769, 2.)] {
             let mut s = Surface::bare(w!("STATIC"), false, scale).unwrap();
             s.place(-24000, -24000, w, h);
             let draw = |g: &Gfx| {
@@ -3308,7 +3377,11 @@ mod tests {
             // 设置尚未消费的扩容标志，再释放，包括一直保留的小块。
             drop(u.pad(210, 210).unwrap());
             assert!(u.grew.get());
+            assert!(g.linear_brush(R::new(0., 0., 50., 30.), 30.,
+                &[(0., rgba(0xabcdef, 1.)), (1., rgba(0x123456, 1.))]).is_some());
+            assert!(!g.lin_grads.borrow().is_empty());
             g.release_idle_canvases();
+            assert!(g.lin_grads.borrow().is_empty());
             assert!(!g.grew());
             for c in &u.canvases {
                 assert!(c.pad.borrow().is_none() && c.back.borrow().is_none());

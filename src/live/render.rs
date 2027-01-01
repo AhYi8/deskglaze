@@ -99,7 +99,7 @@ impl Channel {
         let files = info.level >= 11 && info.perms.iter().any(|p| p == "files");
         let wide = info.level >= 8;
         let feed = Arc::new(Feed::new(256, 4 << 20));
-        feed.send(&format!(r#"{{"id":{},"dir":{},"layout":{layout},"layers":{layers},"files":{files},"wide":{wide}}}"#,quote(id),quote(&info.dir)));
+        feed.send(&format!(r#"{{"id":{},"dir":{},"layout":{layout},"layers":{layers},"files":{files},"wide":{wide},"repeated_rows":true}}"#,quote(id),quote(&info.dir)));
         Ok(Arc::new(Self {
             feed,
             pid: 0.into(),
@@ -199,8 +199,8 @@ impl Channel {
             {
                 break;
             }
-            if let Some(header) = line.strip_prefix(b"DGPIX ") {
-                let Some(frame) = read_frame(header, &mut r) else {
+            if line.starts_with(b"DGPIX ") || line.starts_with(b"DGROWS ") {
+                let Some(frame) = read_reply(&line, &mut r) else {
                     break;
                 };
                 tell(Msg {
@@ -241,6 +241,91 @@ pub(crate) fn write_frame(w: &mut impl Write, f: crate::raster::Frame) -> io::Re
     w.write_all(&header.get_ref()[..header.position() as usize])?;
     w.write_all(&f.pixels)?;
     w.flush()
+}
+
+// DGROWS ticket width height literal_rows\n, followed by one bit per scanline
+// (low bit first, 1 repeats the previous row) and the remaining BGRA rows.
+// raster::bytes caps each side at 4096. The bitset never depends on pipe input.
+const ROW_MASK: usize = 4096 / 8;
+
+fn repeated(mask: &[u8], y: usize) -> bool {
+    mask[y / 8] & (1 << (y % 8)) != 0
+}
+
+fn write_reply(w: &mut impl Write, mut f: crate::raster::Frame, rows: bool) -> io::Result<()> {
+    if !rows { return write_frame(w, f); }
+    let len = f.pixels.len();
+    if crate::raster::bytes(f.w, f.h) != Some(len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (stride, height) = (f.w as usize * 4, f.h as usize);
+    if len < 16 << 10 || height < 8 {
+        return write_frame(w, f);
+    }
+    let same = |y: usize| {
+        let at = y * stride;
+        f.pixels[at - stride..at] == f.pixels[at..at + stride]
+    };
+    // Reject photos and gradients after a few probes. A missed repeat only
+    // changes the encoding, never the pixels. Verify every row before packing.
+    if height > 16 && (0usize..16).filter(|&i| same(1 + i * (height - 1) / 16)).take(2).count() < 2 {
+        return write_frame(w, f);
+    }
+    let mut bits = [0u8; ROW_MASK];
+    let mask = &mut bits[..height.div_ceil(8)];
+    let mut literals = height;
+    for y in 1..height {
+        if same(y) {
+            mask[y / 8] |= 1 << (y % 8);
+            literals -= 1;
+        }
+    }
+    // Require at least 25% less payload including the mask. Compact in the
+    // owned frame so a busy reader never leaves another full frame allocated.
+    if literals * stride + mask.len() > len * 3 / 4 { return write_frame(w, f); }
+    let mut dst = stride;
+    for y in 1..height {
+        if repeated(mask, y) { continue; }
+        let src = y * stride;
+        if src != dst { f.pixels.copy_within(src..src + stride, dst); }
+        dst += stride;
+    }
+    let mut header = io::Cursor::new([0u8; 64 + ROW_MASK]);
+    writeln!(header, "DGROWS {} {} {} {}", f.ticket, f.w, f.h, literals)?;
+    header.write_all(mask)?;
+    w.write_all(&header.get_ref()[..header.position() as usize])?;
+    w.write_all(&f.pixels[..dst])?;
+    w.flush()
+}
+
+fn read_reply(line: &[u8], r: &mut impl Read) -> Option<crate::raster::Frame> {
+    if let Some(header) = line.strip_prefix(b"DGPIX ") { return read_frame(header, r); }
+    let mut it = std::str::from_utf8(line.strip_prefix(b"DGROWS ")?).ok()?.split_ascii_whitespace();
+    let ticket = it.next()?.parse().ok()?;
+    let w = it.next()?.parse().ok()?;
+    let h = it.next()?.parse().ok()?;
+    let mut literals: usize = it.next()?.parse().ok()?;
+    let len = crate::raster::bytes(w, h)?;
+    let (stride, height) = (w as usize * 4, h as usize);
+    if it.next().is_some() || literals == 0 || literals >= height { return None; }
+    let mut bits = [0u8; ROW_MASK];
+    let mask = bits.get_mut(..height.div_ceil(8))?;
+    r.read_exact(mask).ok()?;
+    if repeated(mask, 0) || (height..mask.len() * 8).any(|y| repeated(mask, y))
+        || mask.iter().map(|b| b.count_ones() as usize).sum::<usize>() != height - literals {
+        return None;
+    }
+    // The first row is always literal. Expanding backwards keeps unread rows
+    // intact and requires only the final, already bounded, pixel allocation.
+    let mut pixels = vec![0; len];
+    r.read_exact(&mut pixels[..literals * stride]).ok()?;
+    for y in (1..height).rev() {
+        let src = (literals - 1) * stride;
+        if src == y * stride { break; }
+        pixels.copy_within(src..src + stride, y * stride);
+        if !repeated(mask, y) { literals -= 1; }
+    }
+    Some(crate::raster::Frame { ticket, w, h, pixels })
 }
 
 pub(crate) fn serve() {
@@ -285,6 +370,8 @@ struct Init {
     wide: bool,
     layers: bool,
     files: bool,
+    #[serde(default)]
+    repeated_rows: bool,
 }
 
 fn session(r: File, output: File) -> io::Result<()> {
@@ -298,6 +385,7 @@ fn session(r: File, output: File) -> io::Result<()> {
         wide,
         layers,
         files,
+        repeated_rows,
     } = serde_json::from_str(&line)?;
     let key = quote(&id);
     let sent = std::cell::Cell::new(false);
@@ -307,7 +395,7 @@ fn session(r: File, output: File) -> io::Result<()> {
             let _ = writeln!(stream, "STA {}", unsafe { GetCurrentThreadId() });
         }
         let _ = match msg {
-            Output::Pixels(px) => write_frame(&mut stream, px),
+            Output::Pixels(px) => write_reply(&mut stream, px, repeated_rows),
             Output::Input(data) => writeln!(stream, "INPUT {data}"),
             Output::Notice(n) => {
                 if let Ok(data) = serde_json::to_string(&n) {

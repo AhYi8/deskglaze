@@ -3052,7 +3052,7 @@ impl App {
             Ev::Timer(T_SLIM) => {
                 // 画面正动着就再等等
                 if sys::moved_ago() < 1500 { return self.timer(T_SLIM, 2000); }
-                if self.g.slim() { self.timer(T_SLIM, SLIM_MS); } else { self.untimer(T_SLIM); }
+                if self.slim_ui() { self.timer(T_SLIM, SLIM_MS); } else { self.untimer(T_SLIM); }
             }
             Ev::Timer(T_SWITCH_OLD) => self.release_switcher_cache(),
             Ev::Timer(T_STATUS) => {
