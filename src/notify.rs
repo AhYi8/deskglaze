@@ -1006,6 +1006,57 @@ fn mark_payload_results(asked: &mut HashMap<u32, u8>, queried: &[u32], found_ids
     }
 }
 
+const BANNER_FAST_TRIES: u8 = 5;
+const BANNER_RECHECK_WAIT: Duration = Duration::from_secs(600);
+
+fn banner_due(state: Option<&(u8, Instant)>, now: Instant) -> bool {
+    match state {
+        None => true,
+        Some(&(u8::MAX, _)) => false,
+        Some(&(_, next_at)) => now >= next_at,
+    }
+}
+
+fn next_banner_backoff(prev: u8) -> (u8, Duration) {
+    if prev + 1 < BANNER_FAST_TRIES {
+        (prev + 1, Duration::from_secs(2u64 << prev))
+    } else {
+        (BANNER_FAST_TRIES, BANNER_RECHECK_WAIT)
+    }
+}
+
+/// 扫描尚未确认关闭系统横幅的应用，返回下一次需要定时唤醒的重试时刻（仅前 5 次快速退避）。
+/// 达到 5 次后不再定时唤醒，改为 10 分钟后随普通同步惰性复查。
+fn scan_banners(
+    known: &mut HashMap<String, (u8, Instant)>,
+    all: &[Note],
+    now: Instant,
+    mut scan: impl FnMut(),
+    mut handled: impl FnMut(&str) -> bool,
+) -> Option<Instant> {
+    if all.iter().any(|n| !n.aumid.is_empty() && banner_due(known.get(&n.aumid), now)) {
+        scan();
+        let mut checked = HashSet::new();
+        for n in all {
+            if n.aumid.is_empty() || !checked.insert(n.aumid.as_str()) { continue; }
+            if !banner_due(known.get(&n.aumid), now) { continue; }
+            if handled(&n.aumid) {
+                known.insert(n.aumid.clone(), (u8::MAX, now));
+            } else {
+                let prev = known.get(&n.aumid).map_or(0, |x| x.0);
+                let (next_tries, wait) = next_banner_backoff(prev);
+                known.insert(n.aumid.clone(), (next_tries, now + wait));
+            }
+        }
+    }
+    all.iter().filter(|n| !n.aumid.is_empty()).filter_map(|n| {
+        match known.get(&n.aumid) {
+            Some(&(tries, next_at)) if tries < BANNER_FAST_TRIES => Some(next_at),
+            _ => None,
+        }
+    }).min()
+}
+
 pub fn start(ui: HWND) {
     let (tx, rx) = channel();
     if TX.set(tx).is_err() { return; }
@@ -1026,7 +1077,32 @@ pub fn start(ui: HWND) {
         let (mut quiet, mut known, mut asked): (bool, HashMap<String, (u8, Instant)>, HashMap<u32, u8>) = (false, HashMap::new(), HashMap::new());
         let mut sq: Option<Option<Sq>> = None;
         let (mut header, mut pace) = ([0u8; 48], Pace::default());
-        for cmd in std::iter::once(Cmd::Sync).chain(rx) {
+        let mut pending = Some(Cmd::Sync);
+        let mut retry_at: Option<Instant> = None;
+        loop {
+            let cmd = if let Some(c) = pending.take() {
+                Some(c)
+            } else if let Some(at) = retry_at {
+                match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(c) => Some(c),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                }
+            };
+            let Some(cmd) = cmd else {
+                // 退避到期：仅补扫系统横幅设置，不惊动 WinRT 列表同步
+                if quiet && allowed() && OWN.load(Relaxed) {
+                    retry_at = scan_banners(&mut known, &sys, Instant::now(), || banners(true), banner_handled);
+                } else {
+                    retry_at = None;
+                }
+                continue;
+            };
             let mut recheck_banners = false;
             let check = matches!(cmd, Cmd::Check);
             match cmd {
@@ -1085,8 +1161,8 @@ pub fn start(ui: HWND) {
             ALLOWED.store(ok, std::sync::atomic::Ordering::Relaxed);
             // 没有读取权限就显示不了自己的横幅，系统的必须留着
             let own = ok && OWN.load(Relaxed);
-            if own != quiet { banners(own); quiet = own; known.clear(); }
-            else if recheck_banners && quiet { banners(true); known.clear(); }
+            if own != quiet { banners(own); quiet = own; known.clear(); retry_at = None; }
+            else if recheck_banners && quiet { banners(true); known.clear(); retry_at = None; }
             if ok {
                 let got = if ask {
                     #[cfg(test)]
@@ -1103,38 +1179,12 @@ pub fn start(ui: HWND) {
                         was = rows;
                         sys = all.clone();
                     }
-                    // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅；键晚写时按指数退避重试最多 5 次，避免缺失键导致永久全表枚举注册表
-                    if quiet {
-                        let now = Instant::now();
-                        let need_scan = all.iter().any(|n| {
-                            if n.aumid.is_empty() { return false; }
-                            match known.get(&n.aumid) {
-                                None => true,
-                                Some(&(u8::MAX, _)) => false,
-                                Some(&(tries, next_at)) => tries < 5 && now >= next_at,
-                            }
-                        });
-                        if need_scan {
-                            banners(true);
-                            let mut checked = std::collections::HashSet::new();
-                            for n in &all {
-                                if n.aumid.is_empty() || !checked.insert(n.aumid.as_str()) { continue; }
-                                if matches!(known.get(&n.aumid), Some(&(u8::MAX, _)) | Some(&(5.., _))) { continue; }
-                                if let Some(&(_, next_at)) = known.get(&n.aumid) {
-                                    if now < next_at { continue; }
-                                }
-                                if banner_handled(&n.aumid) {
-                                    known.insert(n.aumid.clone(), (u8::MAX, now));
-                                } else {
-                                    let prev = known.get(&n.aumid).map_or(0, |x| x.0);
-                                    let next_tries = prev + 1;
-                                    // 首次重试要赶上库变化约一秒后的那次补查
-                                    let wait = if prev == 0 { Duration::from_millis(500) } else { Duration::from_secs(2u64 << prev.min(4)) };
-                                    known.insert(n.aumid.clone(), (next_tries, now + wait));
-                                }
-                            }
-                        }
-                    }
+                    // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅；前 5 次快速指数退避并安排唤醒，之后 10 分钟随普通同步惰性复查
+                    retry_at = if quiet {
+                        scan_banners(&mut known, &all, Instant::now(), || banners(true), banner_handled)
+                    } else {
+                        None
+                    };
                     apps.ids.retain(|id, _| all.iter().any(|n| n.id == *id));
                     asked.retain(|id, _| all.iter().any(|n| n.id == *id));
                     OPENS.lock().unwrap().retain(|l| all.iter().any(|n| n.id == l.0));
@@ -1195,6 +1245,7 @@ pub fn start(ui: HWND) {
                 }
             } else {
                 was = None;
+                retry_at = None;
                 // 应用弹窗的授权独立于系统通知权限。此处不读取或重播系统通知。
                 let mut all = vec![];
                 let silent_ids = append_local(&mut all);
@@ -1711,5 +1762,39 @@ mod tests {
             mark_payload_results(&mut asked, &[12], &[]);
         }
         assert!(!payload_pending(&asked, 12));
+    }
+
+    #[test]
+    fn banner_retry_schedules_wake_and_rechecks_after_cooldown() {
+        let note = |aumid: &str| Note { pid: 0, id: 1, app: "Demo".into(), aumid: aumid.into(), title: "".into(), body: "".into(), time: 1 };
+        let all = [note("Late.App")];
+        let mut known = HashMap::new();
+        let t0 = Instant::now();
+        let mut scans = 0;
+
+        // 连续 4 次未找到键：依次安排 +2s / +4s / +8s / +16s 唤醒，退避期内不重扫
+        let mut now = t0;
+        for wait_secs in [2u64, 4, 8, 16] {
+            let next = scan_banners(&mut known, &all, now, || scans += 1, |_| false);
+            assert_eq!(next, Some(now + Duration::from_secs(wait_secs)));
+            let before = scans;
+            let same = scan_banners(&mut known, &all, now + Duration::from_secs(1), || scans += 1, |_| false);
+            assert_eq!(scans, before);
+            assert_eq!(same, next);
+            now = next.unwrap();
+        }
+        // 第 5 次仍未找到：不再定时唤醒，冷却 10 分钟后随普通同步恢复检查
+        let cooldown = scan_banners(&mut known, &all, now, || scans += 1, |_| false);
+        assert_eq!(cooldown, None);
+        assert_eq!(scans, 5);
+        assert_eq!(scan_banners(&mut known, &all, now + Duration::from_secs(599), || scans += 1, |_| false), None);
+        assert_eq!(scans, 5);
+        // 冷却到期且键出现：恢复扫描并标记完成（不再重扫）
+        let done = scan_banners(&mut known, &all, now + BANNER_RECHECK_WAIT, || scans += 1, |_| true);
+        assert_eq!(done, None);
+        assert_eq!(scans, 6);
+        assert_eq!(known.get("Late.App").map(|x| x.0), Some(u8::MAX));
+        assert_eq!(scan_banners(&mut known, &all, now + Duration::from_secs(3600), || scans += 1, |_| false), None);
+        assert_eq!(scans, 6);
     }
 }

@@ -609,7 +609,11 @@ fn merge_layer_line(old: &str, new: &str) -> Option<String> {
     b.v.retain(|k, v| match k.as_str() {
         "x" | "y" | "w" | "h" | "opacity" | "rotate" | "scale" =>
             v.as_f64().map(|n| n as f32).or_else(|| v.as_str()?.parse::<f32>().ok()).is_some_and(f32::is_finite),
-        "hit" | "level" | "draw" => !v.is_null(),
+        // 无效的值不能盖掉还没送出的有效状态；alpha、blur、material 的 null 表示恢复默认
+        "alpha" | "blur" => v.is_null() || v.as_f64().is_some_and(f64::is_finite),
+        "material" => v.is_null() || v.as_str().is_some_and(|s| matches!(s, "follow" | "frost" | "liquid" | "clear" | "solid")),
+        "hit" | "level" => v.is_string() || v.is_number() || v.is_boolean(),
+        "draw" => v.is_array() || v.is_string(),
         _ => true,
     });
     if b.v.contains_key("x") || b.v.contains_key("y") {
@@ -2166,6 +2170,27 @@ mod tests {
         assert!(first.starts_with(r#"{"t":"layer","#) && first.ends_with('\n'), "{first}");
         let crate::live::What::Layer(patch) = crate::live::parse(&first).unwrap().what else { panic!("{first}") };
         assert_eq!((patch.x, patch.y), (Some(0.), Some(99.)));
+        // 无效字段不覆盖有效状态、显式 null 仍可清除 alpha/blur、draw:null 不覆盖待发送绘图指令、新补丁更新 x/y 时丢弃旧 mx/my
+        let m1 = merge_layer_line(
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":10,\"alpha\":0.25,\"blur\":0.5,\"draw\":[\"rect 0 0 10 10 0 #ffffff\"]},\"mx\":5,\"my\":6}\n",
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":null,\"y\":20,\"alpha\":false,\"blur\":null,\"draw\":null}}\n",
+        ).unwrap();
+        assert!(m1.starts_with(r#"{"t":"layer","#), "{m1}");
+        match crate::live::parse(&m1).unwrap().what {
+            crate::live::What::Layer(p) => {
+                assert_eq!((p.x, p.y, p.alpha, p.blur, p.motion), (Some(10.0), Some(20.0), Some(Some(0.25)), Some(None), None));
+                assert_eq!(p.draw.as_ref().map(Vec::len), Some(1));
+            }
+            _ => panic!("expected layer"),
+        }
+        let m2 = merge_layer_line(
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":10},\"mx\":5,\"my\":6}\n",
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"y\":null,\"opacity\":0.5}}\n",
+        ).unwrap();
+        match crate::live::parse(&m2).unwrap().what {
+            crate::live::What::Layer(p) => assert_eq!((p.x, p.opacity, p.motion), (Some(10.0), Some(0.5), Some((5.0, 6.0)))),
+            _ => panic!("expected layer"),
+        }
     }
     /// 连续超时停掉的插件不关直连管道，否则主程序会重启整个宿主；正常卸载才关
     #[test]
