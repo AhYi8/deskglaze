@@ -313,19 +313,20 @@ fn title_match_score(win_title: &str, app: &str, note_title: &str, note_body: &s
 /// 为通知选出最合适的已运行窗口：先按精确 AUMID 匹配（UWP/MSIX/PWA/Chrome），
 /// 再按桌面程序 exe 匹配；同应用多窗口时优先正在闪烁的，其次标题与通知内容最贴合的，最后按最近使用（MRU）
 fn pick_note_window(wins: &[tasks::Win], flash: &std::collections::HashSet<isize>, mru: &[isize], aumid: &str, exe: Option<&str>, note_hint: Option<(&str, &str, &str)>) -> Option<isize> {
-    let mut cand: Vec<isize> = if !aumid.is_empty() && !aumid.contains(":\\") {
+    let synthetic = tasks::is_notify_icon_aumid(aumid);
+    let mut cand: Vec<isize> = if !aumid.is_empty() && (synthetic || !aumid.contains(":\\")) {
         wins.iter().filter(|w| !w.aumid.is_empty() && w.aumid.eq_ignore_ascii_case(aumid)).map(|w| w.hwnd).collect()
     } else {
         vec![]
     };
     if cand.is_empty() && !is_pwa_aumid(aumid) {
         if let Some(exe) = exe.filter(|e| !e.is_empty()) {
-            if !aumid.is_empty() && !aumid.contains(":\\") {
+            if !synthetic && !aumid.is_empty() && !aumid.contains(":\\") {
                 cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && (w.aumid.is_empty() || w.aumid.eq_ignore_ascii_case(aumid))).map(|w| w.hwnd).collect();
             } else {
                 cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && !is_pwa_aumid(&w.aumid)).map(|w| w.hwnd).collect();
             }
-            if cand.is_empty() {
+            if cand.is_empty() && !synthetic {
                 cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| w.hwnd).collect();
             }
         }
@@ -1269,7 +1270,9 @@ impl App {
 
     /// 解析通知对应的桌面程序路径：优先直接取路径或 AppsFolder 目标，其次从已匹配窗口/托盘反查（排除 UWP 宿主）
     pub(crate) fn note_exe(&self, aumid: &str) -> Option<String> {
-        if let Some(e) = tasks::aumid_exe(aumid) { return Some(e); }
+        tasks::aumid_exe(aumid).or_else(|| self.note_exe_from_live(aumid))
+    }
+    fn note_exe_from_live(&self, aumid: &str) -> Option<String> {
         if aumid.is_empty() { return None; }
         let real_exe = |e: &str| (!e.is_empty() && !e.to_ascii_lowercase().ends_with("\\applicationframehost.exe")).then(|| e.to_string());
         self.wins.iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid)).and_then(|w| real_exe(&w.exe))
@@ -1341,15 +1344,27 @@ impl App {
     /// 否则优先切到该应用已运行的窗口或唤醒托盘图标，避免后台单实例应用冷启动二次拉起失败触发任务栏闪烁
     fn open_note(&mut self, id: u32, m: String, pid: u32) {
         self.leave = self.sub.is_some();
+        if tasks::is_notify_icon_aumid(&m) {
+            if notify::prepare_tray_open(id, &m, pid, self.mon) { return; }
+            // 监听线程不可用时仍可切到现有窗口，但不能从过期缓存启动程序。
+            return self.finish_open_note(id, m, pid, None, None);
+        }
+        let exe = tasks::aumid_exe(&m);
+        self.finish_open_note(id, m, pid, exe, notify::open_action_now(id));
+    }
+
+    pub(crate) fn finish_open_note(&mut self, id: u32, m: String, pid: u32, resolved: Option<String>, go: Option<notify::Open>) {
         let note_info = notify::LIST.lock().unwrap().iter().find(|n| n.id == id).map(|n| (n.app.clone(), n.title.clone(), n.body.clone()));
-        let go = notify::open_action_now(id);
         let pwa = is_pwa_aumid(&m);
-        let exe = self.note_exe(&m);
+        let synthetic = tasks::is_notify_icon_aumid(&m);
+        let exe = resolved.clone().or_else(|| self.note_exe_from_live(&m));
         let who = Who { exe: exe.clone().unwrap_or_default(), pid };
         let hint = note_info.as_ref().map(|(a, t, b)| (a.as_str(), t.as_str(), b.as_str()));
         // 先选窗再清 flash，多窗口应用可以优先切到正在闪烁或标题最匹配的那一扇
         let pick = |v: &[tasks::Win]| pick_note_window(v, &self.flash, &self.mru, &m, exe.as_deref(), hint);
         let Some((win_hit, tray_hit)) = note_targets(&self.wins, &who, &m, pick) else { return };
+        if synthetic && resolved.is_none() && win_hit.is_none() && tray_hit.is_none()
+            && !matches!(go, Some(notify::Open::Protocol(_) | notify::Open::Launch(_))) { return; }
         let exe_cmp = (!pwa).then_some(exe.as_deref()).flatten().map(str::to_string);
         let m_cmp = m.clone();
         let same_app = |n: &Note| {
@@ -1358,7 +1373,8 @@ impl App {
             if n.is_local() && !who.same(&n.aumid, n.pid) { return false; }
             if !m_cmp.is_empty() && n.aumid.eq_ignore_ascii_case(&m_cmp) { return true; }
             if is_pwa_aumid(&n.aumid) { return false; }
-            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || tasks::aumid_exe(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
+            let resolve = if synthetic { tasks::cached_aumid_exe } else { tasks::aumid_exe };
+            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || resolve(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
         };
         // 人已经过去了：这个应用（含系统通知与闪烁代记）排着队的、正显示着的横幅和红点一起收掉
         notify::opened_match(same_app);
@@ -1393,6 +1409,11 @@ impl App {
                 return notify::activate_tag(id, m, tag, exe, win_hit, tray_hit);
             }
             _ => {}
+        }
+        // 冷启动只用本次查到的路径，等后台确认文件存在且 Shell 接受了请求后再移除通知。
+        if synthetic && win_hit.is_none() && tray_hit.is_none() {
+            if let Some(path) = resolved { tasks::launch_tray_exe(&path, id); }
+            return;
         }
         notify::send(notify::Cmd::Remove(id));
         if m.is_empty() { return; }
@@ -5041,6 +5062,14 @@ mod tests {
         assert_eq!(pick_note_window(&wins, &flash, &mru, "Other.Uwp_8wekyb3d8bbwe!App", None, None), None);
         // 闪烁代记（路径直接作 aumid）也能按 exe 命中并避开 PWA
         assert_eq!(pick_note_window(&wins, &flash, &mru, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+        // 合成通知对应浏览器时，回退不得误激活 PWA；有精确 AUMID 窗口时仍优先匹配
+        let chrome_exe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+        let only_pwa = vec![win(21, chrome_exe, "Chrome._crx_mail", "Mail")];
+        assert_eq!(pick_note_window(&only_pwa, &flash, &[21], "NotifyIconGeneratedAumid_12345", Some(chrome_exe), None), None);
+        assert_eq!(pick_note_window(&wins, &flash, &[21, 20], "NotifyIconGeneratedAumid_12345", Some(chrome_exe), None), Some(20));
+        let mut with_exact = wins.clone();
+        with_exact.push(win(22, chrome_exe, "NotifyIconGeneratedAumid_12345", "Exact"));
+        assert_eq!(pick_note_window(&with_exact, &flash, &[21, 20, 22], "NotifyIconGeneratedAumid_12345", Some(chrome_exe), None), Some(22));
     }
     #[test]
     fn note_local_banner_does_not_require_system_banner_replacement() {

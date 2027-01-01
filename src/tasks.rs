@@ -1147,15 +1147,219 @@ pub fn reveal_path(t: &str) -> Option<String> {
     None
 }
 
+const NOTIFY_ICON_AUMID_PREFIX: &str = "NotifyIconGeneratedAumid_";
+const NOTIFY_ICON_HIT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const NOTIFY_ICON_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+const NOTIFY_ICON_CACHE_CAP: usize = 64;
+const NOTIFY_ICON_MAX_CHARS: usize = 32_768;
+const NOTIFY_ICON_MAX_ID_LEN: usize = 32;
+
+/// 是否为 Windows 为无正式应用标识的托盘程序合成的通知 AUMID。
+pub(crate) fn is_notify_icon_aumid(aumid: &str) -> bool {
+    aumid.get(..NOTIFY_ICON_AUMID_PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(NOTIFY_ICON_AUMID_PREFIX))
+}
+
+/// 提取 `NotifyIconGeneratedAumid_<数字>` 中的纯数字编号（拒绝非数字与异常超长后缀，避免拼出意外注册表路径）。
+fn notify_icon_aumid_id(aumid: &str) -> Option<&str> {
+    if !is_notify_icon_aumid(aumid) { return None; }
+    let id = aumid.get(NOTIFY_ICON_AUMID_PREFIX.len()..)?;
+    (!id.is_empty() && id.len() <= NOTIFY_ICON_MAX_ID_LEN && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+fn known_folder_path(guid: &str) -> Option<String> {
+    let g: Vec<u16> = guid.encode_utf16().chain([0]).collect();
+    unsafe {
+        let id = CLSIDFromString(PCWSTR(g.as_ptr())).ok()?;
+        let p = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+fn expand_known_folder(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let s = env_path(raw.trim()).replace('/', "\\");
+    if let Some(end) = s.starts_with('{').then(|| s.find('}')).flatten() {
+        let rest = &s[end + 1..];
+        if rest.is_empty() || rest.starts_with('\\') {
+            if let Some(base) = lookup(&s[..=end]) {
+                return format!("{}{}", base.trim_end_matches('\\'), rest);
+            }
+        }
+    }
+    s
+}
+
+fn decode_reg_utf16(buf: &[u16], bytes: u32) -> String {
+    let n = (bytes as usize / 2).min(buf.len());
+    let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// 读取注册表 UTF-16 字符串：常规走 520 字符栈缓冲，遇 `ERROR_MORE_DATA` 时按需动态重读并设上限。
+fn read_reg_utf16_with(
+    mut read: impl FnMut(&mut [u16], &mut u32) -> WIN32_ERROR,
+) -> Option<String> {
+    let mut buf = [0u16; 520];
+    let mut len = size_of_val(&buf) as u32;
+    let err = read(&mut buf, &mut len);
+    if err.is_ok() { return Some(decode_reg_utf16(&buf, len)); }
+    if err != ERROR_MORE_DATA { return None; }
+    let cap = (len as usize).div_ceil(2);
+    if cap == 0 || cap > NOTIFY_ICON_MAX_CHARS { return None; }
+    let mut big = vec![0u16; cap];
+    let mut big_len = (big.len() * 2) as u32;
+    if read(&mut big, &mut big_len).is_err() { return None; }
+    Some(decode_reg_utf16(&big, big_len))
+}
+
+/// 从 `HKCU\Control Panel\NotifyIconSettings\<id>\ExecutablePath` 读取托盘程序真实路径。
+fn notify_icon_exe(id: &str) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let sub = HSTRING::from(format!("Control Panel\\NotifyIconSettings\\{id}"));
+    let raw = read_reg_utf16_with(|buf, len| unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &sub,
+            w!("ExecutablePath"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(len),
+        )
+    })?;
+    let path = expand_known_folder(&raw, known_folder_path);
+    crate::config::local_exe_path(&path).then_some(path)
+}
+
+struct NotifyIconCache {
+    seq: u64,
+    floor: u64,
+    entries: HashMap<String, (Option<String>, std::time::Instant, u64)>,
+    pending: std::collections::HashSet<String>,
+}
+
+impl NotifyIconCache {
+    fn new() -> Self { Self { seq: 0, floor: 0, entries: HashMap::new(), pending: Default::default() } }
+    fn expired(val: &Option<String>, at: std::time::Instant, now: std::time::Instant) -> bool {
+        let ttl = if val.is_some() { NOTIFY_ICON_HIT_TTL } else { NOTIFY_ICON_MISS_TTL };
+        now.saturating_duration_since(at) >= ttl
+    }
+    // 绘制只读缓存。刷新期间沿用上一次的图标，同一编号最多排队一次。
+    fn cached(&mut self, id: &str, now: std::time::Instant, request: impl FnOnce() -> bool) -> Option<String> {
+        let entry = self.entries.get(id);
+        if entry.is_none_or(|(v, at, _)| Self::expired(v, *at, now))
+            && self.pending.len() < NOTIFY_ICON_CACHE_CAP && !self.pending.contains(id) && request() {
+            self.pending.insert(id.to_owned());
+        }
+        entry.and_then(|(v, _, _)| v.clone())
+    }
+    /// 开始一次查询：未过期且非强制刷新时返回命中值；否则分配递增查询序号，释放锁后再查注册表。
+    fn begin(&mut self, id: &str, fresh: bool, now: std::time::Instant) -> Result<Option<String>, u64> {
+        if !fresh {
+            if let Some((val, _, _)) = self.entries.get(id).filter(|(v, at, _)| !Self::expired(v, *at, now)) {
+                return Ok(val.clone());
+            }
+        }
+        self.seq += 1;
+        Err(self.seq)
+    }
+    /// 写入查询结果：已存在槽位按单键序号就地更新；缺省槽位拒绝被淘汰水位或更晚全表世代超越的慢查询。
+    fn finish(&mut self, id: &str, val: Option<String>, now: std::time::Instant, seq: u64) {
+        if let Some(slot) = self.entries.get_mut(id) {
+            if slot.2 >= seq { return; }
+            *slot = (val, now, seq);
+            return;
+        }
+        if seq < self.floor { return; }
+        if self.entries.len() >= NOTIFY_ICON_CACHE_CAP {
+            let mut evicted_max = 0u64;
+            self.entries.retain(|_, (v, at, s)| {
+                if Self::expired(v, *at, now) {
+                    evicted_max = evicted_max.max(*s);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.floor = self.floor.max(evicted_max);
+            if seq < self.floor { return; }
+            if self.entries.len() >= NOTIFY_ICON_CACHE_CAP {
+                let max_live = self.entries.values().map(|(_, _, s)| *s).max().unwrap_or(0);
+                if seq < max_live {
+                    self.floor = self.floor.max(seq);
+                    return;
+                }
+                self.entries.clear();
+                self.floor = self.floor.max(seq);
+            }
+        }
+        self.entries.insert(id.to_string(), (val, now, seq));
+    }
+}
+
+fn notify_icon_cache() -> &'static std::sync::Mutex<NotifyIconCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<NotifyIconCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(NotifyIconCache::new()))
+}
+
+fn resolve_notify_icon_with(
+    cache: &std::sync::Mutex<NotifyIconCache>,
+    id: &str,
+    fresh: bool,
+    now: impl Fn() -> std::time::Instant,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let seq = match cache.lock().unwrap().begin(id, fresh, now()) {
+        Ok(hit) => return hit,
+        Err(seq) => seq,
+    };
+    let found = lookup(id);
+    cache.lock().unwrap().finish(id, found.clone(), now(), seq);
+    found
+}
+
+fn refresh_notify_icon_with(
+    cache: &std::sync::Mutex<NotifyIconCache>, id: &str,
+    now: impl Fn() -> std::time::Instant, lookup: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    let old = cache.lock().unwrap().entries.get(id).and_then(|(v, _, _)| v.clone());
+    let found = resolve_notify_icon_with(cache, id, false, now, lookup);
+    cache.lock().unwrap().pending.remove(id);
+    old != found
+}
+
+/// 仅在通知线程执行。新通知先预热，界面请求的刷新完成后只在图标来源变化时重绘。
+pub(crate) fn refresh_notify_icon(aumid: &str) -> bool {
+    let Some(id) = notify_icon_aumid_id(aumid) else { return false };
+    refresh_notify_icon_with(notify_icon_cache(), id, std::time::Instant::now, notify_icon_exe)
+}
+
+/// 仅供后台线程点击通知时绕过短缓存重读注册表。
+pub(crate) fn notify_icon_aumid_exe_fresh(aumid: &str) -> Option<String> {
+    let id = notify_icon_aumid_id(aumid)?;
+    resolve_notify_icon_with(notify_icon_cache(), id, true, std::time::Instant::now, notify_icon_exe)
+}
+
 /// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
-pub fn aumid_exe(aumid: &str) -> Option<String> {
-    if aumid.is_empty() || aumid.contains('!') { return None; }
+pub fn aumid_exe(aumid: &str) -> Option<String> { resolve_aumid(aumid, true) }
+pub(crate) fn cached_aumid_exe(aumid: &str) -> Option<String> { resolve_aumid(aumid, false) }
+
+fn resolve_aumid(aumid: &str, allow_shell: bool) -> Option<String> {
+    if aumid.is_empty() { return None; }
+    if is_notify_icon_aumid(aumid) {
+        let id = notify_icon_aumid_id(aumid)?;
+        return notify_icon_cache().lock().unwrap().cached(id, std::time::Instant::now(), || crate::notify::request_icon(aumid));
+    }
+    if aumid.contains('!') { return None; }
     let norm = aumid.replace('/', "\\");
     if norm.contains(":\\") { return Some(norm); }
     let key = norm.to_ascii_lowercase();
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap().get(&key) { return hit.clone(); }
+    if !allow_shell { return None; }
     let found = appsfolder_exe(&format!("shell:AppsFolder\\{norm}"));
     let mut g = cache.lock().unwrap();
     if g.len() >= 128 { g.clear(); }
@@ -3357,26 +3561,39 @@ fn pin_command(target: &str, extra: &str, cwd: &str) -> Option<(String, String, 
     Some((env_path(&exe), args, dir, admin))
 }
 
-pub fn launch(target: &str, args: &str) { launch_with(target, args, None); }
+pub fn launch(target: &str, args: &str) { launch_with(target, args, None, None); }
 
 pub fn launch_pin(target: &str, args: &str, cwd: &str) {
-    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd));
+    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd), None);
 }
 
-fn launch_with(target: &str, args: &str, cwd: Option<&str>) {
+pub(crate) fn is_local_exe_file(path: &str) -> bool {
+    crate::config::local_exe_path(path) && std::path::Path::new(path).is_file()
+}
+
+/// 只在不能切窗或唤醒托盘时检查文件，断开的映射盘也不能阻塞界面或通知监听。
+pub(crate) fn launch_tray_exe(path: &str, id: u32) { launch_with(path, "", None, Some(id)); }
+
+fn launch_with(target: &str, args: &str, cwd: Option<&str>, tray_note: Option<u32>) {
     // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
-    // runas: 前缀表示以管理员身份运行，由系统弹出确认
-    let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
-    let (t, a, cwd) = (env_path(target), args.to_string(), cwd.map(str::to_owned));
+    // 通知路径已经展开，只当文件名用，不解释为 runas: 等启动指令。
+    let (t, admin) = if tray_note.is_some() { (target.to_owned(), false) }
+        else if let Some(t) = target.strip_prefix("runas:") { (env_path(t), true) }
+        else { (env_path(target), false) };
+    let (a, cwd) = (args.to_string(), cwd.map(str::to_owned));
     // 独立线程：某些 Shell 扩展会卡很久
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        if tray_note.is_some() && !is_local_exe_file(&t) { return; }
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let (t, a, dir, elevated) = cwd.as_deref().and_then(|d| pin_command(&t, &a, d))
             .unwrap_or((t, a, String::new(), false));
         let verb = if admin || elevated { "runas" } else { "" };
         let dir = if dir.is_empty() { launch_dir(&t, &a) } else { dir };
-        if let Err(e) = shell_execute(&t, &a, &dir, verb) { crate::config::log(&format!("启动失败 {t}: {e}")); }
+        match shell_execute(&t, &a, &dir, verb) {
+            Ok(()) => if let Some(id) = tray_note { crate::notify::send(crate::notify::Cmd::Remove(id)); },
+            Err(e) => crate::config::log(&format!("启动失败 {t}: {e}")),
+        }
         if com.is_ok() { CoUninitialize(); }
     });
 }
@@ -4703,6 +4920,329 @@ mod prog_tests {
         let exe_s = exe.to_string_lossy().into_owned();
         assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
         assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
+    }
+
+    #[test]
+    fn notify_icon_aumid_and_known_folder_helpers() {
+        assert!(is_notify_icon_aumid("NotifyIconGeneratedAumid_12345"));
+        assert!(is_notify_icon_aumid("notifyicongeneratedaumid_987"));
+        assert!(!is_notify_icon_aumid("Vendor.App!Main"));
+        // 多字节字符恰好跨越第 25 字节时不得切片 panic
+        let zh_boundary = format!("{}中", "A".repeat(24));
+        assert!(!is_notify_icon_aumid(&zh_boundary));
+        assert_eq!(notify_icon_aumid_id(&zh_boundary), None);
+        assert!(!is_notify_icon_aumid("中文通知"));
+        assert!(!is_notify_icon_aumid(""));
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_中文"), None);
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_123456"), Some("123456"));
+        assert_eq!(notify_icon_aumid_id("notifyicongeneratedaumid_42"), Some("42"));
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_"), None);
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_123\\..\\foo"), None);
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_abc"), None);
+        let max_id = "9".repeat(NOTIFY_ICON_MAX_ID_LEN);
+        let max_aumid = format!("NotifyIconGeneratedAumid_{max_id}");
+        let over_aumid = format!("NotifyIconGeneratedAumid_{}9", max_id);
+        assert_eq!(notify_icon_aumid_id(&max_aumid), Some(max_id.as_str()));
+        assert_eq!(notify_icon_aumid_id(&over_aumid), None);
+        assert_eq!(aumid_exe(&over_aumid), None);
+
+        // 中文普通路径原样保留；畸形合成标识必须在宽松路径判断前被拦截
+        assert_eq!(aumid_exe("C:\\工具\\示例.exe"), Some("C:\\工具\\示例.exe".into()));
+        assert_eq!(aumid_exe("NotifyIconGeneratedAumid_C:\\foo.exe"), None);
+        assert_eq!(aumid_exe("NotifyIconGeneratedAumid_123!App"), None);
+        assert_eq!(aumid_exe("NotifyIconGeneratedAumid_123\\..\\foo"), None);
+
+        // 校验本地 exe 路径规则
+        assert!(crate::config::local_exe_path("D:\\Tools\\demo.exe"));
+        assert!(crate::config::local_exe_path("C:\\工具\\示例.exe"));
+        assert!(!crate::config::local_exe_path("runas:C:\\a.exe"));
+        assert!(!crate::config::local_exe_path("foo:\\bar.exe"));
+        assert!(!crate::config::local_exe_path("C:rel.exe"));
+        assert!(!crate::config::local_exe_path("\\\\srv\\share\\a.exe"));
+        assert!(!crate::config::local_exe_path("D:\\a.bat"));
+        assert!(!crate::config::local_exe_path("D:\\a.exe\" --x"));
+
+        let lookup = |g: &str| g.eq_ignore_ascii_case("{6D809377-6AF0-444B-8957-A3773F02200E}").then(|| "C:\\Program Files\\".to_string());
+        assert_eq!(expand_known_folder("D:\\Tools\\demo.exe", lookup), "D:\\Tools\\demo.exe");
+        assert_eq!(
+            expand_known_folder("{6D809377-6AF0-444B-8957-A3773F02200E}\\App\\demo.exe", lookup),
+            "C:\\Program Files\\App\\demo.exe"
+        );
+        assert_eq!(
+            expand_known_folder("{6D809377-6AF0-444B-8957-A3773F02200E}/App/demo.exe", lookup),
+            "C:\\Program Files\\App\\demo.exe"
+        );
+        assert_eq!(
+            expand_known_folder("{00000000-0000-0000-0000-000000000000}\\App\\demo.exe", lookup),
+            "{00000000-0000-0000-0000-000000000000}\\App\\demo.exe"
+        );
+    }
+
+    #[test]
+    fn notify_icon_ui_does_not_wait_for_a_slow_lookup() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t = std::time::Instant::now();
+        let old = r"C:\Tools\old.exe";
+        let new = r"C:\Tools\new.exe";
+        assert!(refresh_notify_icon_with(&cache, "7", || t, |_| Some(old.into())));
+        let later = t + NOTIFY_ICON_HIT_TTL;
+        assert_eq!(cache.lock().unwrap().cached("7", later, || true).as_deref(), Some(old));
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let shared = &cache;
+            let worker = scope.spawn(move || refresh_notify_icon_with(shared, "7", || later, |_| {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+                Some(new.into())
+            }));
+            wait.recv().unwrap();
+            // 后台还在等系统返回，重画仍能立刻读到旧值，也不会反复入队。
+            let shown = cache.try_lock().unwrap().cached("7", later, || panic!("duplicate refresh"));
+            assert_eq!(shown.as_deref(), Some(old));
+            resume.send(()).unwrap();
+            assert!(worker.join().unwrap());
+        });
+        let mut c = cache.lock().unwrap();
+        assert!(c.pending.is_empty());
+        assert_eq!(c.cached("7", later, || panic!("fresh")).as_deref(), Some(new));
+    }
+
+    #[test]
+    fn notify_icon_refresh_retries_after_queue_failure_and_negative_ttl() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t = std::time::Instant::now();
+        assert_eq!(cache.lock().unwrap().cached("9", t, || false), None);
+        assert!(cache.lock().unwrap().pending.is_empty());
+        assert_eq!(cache.lock().unwrap().cached("9", t, || true), None);
+        assert!(cache.lock().unwrap().pending.contains("9"));
+        assert!(!refresh_notify_icon_with(&cache, "9", || t, |_| None));
+        let mut c = cache.lock().unwrap();
+        assert_eq!(c.cached("9", t, || panic!("negative cache")), None);
+        assert_eq!(c.cached("9", t + NOTIFY_ICON_MISS_TTL, || true), None);
+        assert!(c.pending.contains("9"));
+    }
+
+    #[test]
+    fn notify_icon_cache_expires_and_refreshes() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t0 = std::time::Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let mut calls = 0usize;
+
+        // 首次解析失败：短 TTL 内命中缓存，过期后重新查询并恢复成功
+        assert_eq!(resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; None }), None);
+        assert_eq!(calls, 1);
+        clock.set(t0 + std::time::Duration::from_millis(500));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v1.exe".into()) }),
+            None
+        );
+        assert_eq!(calls, 1);
+        let t1 = t0 + NOTIFY_ICON_MISS_TTL;
+        clock.set(t1);
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v1.exe".into()) }),
+            Some("D:\\Tools\\v1.exe".into())
+        );
+        assert_eq!(calls, 2);
+
+        // 命中成功：短 TTL 内复用，过期后自动刷新为新路径
+        clock.set(t1 + std::time::Duration::from_secs(2));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v2.exe".into()) }),
+            Some("D:\\Tools\\v1.exe".into())
+        );
+        assert_eq!(calls, 2);
+        let t2 = t1 + NOTIFY_ICON_HIT_TTL;
+        clock.set(t2);
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v2.exe".into()) }),
+            Some("D:\\Tools\\v2.exe".into())
+        );
+        assert_eq!(calls, 3);
+
+        // 强制刷新绕过未过期旧缓存并写回新结果
+        clock.set(t2 + std::time::Duration::from_millis(100));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", true, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v3.exe".into()) }),
+            Some("D:\\Tools\\v3.exe".into())
+        );
+        assert_eq!(calls, 4);
+        clock.set(t2 + std::time::Duration::from_millis(200));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v4.exe".into()) }),
+            Some("D:\\Tools\\v3.exe".into())
+        );
+        assert_eq!(calls, 4);
+
+        // 并发乱序写回：较早发起的慢查询不得覆盖较晚发起的新结果
+        let t3 = t2 + std::time::Duration::from_secs(1);
+        let slow_seq = cache.lock().unwrap().begin("200", false, t3).unwrap_err();
+        let fast_seq = cache.lock().unwrap().begin("200", true, t3).unwrap_err();
+        cache.lock().unwrap().finish("200", Some("D:\\Tools\\new.exe".into()), t3, fast_seq);
+        cache.lock().unwrap().finish("200", Some("D:\\Tools\\stale.exe".into()), t3, slow_seq);
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "200", false, || t3, |_| panic!("should hit cache")),
+            Some("D:\\Tools\\new.exe".into())
+        );
+
+        // Case 1：满容量且 seq < max_live 时不清空未过期条目，同时不落表旧值并抬升 floor
+        let cap_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 1) {
+            let k = format!("k{i}");
+            let s = cap_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            cap_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let seq_y_old = cap_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let seq_y_new = cap_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let seq_x = cap_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        cap_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x.exe".into()), t3, seq_x);
+        cap_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t3, seq_y_old);
+        cap_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t3, seq_y_new);
+        assert_eq!(
+            resolve_notify_icon_with(&cap_cache, "X", false, || t3, |_| panic!("X should stay cached")),
+            Some("D:\\Tools\\x.exe".into())
+        );
+        assert_eq!(
+            resolve_notify_icon_with(&cap_cache, "Y", false, || t3, |_| Some("D:\\Tools\\fresh.exe".into())),
+            Some("D:\\Tools\\fresh.exe".into())
+        );
+
+        // Case 2：满容量且 seq_z > max_live 触发 clear() 后，更早的旧查询被 floor 拦截
+        let clr_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 1) {
+            let k = format!("c{i}");
+            let s = clr_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            clr_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let c_x_old = clr_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        let c_x_new = clr_cache.lock().unwrap().begin("X", true, t3).unwrap_err();
+        let c_z = clr_cache.lock().unwrap().begin("Z", false, t3).unwrap_err();
+        clr_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x_new.exe".into()), t3, c_x_new);
+        clr_cache.lock().unwrap().finish("Z", Some("D:\\Tools\\z.exe".into()), t3, c_z);
+        clr_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x_stale.exe".into()), t3, c_x_old);
+        assert_eq!(
+            resolve_notify_icon_with(&clr_cache, "Z", false, || t3, |_| panic!("Z should hit cache")),
+            Some("D:\\Tools\\z.exe".into())
+        );
+        assert_eq!(
+            resolve_notify_icon_with(&clr_cache, "X", false, || t3, |_| Some("D:\\Tools\\x_fresh.exe".into())),
+            Some("D:\\Tools\\x_fresh.exe".into())
+        );
+
+        // Case 3：retain() 回收更高序号的过期条目抬升 floor 后，重检 seq < floor 拒绝 Y_old 落表
+        let ret_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 1) {
+            let k = format!("r{i}");
+            let s = ret_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            ret_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let r_y_old = ret_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let r_y_new = ret_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let r_x = ret_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        ret_cache.lock().unwrap().finish("X", None, t3, r_x);
+        let t4 = t3 + NOTIFY_ICON_MISS_TTL;
+        ret_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t4, r_y_old);
+        ret_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t4, r_y_new);
+        assert_eq!(
+            resolve_notify_icon_with(&ret_cache, "Y", false, || t4, |_| Some("D:\\Tools\\fresh.exe".into())),
+            Some("D:\\Tools\\fresh.exe".into())
+        );
+
+        // Case 4：已存在槽位不受无关条目抬升的 floor 影响，仍按自身 prev 就地更新
+        let slot_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 2) {
+            let k = format!("s{i}");
+            let s = slot_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            slot_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let s_y_old = slot_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let s_y_new = slot_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let s_x = slot_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        let s_w = slot_cache.lock().unwrap().begin("W", false, t3).unwrap_err();
+        slot_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t3, s_y_old);
+        slot_cache.lock().unwrap().finish("X", None, t3, s_x);
+        slot_cache.lock().unwrap().finish("W", Some("D:\\Tools\\w.exe".into()), t4, s_w);
+        slot_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t4, s_y_new);
+        assert_eq!(
+            resolve_notify_icon_with(&slot_cache, "Y", false, || t4, |_| panic!("Y should hit updated slot")),
+            Some("D:\\Tools\\new.exe".into())
+        );
+
+        // Case 5：被 max_live 挡下的 Y_new 仍抬升 floor，后续即便有无关条目过期也能拦住更旧的 Y_old
+        let drop_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let d_miss = drop_cache.lock().unwrap().begin("m0", false, t3).unwrap_err();
+        drop_cache.lock().unwrap().finish("m0", None, t3, d_miss);
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 2) {
+            let k = format!("d{i}");
+            let s = drop_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            drop_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let d_y_old = drop_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let d_y_new = drop_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let d_x = drop_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        drop_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x.exe".into()), t3, d_x);
+        drop_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t3, d_y_new);
+        drop_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t4, d_y_old);
+        assert_eq!(
+            resolve_notify_icon_with(&drop_cache, "Y", false, || t4, |_| Some("D:\\Tools\\fresh.exe".into())),
+            Some("D:\\Tools\\fresh.exe".into())
+        );
+    }
+
+    #[test]
+    fn notify_icon_reg_utf16_retry_and_bounds() {
+        // 栈缓冲快速路径（含中文）只需一次读取
+        let mut calls = 0usize;
+        let short = "C:\\工具\\示例.exe";
+        let got = read_reg_utf16_with(|buf, len| {
+            calls += 1;
+            let w: Vec<u16> = short.encode_utf16().chain([0]).collect();
+            buf[..w.len()].copy_from_slice(&w);
+            *len = (w.len() * 2) as u32;
+            ERROR_SUCCESS
+        });
+        assert_eq!(got.as_deref(), Some(short));
+        assert_eq!(calls, 1);
+
+        // 超过 520 字符返回 ERROR_MORE_DATA，按需求长度重读并以第二次返回的实际字节数解码
+        let long = format!("C:\\{}\\{}.exe", "dir_".repeat(140), "app");
+        let long_w: Vec<u16> = long.encode_utf16().chain([0]).collect();
+        assert!(long_w.len() > 520);
+        calls = 0;
+        let got_long = read_reg_utf16_with(|buf, len| {
+            calls += 1;
+            if calls == 1 {
+                *len = ((long_w.len() + 8) * 2) as u32;
+                return ERROR_MORE_DATA;
+            }
+            buf.fill('X' as u16);
+            buf[..long_w.len()].copy_from_slice(&long_w);
+            *len = (long_w.len() * 2) as u32;
+            ERROR_SUCCESS
+        });
+        assert_eq!(got_long.as_deref(), Some(long.as_str()));
+        assert_eq!(calls, 2);
+
+        // 超过上限直接有界失败，不再重试分配
+        calls = 0;
+        let got_huge = read_reg_utf16_with(|_, len| {
+            calls += 1;
+            *len = ((NOTIFY_ICON_MAX_CHARS + 16) * 2) as u32;
+            ERROR_MORE_DATA
+        });
+        assert_eq!(got_huge, None);
+        assert_eq!(calls, 1);
+
+        // 其他错误码不触发重试
+        calls = 0;
+        let got_err = read_reg_utf16_with(|_, _| {
+            calls += 1;
+            ERROR_FILE_NOT_FOUND
+        });
+        assert_eq!(got_err, None);
+        assert_eq!(calls, 1);
     }
 
     #[test]
