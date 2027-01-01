@@ -327,7 +327,7 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
 }
 /// 图层热路径直接用 serde_json 一次解析，绕开 WinRT JsonObject::Parse 与逐字段 COM 查询。
 /// 遇到非常规写法返回 None，交回 parse_all 保持完全兼容。
-fn parse_layer_fast(s: &str) -> Option<Msg> {
+fn parse_layer_fast_for(s: &str, expected_id: Option<&str>) -> Option<Msg> {
     use serde_json::value::RawValue;
     use std::borrow::Cow;
     fn some_raw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
@@ -368,6 +368,9 @@ fn parse_layer_fast(s: &str) -> Option<Msg> {
     }
     let m: Whole = serde_json::from_str(s).ok()?;
     if m.t != "layer" { return None; }
+    if let Some(want) = expected_id {
+        if m.id.as_deref() != Some(want) { return None; }
+    }
     let num = |raw: &RawValue| -> Result<Option<f32>, ()> {
         let g = raw.get();
         let b = g.as_bytes().first().copied();
@@ -393,7 +396,7 @@ fn parse_layer_fast(s: &str) -> Option<Msg> {
             }
         }
     };
-    let id = m.id.map(Cow::into_owned).unwrap_or_default();
+    let id = if expected_id.is_some() { String::new() } else { m.id.map(Cow::into_owned).unwrap_or_default() };
     let coord = |o: Option<&RawValue>| -> Option<f32> {
         let g = o?.get();
         if !matches!(g.as_bytes().first().copied(), Some(b'-' | b'0'..=b'9')) { return None; }
@@ -436,20 +439,50 @@ fn parse_layer_fast(s: &str) -> Option<Msg> {
         None => None,
         Some(r) => {
             let g = r.get();
-            match g.as_bytes().first().copied() {
-                Some(b'[') => {
-                    let list: Vec<Text> = serde_json::from_str(g).ok()?;
-                    Some(list.iter().take(crate::canvas::MAX).filter_map(|d| {
-                        if d.0.contains(';') { crate::canvas::op(&d.0.replace(';', "；")) }
-                        else { crate::canvas::op(&d.0) }
-                    }).collect())
-                }
-                Some(b'"') => {
-                    let s: Cow<str> = serde_json::from_str(g).ok()?;
-                    Some(crate::canvas::parse(&s))
-                }
-                Some(b'n') => None,
-                _ => return None,
+            if g == "null" { None } else {
+                let list = match g.as_bytes().first().copied() {
+                    Some(b'[') => {
+                        struct DrawOps(Vec<crate::canvas::Op>);
+                        impl<'de> serde::Deserialize<'de> for DrawOps {
+                            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                                struct V;
+                                impl<'de> serde::de::Visitor<'de> for V {
+                                    type Value = DrawOps;
+                                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                                        f.write_str("draw ops array or string")
+                                    }
+                                    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                                        Ok(DrawOps(crate::canvas::parse(s)))
+                                    }
+                                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                                        let mut ops = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(crate::canvas::MAX));
+                                        let mut seen = 0usize;
+                                        while seen < crate::canvas::MAX {
+                                            let Some(s) = seq.next_element::<Cow<'de, str>>()? else { break };
+                                            seen += 1;
+                                            let parsed = if s.contains(';') {
+                                                crate::canvas::op(&s.replace(';', "；"))
+                                            } else {
+                                                crate::canvas::op(&s)
+                                            };
+                                            if let Some(op) = parsed { ops.push(op); }
+                                        }
+                                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                                        Ok(DrawOps(ops))
+                                    }
+                                }
+                                d.deserialize_any(V)
+                            }
+                        }
+                        serde_json::from_str::<DrawOps>(g).ok()?.0
+                    }
+                    Some(b'"') => {
+                        let s: Cow<str> = serde_json::from_str(g).ok()?;
+                        crate::canvas::parse(&s)
+                    }
+                    _ => return None,
+                };
+                Some(list)
             }
         }
     };
@@ -518,9 +551,19 @@ fn parse_layer_fast(s: &str) -> Option<Msg> {
         }),
     })
 }
+fn parse_layer_fast(s: &str) -> Option<Msg> { parse_layer_fast_for(s, None) }
+fn parse_layer_for(s: &str, expected_id: &str) -> Option<crate::layer::Put> {
+    if let Some(Msg { what: What::Layer(p), .. }) = parse_layer_fast_for(s, Some(expected_id)) {
+        return Some(p);
+    }
+    match parse_all(s)? {
+        Msg { id, what: What::Layer(p) } if id == expected_id => Some(p),
+        _ => None,
+    }
+}
 pub fn parse(s: &str) -> Option<Msg> {
     if s.starts_with(r#"{"t":"layer","#) {
-        if let Some(m) = parse_layer_fast(s) { return Some(m); }
+        if let Some(m) = parse_layer_fast_for(s, None) { return Some(m); }
     }
     parse_all(s)
 }
@@ -771,8 +814,13 @@ impl Worker {
                     }
                 }
                 let writer = small().spawn(move || {
+                    let mut buf = Vec::new();
                     while let Some(s) = feed.pull() {
-                        if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { break; }
+                        buf.clear();
+                        buf.reserve(s.len() + 1);
+                        buf.extend_from_slice(s.as_bytes());
+                        buf.push(b'\n');
+                        if w.write_all(&buf).is_err() { break; }
                     }
                 });
                 if writer.is_ok() {

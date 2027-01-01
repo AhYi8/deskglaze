@@ -150,19 +150,55 @@ impl Instance {
 }
 fn spectrum_message(s: &crate::beat::Spectrum, r: crate::beat::SpecReq) -> String {
     let nb = r.bands as usize;
-    let mut msg = String::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
-    let push_i32 = |out: &mut String, mut v: i32| {
-        if v < 0 { out.push('-'); v = -v; }
-        let mut buf = [0u8; 10];
+    let mut out = Vec::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
+    #[inline]
+    fn push_i32(out: &mut Vec<u8>, mut v: i32) {
+        if v < 0 { out.push(b'-'); v = -v; }
+        if v < 10 {
+            out.push(b'0' + v as u8);
+        } else if v < 100 {
+            out.push(b'0' + (v / 10) as u8);
+            out.push(b'0' + (v % 10) as u8);
+        } else if v < 1000 {
+            let hi = v / 100;
+            let rem = v % 100;
+            out.push(b'0' + hi as u8);
+            out.push(b'0' + (rem / 10) as u8);
+            out.push(b'0' + (rem % 10) as u8);
+        } else if v == 1000 {
+            out.extend_from_slice(b"1000");
+        } else {
+            let mut buf = [0u8; 10];
+            let mut n = 0usize;
+            while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+            while n > 0 { n -= 1; out.push(buf[n]); }
+        }
+    }
+    #[inline]
+    fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+        if v == 0 { out.push(b'0'); return; }
+        let mut buf = [0u8; 20];
         let mut n = 0usize;
-        if v == 0 { out.push('0'); return; }
         while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
-        while n > 0 { n -= 1; out.push(buf[n] as char); }
-    };
-    use std::fmt::Write as _;
-    let _ = write!(msg, "{{\"seq\":{},\"bands\":[", s.seq);
+        while n > 0 { n -= 1; out.push(buf[n]); }
+    }
+    #[inline]
+    fn push_fixed3(out: &mut Vec<u8>, x: f32) {
+        let mut m = (x.max(0.0) * 1000.0).round() as u32;
+        if m == 0 { out.extend_from_slice(b"0.000"); return; }
+        let whole = m / 1000;
+        m %= 1000;
+        if whole == 0 { out.push(b'0'); } else { push_u64(out, whole as u64); }
+        out.push(b'.');
+        out.push(b'0' + (m / 100) as u8);
+        out.push(b'0' + ((m / 10) % 10) as u8);
+        out.push(b'0' + (m % 10) as u8);
+    }
+    out.extend_from_slice(br#"{"seq":"#);
+    push_u64(&mut out, s.seq);
+    out.extend_from_slice(br#","bands":["#);
     for i in 0..nb {
-        if i > 0 { msg.push(','); }
+        if i > 0 { out.push(b','); }
         let v = if s.silent { 0.0 } else if nb == s.bands.len() {
             s.bands[i]
         } else {
@@ -170,26 +206,31 @@ fn spectrum_message(s: &crate::beat::Spectrum, r: crate::beat::SpecReq) -> Strin
             let b = ((i + 1) * s.bands.len() / nb).max(a + 1).min(s.bands.len());
             s.bands[a..b].iter().copied().fold(0.0f32, f32::max)
         };
-        push_i32(&mut msg, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
+        push_i32(&mut out, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
     }
-    msg.push_str("],\"wave\":[");
+    out.extend_from_slice(br#"],"wave":["#);
     if r.wave && s.silent {
         for i in 0..crate::beat::WAVE_N {
-            if i > 0 { msg.push(','); }
-            msg.push('0');
+            if i > 0 { out.push(b','); }
+            out.push(b'0');
         }
     } else if r.wave {
         for (i, &w) in s.wave.iter().enumerate() {
-            if i > 0 { msg.push(','); }
-            push_i32(&mut msg, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
+            if i > 0 { out.push(b','); }
+            push_i32(&mut out, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
         }
     }
-    let _ = write!(
-        msg,
-        "],\"bass\":{:.3},\"mid\":{:.3},\"high\":{:.3},\"peak\":{:.3},\"silent\":{}}}",
-        s.bass, s.mid, s.high, s.peak, s.silent
-    );
-    msg
+    out.extend_from_slice(br#"],"bass":"#);
+    push_fixed3(&mut out, s.bass);
+    out.extend_from_slice(br#","mid":"#);
+    push_fixed3(&mut out, s.mid);
+    out.extend_from_slice(br#","high":"#);
+    push_fixed3(&mut out, s.high);
+    out.extend_from_slice(br#","peak":"#);
+    push_fixed3(&mut out, s.peak);
+    out.extend_from_slice(if s.silent { br#","silent":true}"# } else { br#","silent":false}"# });
+    // SAFETY: only ASCII bytes are pushed above.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 impl Host {
     pub fn signal(&mut self, name: &str, data: &str) {

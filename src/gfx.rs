@@ -262,16 +262,17 @@ pub struct Gfx {
     pub lost: std::cell::Cell<bool>,
     fails: std::cell::Cell<u8>,
     brush: ID2D1SolidColorBrush,
+    last_brush: std::cell::Cell<[u32; 4]>,
     /// ≤18px 用 DEFAULT 让中英文字体各自遵循内嵌规则（微软雅黑纵向贴像素、Segoe UI Variable 对称平滑），常规字略增对比度、粗体克制防发堵；大字和图标保持默认
     p_text: IDWriteRenderingParams,
     p_bold: IDWriteRenderingParams,
     p_smooth: IDWriteRenderingParams,
     rmode: std::cell::Cell<u8>,
     fmts: RefCell<HashMap<(u32, u32, bool, Al), IDWriteTextFormat>>,
-    /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列
-    widths: RefCell<HashMap<u64, f32>>,
+    /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列；值带二次机会标记避免瞬时全清
+    widths: RefCell<HashMap<u64, (f32, bool)>>,
     /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
-    lines: RefCell<HashMap<u64, IDWriteTextLayout>>,
+    lines: RefCell<HashMap<u64, (IDWriteTextLayout, bool)>>,
     /// 以原点为中心的充电闪电和它周围的镂空。抠一次要几毫秒，形状又不变，用时只平移
     charge: RefCell<Option<(ID2D1Geometry, ID2D1Geometry)>>,
     /// 当前生效的裁剪区，完全落在外面的不画
@@ -372,7 +373,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), no_static_refract: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, last_brush: std::cell::Cell::new([u32::MAX; 4]), p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), no_static_refract: Default::default(), lens_active: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -386,6 +387,7 @@ impl Gfx {
             rt.SetTextRenderingParams(Some(&self.p_text));
             self.rmode.set(1);
             self.brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
+            self.last_brush.set([u32::MAX; 4]);
             (self.rt, self.soft, self.gpu, self.kind) = (rt, soft, gpu, kind);
             self.grads = Default::default();
             self.lin_grads.borrow_mut().clear();
@@ -487,7 +489,14 @@ impl Gfx {
     pub fn hover(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.08) } }
     pub fn line(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.10) } }
 
-    fn br(&self, c: C) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&c) }; &self.brush }
+    fn br(&self, c: C) -> &ID2D1SolidColorBrush {
+        let key = [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+        if self.last_brush.get() != key {
+            unsafe { self.brush.SetColor(&c) };
+            self.last_brush.set(key);
+        }
+        &self.brush
+    }
 
     pub fn fill(&self, r: R, rad: f32, c: C) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
@@ -626,7 +635,9 @@ impl Gfx {
         }
         unsafe {
             let mut cache = self.lin_grads.borrow_mut();
-            if let Some((_, br)) = cache.iter().find(|(k, _)| *k == h) {
+            if let Some(idx) = cache.iter().position(|(k, _)| *k == h) {
+                if idx != 0 { cache.swap(0, idx); }
+                let br = &cache[0].1;
                 br.SetStartPoint(p0);
                 br.SetEndPoint(p1);
                 return Some(br.clone());
@@ -776,7 +787,13 @@ impl Gfx {
             let Ok(p) = self.d2d.CreatePathGeometry() else { return };
             let Ok(o) = p.Open() else { return };
             o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-            for q in &v[1..] { o.AddLine(at(q)); }
+            thread_local! { static POLY_PTS: RefCell<Vec<Vector2>> = const { RefCell::new(Vec::new()) }; }
+            POLY_PTS.with(|buf| {
+                let mut pts = buf.borrow_mut();
+                pts.clear();
+                pts.extend(v[1..].iter().map(at));
+                o.AddLines(&pts);
+            });
             o.EndFigure(D2D1_FIGURE_END_OPEN);
             if o.Close().is_ok() {
                 if let Ok(g) = p.cast::<ID2D1Geometry>() {
@@ -805,15 +822,22 @@ impl Gfx {
                 o.BeginFigure(pt(v[0].0, v[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
             }
             let last = v.len() - 1;
-            for i in 0..last {
-                let p0 = v[i.saturating_sub(1)];
-                let p1 = v[i];
-                let p2 = v[i + 1];
-                let p3 = v[(i + 2).min(last)];
-                let cp1 = pt(p1.0 + (p2.0 - p0.0) * k, p1.1 + (p2.1 - p0.1) * k);
-                let cp2 = pt(p2.0 - (p3.0 - p1.0) * k, p2.1 - (p3.1 - p1.1) * k);
-                o.AddBezier(&D2D1_BEZIER_SEGMENT { point1: cp1, point2: cp2, point3: pt(p2.0, p2.1) });
-            }
+            thread_local! { static CURVE_SEGS: RefCell<Vec<D2D1_BEZIER_SEGMENT>> = const { RefCell::new(Vec::new()) }; }
+            CURVE_SEGS.with(|buf| {
+                let mut segs = buf.borrow_mut();
+                segs.clear();
+                segs.reserve(last);
+                for i in 0..last {
+                    let p0 = v[i.saturating_sub(1)];
+                    let p1 = v[i];
+                    let p2 = v[i + 1];
+                    let p3 = v[(i + 2).min(last)];
+                    let cp1 = pt(p1.0 + (p2.0 - p0.0) * k, p1.1 + (p2.1 - p0.1) * k);
+                    let cp2 = pt(p2.0 - (p3.0 - p1.0) * k, p2.1 - (p3.1 - p1.1) * k);
+                    segs.push(D2D1_BEZIER_SEGMENT { point1: cp1, point2: cp2, point3: pt(p2.0, p2.1) });
+                }
+                o.AddBeziers(&segs);
+            });
             if let Some(by) = close_base_y {
                 o.AddLine(pt(v[last].0, by));
                 o.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -984,7 +1008,13 @@ impl Gfx {
         unsafe {
             let Some((p, o)) = self.rt.GetFactory().ok().and_then(|f| f.CreatePathGeometry().ok()).and_then(|p| Some((p.clone(), p.Open().ok()?))) else { return };
             o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-            for q in &v[1..] { o.AddLine(at(q)); }
+            thread_local! { static POLY_PTS: RefCell<Vec<Vector2>> = const { RefCell::new(Vec::new()) }; }
+            POLY_PTS.with(|buf| {
+                let mut pts = buf.borrow_mut();
+                pts.clear();
+                pts.extend(v[1..].iter().map(at));
+                o.AddLines(&pts);
+            });
             o.EndFigure(D2D1_FIGURE_END_OPEN);
             if o.Close().is_ok() { if let Ok(p) = p.cast::<ID2D1Geometry>() { self.line_path(&p, c, w); } }
         }
@@ -1167,7 +1197,7 @@ impl Gfx {
         let mut k = std::hash::DefaultHasher::new();
         (s, size.to_bits(), bold, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
         let k = k.finish();
-        let old = self.lines.borrow().get(&k).cloned();
+        let old = self.lines.borrow_mut().get_mut(&k).map(|(l, used)| { *used = true; l.clone() });
         let l = old.or_else(|| {
             let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
             thread_local! { static UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
@@ -1178,9 +1208,12 @@ impl Gfx {
                 unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()
             })?;
             let mut m = self.lines.borrow_mut();
-            // 够放下整个插件商店，来回滚不用重新排字；时钟、网速这些一直在变，满了就重来
-            if m.len() >= 900 { m.clear(); }
-            m.insert(k, l.clone());
+            // 够放下整个插件商店，来回滚不用重新排字；时钟、网速这些瞬时文字满了按二次机会淘汰，不连累热布局
+            if m.len() >= 900 {
+                m.retain(|_, (_, used)| std::mem::replace(used, false));
+                if m.len() >= 900 { m.clear(); }
+            }
+            m.insert(k, (l.clone(), true));
             Some(l)
         });
         let Some(l) = l else { return };
@@ -1204,12 +1237,15 @@ impl Gfx {
         let mut k = std::hash::DefaultHasher::new();
         (s, size.to_bits(), bold).hash(&mut k);
         let k = k.finish();
-        if let Some(w) = self.widths.borrow().get(&k) { return *w; }
+        if let Some((w, used)) = self.widths.borrow_mut().get_mut(&k) { *used = true; return *w; }
         let w = self.measure(s, size, bold);
         let mut m = self.widths.borrow_mut();
-        // 时钟、网速这些一直在变
-        if m.len() > 1500 { m.clear(); }
-        m.insert(k, w);
+        // 时钟、网速这些一直在变，按二次机会淘汰避免一次清空造成抖动
+        if m.len() > 1500 {
+            m.retain(|_, (_, used)| std::mem::replace(used, false));
+            if m.len() > 1500 { m.clear(); }
+        }
+        m.insert(k, (w, true));
         w
     }
     fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {

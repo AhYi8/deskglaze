@@ -51,15 +51,20 @@ pub enum Op {
     CurveU([f32; 7], Paint, Option<Paint>, Vec<f32>),
 }
 
+const B64_LUT: [i8; 128] = {
+    let mut t = [-1i8; 128];
+    let mut i = 0;
+    while i < 26 { t[(b'A' + i) as usize] = i as i8; t[(b'a' + i) as usize] = (i + 26) as i8; i += 1; }
+    let mut d = 0;
+    while d < 10 { t[(b'0' + d) as usize] = (d + 52) as i8; d += 1; }
+    t[b'-' as usize] = 62;
+    t[b'_' as usize] = 63;
+    t
+};
 fn u64_b64_val(b: u8) -> Option<u32> {
-    Some(match b {
-        b'A'..=b'Z' => (b - b'A') as u32,
-        b'a'..=b'z' => (b - b'a' + 26) as u32,
-        b'0'..=b'9' => (b - b'0' + 52) as u32,
-        b'-' => 62,
-        b'_' => 63,
-        _ => return None,
-    })
+    if b >= 128 { return None; }
+    let v = B64_LUT[b as usize];
+    (v >= 0).then_some(v as u32)
 }
 fn decode_u12_vals(s: &str, signed: bool, max_n: usize) -> Option<Vec<f32>> {
     let b = s.as_bytes();

@@ -442,26 +442,24 @@ impl Scene {
         }
         true
     }
-    fn windows(&self) -> Vec<Window> {
-        self.layers
-            .iter()
-            .map(|l| Window {
-                name: l.name.clone(),
-                at: l.at,
-                size: l.size,
-                screen: l.screen.clone(),
-                hit: l.hit,
-                deep: l.deep,
-                shown: l.surf.shown.get(),
-                files: l.takes_files,
-                hwnd: l.surf.hwnd.0 as isize,
-                x: l.surf.x,
-                y: l.surf.y,
-                w: l.surf.w,
-                h: l.surf.h,
-                scale: l.surf.scale,
-            })
-            .collect()
+    fn fill_windows(&self, out: &mut Vec<Window>) {
+        out.clear();
+        out.extend(self.layers.iter().map(|l| Window {
+            name: l.name.clone(),
+            at: l.at,
+            size: l.size,
+            screen: l.screen.clone(),
+            hit: l.hit,
+            deep: l.deep,
+            shown: l.surf.shown.get(),
+            files: l.takes_files,
+            hwnd: l.surf.hwnd.0 as isize,
+            x: l.surf.x,
+            y: l.surf.y,
+            w: l.surf.w,
+            h: l.surf.h,
+            scale: l.surf.scale,
+        }));
     }
 }
 
@@ -551,6 +549,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     };
     scene.layout(initial, ctl);
     let mut windows = vec![];
+    let mut snapshot = vec![];
+    let mut pending = Pending::default();
     let mut surface = None;
     let mut canvases = std::collections::VecDeque::new();
     let mut more = false;
@@ -572,17 +572,24 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        let pending = std::mem::take(&mut *mail.pending.lock().unwrap());
+        pending.layout = None;
+        pending.cover_cmd = None;
+        pending.stop = false;
+        pending.peers.clear();
+        pending.patches.clear();
+        pending.canvases.clear();
+        pending.commands.clear();
+        std::mem::swap(&mut pending, &mut *mail.pending.lock().unwrap());
         if pending.stop {
             break;
         }
-        if let Some(layout) = pending.layout {
+        if let Some(layout) = pending.layout.take() {
             scene.layout(layout, ctl);
         }
-        if let Some(cover) = pending.cover_cmd {
+        if let Some(cover) = pending.cover_cmd.take() {
             scene.control("@cover", &cover, ctl);
         }
-        for (id, items) in pending.peers {
+        for (id, items) in pending.peers.drain() {
             if items.is_empty() {
                 scene.peers.remove(&id);
             } else {
@@ -591,17 +598,17 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         }
         if !pending.patches.is_empty() {
             let had_wall = scene.layers.iter().any(|l| l.deep || l.glass.is_some());
-            scene.layer_put(pending.patches);
+            scene.layer_put(std::mem::take(&mut pending.patches));
             if !had_wall && scene.layers.iter().any(|l| l.deep || l.glass.is_some()) {
                 scene.wall(ctl);
             }
         }
-        for q in pending.canvases {
+        for q in pending.canvases.drain(..) {
             if canvases.len() < 16 {
                 canvases.push_back(q);
             }
         }
-        for (name, data) in pending.commands {
+        for (name, data) in pending.commands.drain(..) {
             scene.control(&name, &data, ctl);
         }
         while let Some(e) = crate::QUEUE.with(|q| q.borrow_mut().pop_front()) {
@@ -666,9 +673,9 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 canvases.push_back(q);
             }
         }
-        let snapshot = scene.windows();
+        scene.fill_windows(&mut snapshot);
         if windows != snapshot {
-            windows = snapshot;
+            std::mem::swap(&mut windows, &mut snapshot);
             scene.bridge.notice(Notice::Windows(windows.clone()));
         }
         if !crate::QUEUE.with(|q| q.borrow().is_empty()) {

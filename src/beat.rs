@@ -167,15 +167,16 @@ impl HrTimer {
                 .map(HrTimer)
         }
     }
-    fn sleep_ms(&self, ms: u32) {
-        let due = -((ms as i64) * 10_000);
+    fn sleep_100ns(&self, ticks: i64) {
+        let due = -ticks.max(1);
+        let timeout_ms = ((ticks / 10_000) as u32).saturating_add(50);
         unsafe {
             if SetWaitableTimer(self.0, &due, 0, None, None, false).is_ok() {
-                let _ = WaitForSingleObject(self.0, ms.saturating_add(50));
+                let _ = WaitForSingleObject(self.0, timeout_ms);
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(ms as u64));
+        std::thread::sleep(Duration::from_nanos((ticks.max(1) as u64).saturating_mul(100)));
     }
 }
 
@@ -286,16 +287,23 @@ impl FftPlan {
         while len <= n {
             let half = len >> 1;
             let tw = &self.twiddle[base..base + half];
-            let mut start = 0usize;
-            while start < n {
-                for k in 0..half {
-                    let (wr, wi) = tw[k];
-                    let (u, v) = (start + k, start + k + half);
-                    let (tr, ti) = (wr * re[v] - wi * im[v], wr * im[v] + wi * re[v]);
-                    (re[v], im[v]) = (re[u] - tr, im[u] - ti);
-                    (re[u], im[u]) = (re[u] + tr, im[u] + ti);
+            for (re_blk, im_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (re_lo, re_hi) = re_blk.split_at_mut(half);
+                let (im_lo, im_hi) = im_blk.split_at_mut(half);
+                for (((u_re, v_re), (u_im, v_im)), &(wr, wi)) in
+                    re_lo.iter_mut().zip(re_hi.iter_mut())
+                        .zip(im_lo.iter_mut().zip(im_hi.iter_mut()))
+                        .zip(tw.iter())
+                {
+                    let (vr, vi) = (*v_re, *v_im);
+                    let tr = wr * vr - wi * vi;
+                    let ti = wr * vi + wi * vr;
+                    let (ur, ui) = (*u_re, *u_im);
+                    *v_re = ur - tr;
+                    *v_im = ui - ti;
+                    *u_re = ur + tr;
+                    *u_im = ui + ti;
                 }
-                start += len;
             }
             base += half;
             len <<= 1;
@@ -327,21 +335,20 @@ impl RfftPlan {
         self.half_plan.run(re, im);
         mag[0] = (re[0] + im[0]).abs() * scale;
         let q = m / 2;
-        for k in 1..q {
+        let k_end = q.min(max_k + 1);
+        let both_start = m.saturating_sub(max_k).max(1);
+        for k in 1..k_end {
             let j = m - k;
-            if k > max_k && j > max_k { continue; }
             let (rk, ik, rj, ij) = (re[k], im[k], re[j], im[j]);
             let (er, ei) = (0.5 * (rk + rj), 0.5 * (ik - ij));
             let (or, oi) = (0.5 * (ik + ij), -0.5 * (rk - rj));
             let (wr, wi) = self.unpack_tw[k - 1];
             let (tr, ti) = (wr * or - wi * oi, wr * oi + wi * or);
-            if k <= max_k {
-                let (xr, xi) = (er + tr, ei + ti);
-                mag[k] = (xr * xr + xi * xi).sqrt() * scale;
-            }
-            if j <= max_k {
-                let (xr, xi) = (er - tr, -ei + ti);
-                mag[j] = (xr * xr + xi * xi).sqrt() * scale;
+            let (xr, xi) = (er + tr, ei + ti);
+            mag[k] = (xr * xr + xi * xi).sqrt() * scale;
+            if k >= both_start {
+                let (xr2, xi2) = (er - tr, -ei + ti);
+                mag[j] = (xr2 * xr2 + xi2 * xi2).sqrt() * scale;
             }
         }
         if q <= max_k {
@@ -607,22 +614,22 @@ unsafe fn listen() -> Result<()> {
         }
         let fft_silent = fft.as_ref().is_some_and(|f| f.emitted_silent);
         let want_b = ON.load(Relaxed);
-        // 按下一帧 FFT 输出时刻计算睡眠时长，避免 30/60fps 订阅下按 6ms 固定频率空转唤醒
-        let wait_ms = if THROTTLE.load(Relaxed) {
-            40
+        // 按下一帧 FFT 输出时刻以 100ns 精度计算睡眠时长，避免整数毫秒截断导致 60fps 下每帧多醒一次
+        let wait_100ns: i64 = if THROTTLE.load(Relaxed) {
+            400_000
         } else if let Some(r) = req.filter(|_| !fft_silent) {
             let gap = Duration::from_secs_f32(1.0 / r.fps.max(1) as f32);
-            let rem = gap.saturating_sub(last_emit.elapsed()).as_nanos().div_ceil(1_000_000) as u32;
-            rem.clamp(2, if want_b { 16 } else { 40 })
+            let rem = (gap.saturating_sub(last_emit.elapsed()).as_nanos() / 100) as i64;
+            rem.clamp(10_000, if want_b { 160_000 } else { 400_000 })
         } else if req.is_some() && !want_b {
-            35
+            350_000
         } else if was_silent {
-            20
+            200_000
         } else {
-            12
+            120_000
         };
-        if let Some(t) = hr.as_ref().filter(|_| wait_ms <= 16) { t.sleep_ms(wait_ms); }
-        else { std::thread::sleep(Duration::from_millis(wait_ms as u64)); }
+        if let Some(t) = hr.as_ref().filter(|_| wait_100ns <= 170_000) { t.sleep_100ns(wait_100ns); }
+        else { std::thread::sleep(Duration::from_nanos((wait_100ns as u64).saturating_mul(100))); }
         while cap.GetNextPacketSize()? > 0 {
             let (mut p, mut n, mut fl) = (std::ptr::null_mut(), 0u32, 0u32);
             cap.GetBuffer(&mut p, &mut n, &mut fl, None, None)?;

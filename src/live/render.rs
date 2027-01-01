@@ -184,9 +184,13 @@ impl Channel {
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                while let Some(mut s) = queue.pull() {
-                    s.push('\n');
-                    if w.write_all(s.as_bytes()).is_err() {
+                let mut buf = Vec::new();
+                while let Some(s) = queue.pull() {
+                    buf.clear();
+                    buf.reserve(s.len() + 1);
+                    buf.extend_from_slice(s.as_bytes());
+                    buf.push(b'\n');
+                    if w.write_all(&buf).is_err() {
                         break;
                     }
                 }
@@ -323,14 +327,8 @@ fn session(r: File, output: File) -> io::Result<()> {
         }
         if line.starts_with(r#"{"t":"layer","#) {
             if layers {
-                if let Some(Msg {
-                    id: from,
-                    what: What::Layer(p),
-                }) = parse(&line)
-                {
-                    if from == id {
-                        renderer.submit(p);
-                    }
+                if let Some(p) = parse_layer_for(&line, &id) {
+                    renderer.submit(p);
                 }
             }
         } else if line.starts_with(r#"{"t":"paint","#) {
