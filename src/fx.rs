@@ -294,10 +294,31 @@ fn veil_note(h: HWND) -> String {
     let ok = unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut f)) }.is_ok();
     format!("样式 {:08X} 标记 {} 属性 {} 透明度 {a} 标志 {}", style(h) as u32, is_faded(h), ok, f.0)
 }
+/// vanish() 期间保护指定窗口的系统过渡开关不被 loosen()/tend() 提前恢复
+static QUIET_PINS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static QUIET_PINS_HAS: AtomicBool = AtomicBool::new(false);
+fn quiet_pinned(id: isize) -> bool {
+    QUIET_PINS_HAS.load(Ordering::Acquire) && QUIET_PINS.lock().unwrap().contains(&id)
+}
+fn pin_quiet(id: isize) {
+    let mut v = QUIET_PINS.lock().unwrap();
+    v.push(id);
+    QUIET_PINS_HAS.store(true, Ordering::Release);
+}
+fn unpin_quiet(id: isize) {
+    let mut v = QUIET_PINS.lock().unwrap();
+    if let Some(i) = v.iter().position(|x| *x == id) { v.remove(i); }
+    if v.is_empty() { QUIET_PINS_HAS.store(false, Ordering::Release); }
+}
+
 /// 关掉 / 恢复系统给这个窗口的过渡动画，免得两种动画重叠
 fn quiet(h: HWND, on: bool) -> bool {
-    // 预先关掉的一直关着，由 calm() 统一恢复
+    // 预先关掉的一直关着，由 calm() 统一恢复；若 vanish() 正持有保护锁，推迟恢复以免双动画叠加
     if !on {
+        if quiet_pinned(h.0 as isize) {
+            unsafe { let _ = SetPropW(h, QUIET, Some(HANDLE(1 as _))); }
+            return true;
+        }
         unsafe { let _ = RemovePropW(h, QUIET); }
         if calmed(h) { return true; }
     }
@@ -332,9 +353,18 @@ pub fn helper_back() {
     DULL.lock().unwrap().clear();
     DULL_HAS.store(false, Ordering::Release);
 }
-/// 离开作用域时必定恢复
-struct Quiet(HWND);
-impl Drop for Quiet { fn drop(&mut self) { if !prepped(self.0) { quiet(self.0, false); } } }
+/// 离开作用域时必定恢复；pin=true 表示保护期内阻止 loosen()/tend() 提前把系统过渡打开
+struct Quiet(HWND, bool);
+impl Quiet {
+    fn plain(h: HWND) -> Self { Quiet(h, false) }
+    fn pin(h: HWND) -> Self { pin_quiet(h.0 as isize); Quiet(h, true) }
+}
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        if self.1 { unpin_quiet(self.0.0 as isize); }
+        if !prepped(self.0) && !quiet_pinned(self.0.0 as isize) { quiet(self.0, false); }
+    }
+}
 struct Fade(HWND);
 impl Drop for Fade { fn drop(&mut self) { fade(self.0, false); } }
 
@@ -1611,9 +1641,19 @@ pub fn loosen(h: HWND) {
         let (x, y) = (p.x as f32, p.y as f32);
         if x < f.l || x > f.r || y < f.t - 8.0 * s || y > f.t + 48.0 * s { return; }
         SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (p.x as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 20, Some(&mut r));
-        if button_enabled(r as u32, (f.r - x) / s, ACTIONS.load(Ordering::Relaxed)) { return; }
+        if button_enabled_or_near_min(r as u32, (f.r - x) / s, ACTIONS.load(Ordering::Relaxed), || {
+            let mut nr = 0usize;
+            let px = (x + 18.0 * s) as i32;
+            SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (px as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 20, Some(&mut nr));
+            nr as u32
+        }) { return; }
     }
     release(h);
+}
+/// 部分自绘标题栏（如 Wails）视觉最小化按钮左侧边缘会误报 HTCAPTION：右侧紧邻 HTMINBUTTON 时保留 calm，交由 shrunk() 接管
+fn button_enabled_or_near_min(hit: u32, right: f32, mask: u32, probe_right: impl FnOnce() -> u32) -> bool {
+    if button_enabled(hit, right, mask) { return true; }
+    hit == HTCAPTION && (mask & MINIMIZE != 0) && right > 92.0 && right < 150.0 && probe_right() == HTMINBUTTON
 }
 /// 按的是最小化、关闭按钮。自绘标题栏多半答「客户区」，看离右边多远：右边第二个是最大化
 fn button_enabled(hit: u32, right: f32, mask: u32) -> bool {
@@ -3214,6 +3254,8 @@ struct Flight {
     wait: Option<Wait>,
     /// 替身还顶在原处：(替身 host 句柄, 我们的画面已经画了几帧)。上了屏再撤替身、开始收
     stand: Option<(isize, u32)>,
+    /// 最小化飞行期间延持系统过渡禁用锁，防止 Quiet 提前 Drop 放行原生缩小动画
+    quiet: Option<Quiet>,
 }
 impl Drop for Flight {
     /// 飞行动画无论正常收尾、启动失败还是 GPU 重置丢弃，仅撤掉它自己实际接管的替身实例
@@ -3225,7 +3267,7 @@ impl Drop for Flight {
 struct Wait { since: Instant, seen: Option<Instant>, tried: Option<Instant>, kind: &'static str, /** 我们还原它之前谁在前台 */ was: Option<HWND>, /** 什么时候请求的 */ asked: u32 }
 impl Flight {
     fn new(h: HWND, cap: Cap, b: Box4, s: Spot, rad: f32, back: bool) -> Flight {
-        Flight { h, cap, b, s, rad, back, k: 0.0, ms: span(back), turn: None, last: None, hold: None, shielded: false, faded: false, marked: false, tail: None, iconic: false, pause: false, dead: false, wait: None, stand: None }
+        Flight { h, cap, b, s, rad, back, k: 0.0, ms: span(back), turn: None, last: None, hold: None, shielded: false, faded: false, marked: false, tail: None, iconic: false, pause: false, dead: false, wait: None, stand: None, quiet: None }
     }
     /// 变形进度（0 是原样，1 是完全收进图标）和每毫秒的变化量。
     fn pose(&self) -> (f32, f32) {
@@ -3825,9 +3867,9 @@ impl Fx {
         }
         let Some(b) = frame(h) else { return skip(c, "取不到窗口边框") };
         let rad = Self::radius(h);
-        // 尽早关掉系统自带过渡动画，避免等待首帧捕获期间先闪一次原生动画
+        // 尽早关掉系统自带过渡动画，避免等待首帧捕获期间先闪一次原生动画；加保护锁防 loosen()/tend() 竞态恢复
         if !quiet(h, true) { return skip(c, "关不掉系统动画"); }
-        let _q = Quiet(h);
+        let mut q = Some(Quiet::pin(h));
         // 鼠标停在按钮上时已经在取它的画面了：直接用，不必从头等第一帧
         let mut cap = match self.warm.take().filter(|w| w.h == h) { Some(w) => w.cap, None => Cap::new(self.gpu.as_ref().unwrap(), h) };
         if !self.wait(&mut cap, 250, is_min && self.flights.is_empty())? { return skip(c, if cap.live.is_none() { "静态帧不可用" } else { "250 毫秒内没拿到窗口画面" }); }
@@ -3925,6 +3967,7 @@ impl Fx {
         let s = if minimized { peek(h.0 as isize); s } else { s.sunk() };
         let mut f = Flight::new(h, cap, b, s, rad, false);
         f.iconic = minimized;
+        if minimized { f.quiet = q.take(); }
         self.launch(f)?;
         Ok(())
     }
@@ -3977,7 +4020,7 @@ impl Fx {
             if open { shield_down(id, false); }
             return skip(c, "关不掉系统动画");
         }
-        let q = Quiet(h);
+        let q = Quiet::plain(h);
         let mut shielded = if open { shield_take(id) } else { false };
         if !open {
             if !faded && !stripper(h) { faded = fade(h, true); }
@@ -4025,7 +4068,7 @@ impl Fx {
         let grab = (((p.x as f32 - b.l) / b.w()).clamp(0.0, 1.0), ((p.y as f32 - b.t) / b.h()).clamp(0.0, 1.0));
         let mut j = Jelly::new(b, grab);
         let soft = 22.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
-        let quieted = quiet(h, true).then(|| Quiet(h));
+        let quieted = quiet(h, true).then(|| Quiet::plain(h));
         let paint = |g: &Gpu, cap: &Cap, j: &Jelly| g.lay(cap, (COLS * 2, ROWS * 2), soft, Self::radius(h), 0.28, 1.0, |u, v| j.pos(u, v));
         // 阴影也要画得下
         let room = |b: Box4| Some(RECT { left: (b.l - soft) as i32, top: (b.t - soft) as i32, right: (b.r + soft) as i32, bottom: (b.b + soft) as i32 });
@@ -4628,6 +4671,21 @@ mod tests {
         assert!(button_enabled(HTCLIENT, 20.0, CLOSE) && !button_enabled(HTCLIENT, 120.0, CLOSE));
         assert!(keeps(HTMINBUTTON, 60.0) && keeps(HTCLOSE, 60.0) && !keeps(HTMAXBUTTON, 20.0) && !keeps(HTCAPTION, 120.0));
         assert_eq!([20.0, 70.0, 120.0, 400.0].map(|x| keeps(HTCLIENT, x)), [true, false, true, false]);
+        // Wails 最小化按钮左侧边缘误报 HTCAPTION 时，向右探测命中 HTMINBUTTON 则保留 calm；远离按钮区域仍放开
+        assert!(button_enabled_or_near_min(HTCAPTION, 114.0, MINIMIZE | CLOSE, || HTMINBUTTON));
+        assert!(!button_enabled_or_near_min(HTCAPTION, 114.0, MINIMIZE | CLOSE, || HTCAPTION));
+        assert!(!button_enabled_or_near_min(HTCAPTION, 114.0, CLOSE, || HTMINBUTTON));
+        assert!(!button_enabled_or_near_min(HTCAPTION, 180.0, MINIMIZE | CLOSE, || HTMINBUTTON));
+        // 验证 QUIET_PINS 引用计数与解锁行为（使用不存在的哨兵值，不触碰真实窗口）
+        let id = -999_999isize;
+        assert!(!quiet_pinned(id));
+        pin_quiet(id);
+        pin_quiet(id);
+        assert!(quiet_pinned(id));
+        unpin_quiet(id);
+        assert!(quiet_pinned(id));
+        unpin_quiet(id);
+        assert!(!quiet_pinned(id));
     }
     /// 真的建一个窗口：cargo test live_release -- --ignored
     #[test] #[ignore]
