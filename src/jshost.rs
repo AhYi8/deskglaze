@@ -631,7 +631,7 @@ fn merge_layer_line(old: &str, new: &str) -> Option<String> {
             "alpha" | "blur" => valid_unit(v),
             "material" => valid_mat(v),
             "hit" | "level" => valid_text(v),
-            "draw" => v.is_array() || v.is_string() || v.is_null(),
+            "draw" => v.is_array() || v.is_string(),
             _ => true,
         };
         if apply {
@@ -2091,15 +2091,16 @@ mod tests {
         assert!(first.starts_with(r#"{"t":"layer","#), "{first}");
         assert!(first.contains("\"x\":0") && first.contains("\"y\":99"), "{first}");
         assert!(crate::live::parse(&first).is_some());
-        // 无效字段不覆盖有效状态、显式 null 仍可清除 alpha/blur、新补丁更新 x/y 时丢弃旧 mx/my
+        // 无效字段不覆盖有效状态、显式 null 仍可清除 alpha/blur、draw:null 不覆盖待发送绘图指令、新补丁更新 x/y 时丢弃旧 mx/my
         let m1 = merge_layer_line(
-            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":10,\"alpha\":0.25,\"blur\":0.5},\"mx\":5,\"my\":6}\n",
-            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":null,\"y\":20,\"alpha\":false,\"blur\":null}}\n",
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":10,\"alpha\":0.25,\"blur\":0.5,\"draw\":[\"rect 0 0 10 10 0 #ffffff\"]},\"mx\":5,\"my\":6}\n",
+            "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":null,\"y\":20,\"alpha\":false,\"blur\":null,\"draw\":null}}\n",
         ).unwrap();
         assert!(m1.starts_with(r#"{"t":"layer","#), "{m1}");
         match crate::live::parse(&m1).unwrap().what {
             crate::live::What::Layer(p) => {
                 assert_eq!((p.x, p.y, p.alpha, p.blur, p.motion), (Some(10.0), Some(20.0), Some(Some(0.25)), Some(None), None));
+                assert_eq!(p.draw.as_ref().map(Vec::len), Some(1));
             }
             _ => panic!("expected layer"),
         }
