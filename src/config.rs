@@ -150,7 +150,7 @@ opts! {
         recording_mode = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
-        bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
+        bar = true, st_battery = true, st_battery_green = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, cal_badges = false, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
@@ -935,6 +935,15 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_green_defaults_on_and_round_trips() {
+        let mut c = Config::parse("st_battery=1\nst_percent=1");
+        assert!(c.st_battery_green);
+        c.st_battery_green = false;
+        let c = Config::parse(&c.text());
+        assert!(!c.st_battery_green && c.st_percent && c.st_percent_pos == 1);
+    }
 
     #[test]
     fn battery_percent_position_survives_upgrade_and_toggle() {

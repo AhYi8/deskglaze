@@ -1989,6 +1989,7 @@ impl App {
             if self.cfg.st_percent {
                 r.pick(t!("set.battery.percent.position"), "st_percent_pos", &[t!("set.battery.percent.inside"), t!("set.battery.percent.outside")]);
             }
+            r.flip(t!("set.battery.green"), "st_battery_green");
         }
         r.flip(t!("set.net"), "st_net");
         r.flip(t!("set.volume"), "st_volume");

@@ -796,7 +796,7 @@ impl App {
             match &p.d {
                 D::Clock(a, z) => (a, z).hash(&mut m),
                 D::Text(t, bold, _) => (t, bold).hash(&mut m),
-                D::Status { .. } => (st.battery, c.st_percent, c.st_percent_pos, st.net as u8, vol_glyph(st.vol)).hash(&mut m),
+                D::Status { .. } => (st.battery, c.st_battery_green, c.st_percent, c.st_percent_pos, st.net as u8, vol_glyph(st.vol)).hash(&mut m),
                 D::Desks => st.desks.hash(&mut m),
                 D::Bell(n) => (*n > 0, c.dnd).hash(&mut m),
                 D::Ime => self.ime_key().map(|k| k.0).hash(&mut m),
@@ -1061,7 +1061,7 @@ impl App {
                                     g.text(label, R::new(k, y, w - 3.0 / s, bh), f - 1.0, false, Al::R, fg);
                                     k += w;
                                 }
-                                battery(g, R::new(k, y, BATTERY_SLOT, bh), s, state, c.st_percent && outside.is_none(), fg);
+                                battery(g, R::new(k, y, BATTERY_SLOT, bh), s, state, c.st_percent && outside.is_none(), c.st_battery_green, fg);
                                 k += BATTERY_SLOT;
                             }
                             if c.st_net {
@@ -1815,16 +1815,19 @@ fn battery_frame(cx: f32, cy: f32, s: f32) -> R {
     R::new((cx * s - w * 0.55).round() / s, (cy * s - h * 0.5).round() / s, w / s, h / s)
 }
 
-fn battery(g: &Gfx, slot: R, s: f32, (p, ac): (u8, bool), percent: bool, fg: C) {
+fn battery(g: &Gfx, slot: R, s: f32, (p, ac): (u8, bool), percent: bool, green_on_ac: bool, fg: C) {
     let (x, y) = (slot.x + slot.w * 0.5, slot.y + slot.h * 0.5);
     let frame = battery_frame(x, y, s);
     let u = frame.w / 36.0;
     let (cx, cy) = (frame.x + frame.w * 0.5, frame.y + frame.h * 0.5);
     let p = p.min(100);
-    let light = crate::wall::lum(fg.b, fg.g, fg.r) > 0.5;
+    let green = ac && green_on_ac;
+    // 接电绿色是亮底，内置数字和小闪电需在电量分界两侧都能看清。
+    let light = green || crate::wall::lum(fg.b, fg.g, fg.r) > 0.5;
     // 空槽跟随前景色淡化，避免在浅色主题下与电量同色。内置数字需要不透明的衬底。
     let empty = if percent { rgba(if light { 0xADADB1 } else { 0x68686D }, 1.0) } else { opacity(fg, 0.30) };
-    let charge = if !ac && p <= 20 { rgba(if light { 0xFF6056 } else { 0xBC292B }, 1.0) }
+    let charge = if green { rgba(0x31C95B, 1.0) }
+        else if !ac && p <= 20 { rgba(if light { 0xFF6056 } else { 0xBC292B }, 1.0) }
         else if percent { rgba(if light { 0xFFFFFF } else { 0x151517 }, 1.0) } else { fg };
     g.fill(R::new(cx + 19.5 * u, cy - 3.5 * u, 2.5 * u, 7.0 * u), 1.25 * u, opacity(fg, 0.55));
 
@@ -1893,6 +1896,31 @@ fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn battery_green_only_changes_plugged_in_fill() {
+        use super::{battery, Gfx, R, Surface, RENDER_CPU};
+        let mut g = Gfx::new(RENDER_CPU).unwrap();
+        let mut surf = Surface::bare(windows::core::w!("STATIC"), false, 1.5).unwrap();
+        surf.place(0, 0, 60, 45);
+        for dark in [false, true] {
+            g.dark = dark;
+            for inside in [false, true] {
+                let draw = |state, green| {
+                    assert!(surf.draw_hidden(&g, 255, |g| {
+                        battery(g, R::new(0., 0., 40., 30.), 1.5, state, inside, green, g.fg());
+                    }));
+                    surf.pixels().unwrap()
+                };
+                let has_green = |px: &[u8]| px.chunks_exact(4).any(|p| p == [0x5B, 0xC9, 0x31, 255]);
+                for p in [15, 80, 100] {
+                    assert!(has_green(&draw((p, true), true)));
+                    assert!(!has_green(&draw((p, true), false)));
+                    assert_eq!(draw((p, false), true), draw((p, false), false));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn battery_keeps_contrast_and_fits_short_bar() {
         use super::{battery, Gfx, R, Surface, RENDER_CPU};
         let mut g = Gfx::new(RENDER_CPU).unwrap();
@@ -1905,13 +1933,13 @@ mod tests {
             g.pal = pal;
             assert!(surf.draw_hidden(&g, 255, |g| {
                 g.fill(slot, 0., g.base(1.));
-                battery(g, slot, 0.75, (50, false), false, g.fg());
+                battery(g, slot, 0.75, (50, false), false, true, g.fg());
             }));
             let px = surf.pixels().unwrap();
             let green = |x: usize| px[(15 * 60 + x) * 4 + 1];
             assert!(green(36) > green(20) + 60, "palette {pal}");
         }
-        assert!(surf.draw_hidden(&g, 255, |g| battery(g, slot, 0.75, (60, true), false, g.fg())));
+        assert!(surf.draw_hidden(&g, 255, |g| battery(g, slot, 0.75, (60, true), false, true, g.fg())));
         let px = surf.pixels().unwrap();
         for (y, row) in px.chunks_exact(60 * 4).enumerate() {
             if !(6..24).contains(&y) { assert!(row.iter().all(|&v| v == 0), "row {y}"); }
