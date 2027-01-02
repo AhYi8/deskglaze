@@ -1,5 +1,9 @@
-/** DeskGlaze API 12. Add a triple-slash reference to this file in main.js. */
+/** DeskGlaze API 12 (frozen integer floor; see docs/capabilities.md). Add a triple-slash reference to this file in main.js. */
+// BEGIN GENERATED:capabilities
 type DGPermission = 'net'|'run'|'window'|'media'|'layer'|'layout'|'ipc'|'bus'|'audio'|'clipboard'|'apps'|'files'|'wallpaper'|'island'|'notifications'|'manage'|'devices'|'sound'|'calendar'|'spectrum'|'waveform';
+type DGCapability = 'js.runtime'|'theme.look'|'control.widget'|'replaces.module'|'search.provider'|'layer.host'|'layout.metrics'|'icons.pack'|'slot.tray-child'|'ipc.bridge'|'dock.poke'|'layer.material'|'island.provider'|'commands.register'|'bus.service'|'sound.play'|'calendar.read'|'spectrum.basic'|'layer.visibility'|'media.progress'|'media.cover'|'spectrum.detailed'|'spectrum.waveform'|'canvas.commands';
+type DGCapStatus = 'experimental'|'stable'|'deprecated';
+// END GENERATED:capabilities
 type DGAction = {act:string;text:string};
 type DGItem = {text?:string; compactText?:string; priority?:number; sub?:string; icon?:string; color?:string; act?:string; value?:string|number; open?:string; args?:string; [k:string]:unknown};
 type DGActivity = DGItem & {level?:'active'|'urgent'|'passive'; bare?:boolean; w?:number; draw?:string[]};
@@ -87,6 +91,7 @@ type DGEventMap = {
 };
 declare const desk: {
   id:string;instance:string;lang:string;dark:boolean;api:number;settings:Record<string,string>;permissions:readonly DGPermission[];
+  capabilities:{has(name:DGCapability|(string&{})):boolean;list():readonly string[]};
   on<K extends keyof DGEventMap>(event:K,fn:(e:DGEventMap[K])=>unknown):()=>void;
   on(event:'spectrum',options:DGSpectrumOptions,fn:(frame:DGSpectrumFrame)=>unknown):()=>void;
   on(event:string,fn:(e:any)=>unknown):()=>void;

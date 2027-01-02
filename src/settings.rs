@@ -3438,7 +3438,7 @@ impl App {
             r.end();
         }
         if !x.err.is_empty() { r.note(&x.err); }
-        if x.too_new() && x.err.is_empty() { r.note(t!("set.plugins.old")); }
+        if x.err.is_empty() { if let Some(why) = x.too_new_reason() { r.note(&why); } }
         if !x.perms.is_empty() { r.note(&t!("set.plugins.perms", plugin::perm_text(&x.perms))); } else if !x.js.is_empty() { r.note(t!("set.plugins.noperms")); }
         if x.search { r.note(t!("set.plugins.search")); }
         if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); r.note(t!("set.plugins.raw")); }

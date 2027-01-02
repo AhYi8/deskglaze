@@ -1529,7 +1529,10 @@ struct HostLine<'a> {
     #[serde(borrow)] dir: std::borrow::Cow<'a, str>,
     #[serde(borrow)] file: std::borrow::Cow<'a, str>,
     pipe: Option<usize>,
-    perms: Vec<String>, rev: u32, level: u32, quiet: bool, bridge: bool,
+    perms: Vec<String>,
+    #[serde(default)] req: Vec<String>,
+    #[serde(default)] opt: Vec<String>,
+    rev: u32, level: u32, quiet: bool, bridge: bool,
     #[serde(borrow)]
     data: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
@@ -1603,13 +1606,14 @@ impl Host {
         }
         let Ok(msg) = serde_json::from_str::<HostLine<'_>>(l) else { return };
         let Some(data) = msg.body() else { return };
-        let HostLine { t, id, name, dir, file, perms, rev, level, quiet, bridge, layout, pipe, .. } = msg;
+        let HostLine { t, id, name, dir, file, perms, req, opt, rev, level, quiet, bridge, layout, pipe, .. } = msg;
         let (id, name, file, dir, data) = (&*id, &*name, &*file, &*dir, &*data);
         match t.as_ref() {
             "load" => {
                 self.unload(id);
                 self.gen += 1;
-                let platform=(level>=11).then(||Box::new(platform::State::new(id,self.gen,self.tx.clone(),quiet)));
+                let needs_platform = crate::plugin::Plugin::needs_platform_for(level, &req, &opt);
+                let platform = needs_platform.then(|| Box::new(platform::State::new(id, self.gen, self.tx.clone(), quiet)));
                 let layout = if bridge {
                     layout.and_then(|r| serde_json::from_str::<crate::layer::Layout>(r.get()).ok())
                 } else {
@@ -1617,8 +1621,8 @@ impl Host {
                 };
                 let mut renderer = layout.and_then(|layout| {
                     let (tx,gen) = (self.tx.clone(), self.gen);
-                    crate::layer::Renderer::new(id.into(), dir.into(), level >= 8,
-                        level >= 11 && perms.iter().any(|p| p == "files"), layout, false,
+                    crate::layer::Renderer::new(id.into(), dir.into(), level >= 8 || crate::plugin::Plugin::has_declared(&req, &opt, "dock.poke"),
+                        needs_platform && perms.iter().any(|p| p == "files"), layout, false,
                         move |out| {
                             if let crate::layer::Output::Pixels(frame) = out {
                                 let _ = crate::live::render::write_frame(&mut std::io::stdout().lock(), frame);
@@ -3004,5 +3008,79 @@ mod tests {
         let (gc4m, s2) = run_case(Some(4 << 20), false);
         let (obj2m, s3) = run_case(Some(2 << 20), true);
         println!("SPEC_BENCH bytes={} default_gc_us={gc256:.2} gc2m_us={gc2m:.2} gc4m_us={gc4m:.2} native_obj_2m_us={obj2m:.2} sinks=({s0},{s1},{s2},{s3})", msg.len());
+    }
+    #[test]
+    fn capabilities_runtime_and_compat_fixtures() {
+        let caps = crate::plugin::capabilities::supported_names();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut t = T::new("caps-compat");
+        let load_cap = |t: &mut T, id: &str, src: &str, perms: &[&str], level: u32| {
+            std::fs::write(t.dir.join(format!("{id}.js")), src).unwrap();
+            let msg = serde_json::json!({
+                "t": "load", "id": id, "dir": t.dir, "file": format!("{id}.js"),
+                "data": t.dir.join("data"), "lang": "zh", "perms": perms,
+                "caps": caps, "level": level, "api": 12
+            });
+            t.send(&msg.to_string())
+        };
+        let cases: &[(u32, &[&str], &str)] = &[
+            (4, &[], "ok:api4:function"),
+            (5, &["layer", "layout"], "ok:api5:true"),
+            (7, &["ipc"], "ok:api7:true"),
+            (8, &[], "ok:api8:true"),
+            (9, &["layer"], "ok:api9:true"),
+            (10, &["bus"], "ok:api10:true"),
+            (11, &["sound", "calendar", "spectrum"], "ok:api11:true"),
+            (12, &["spectrum", "waveform", "layer", "media"], "ok:api12:true"),
+        ];
+        for &(ver, perms, want) in cases {
+            let src = std::fs::read_to_string(root.join(format!("tests/fixtures/api-compat/api-{ver}/main.js"))).unwrap();
+            let out = load_cap(&mut t, &format!("api-{ver}"), &src, perms, ver);
+            assert!(out.contains(want), "api-{ver}: {out}");
+        }
+        let ok_src = std::fs::read_to_string(root.join("tests/fixtures/api-compat/cap-ok/main.js")).unwrap();
+        let out = load_cap(&mut t, "cap-ok", &ok_src, &["spectrum"], 12);
+        assert!(out.contains("ok:cap:true:false:true"), "{out}");
+
+        let opt_src = std::fs::read_to_string(root.join("tests/fixtures/api-compat/cap-optional-missing/main.js")).unwrap();
+        let out = load_cap(&mut t, "cap-opt", &opt_src, &[], 12);
+        assert!(out.contains("ok:opt:false"), "{out}");
+
+        let demo_src = std::fs::read_to_string(root.join("examples/plugins/cap-demo/main.js")).unwrap();
+        let out = load_cap(&mut t, "cap-demo", &demo_src, &["spectrum"], 12);
+        assert!(out.contains("CAP:LIVE"), "{out}");
+        let out_no_perm = load_cap(&mut t, "cap-demo-noperm", &demo_src, &[], 12);
+        assert!(out_no_perm.contains("CAP:BASIC"), "{out_no_perm}");
+
+        // 不写 api=（level=0）时，仅凭 requires= / optional= 也应启用对应运行时能力
+        let zero_src = "const off = desk.media.onSpectrum({bands:32,fps:30}, ()=>{}); desk.sub('ok:zero:' + typeof off + ':' + desk.capabilities.has('spectrum.detailed')); off();";
+        std::fs::write(t.dir.join("zero.js"), zero_src).unwrap();
+        let zero_msg = serde_json::json!({
+            "t": "load", "id": "zero", "dir": t.dir, "file": "zero.js",
+            "data": t.dir.join("data"), "lang": "zh", "perms": ["spectrum", "layer", "media"],
+            "caps": caps, "req": ["js.runtime", "layer.host", "spectrum.detailed", "canvas.commands"],
+            "opt": ["media.cover"], "level": 0, "api": 12
+        });
+        let zero_out = t.send(&zero_msg.to_string());
+        assert!(zero_out.contains("ok:zero:function:true"), "{zero_out}");
+
+        // 若宿主不支持（caps 为空），即使 req 声明了 spectrum.detailed 也不得暴露详细频谱 API
+        let gated_src = "try { desk.media.onSpectrum({bands:32,fps:30}, ()=>{}); desk.sub('bad:exposed'); } catch(e) { desk.sub('ok:gated:' + e.message); }";
+        std::fs::write(t.dir.join("gated.js"), gated_src).unwrap();
+        let gated_msg = serde_json::json!({
+            "t": "load", "id": "gated", "dir": t.dir, "file": "gated.js",
+            "data": t.dir.join("data"), "lang": "zh", "perms": ["spectrum"],
+            "caps": [], "req": ["spectrum.detailed"], "opt": [], "level": 0, "api": 12
+        });
+        let gated_out = t.send(&gated_msg.to_string());
+        assert!(gated_out.contains("ok:gated:requires API 12"), "{gated_out}");
+
+        // 端到端校验 Plugin::load_msg 线格式可直接驱动 JS 运行时
+        let mut p = crate::plugin::test_plugin("wire", "requires=js.runtime,spectrum.detailed\noptional=media.cover\njs=main.js\npermissions=spectrum,layer,media");
+        p.dir = t.dir.clone();
+        p.js = "zero.js".into();
+        let raw = format!("{{\"t\":\"load\",\"id\":\"wire\",{}}}", p.load_msg(&[]));
+        let wire_out = t.send(&raw);
+        assert!(wire_out.contains("ok:zero:function:true"), "{wire_out}");
     }
 }

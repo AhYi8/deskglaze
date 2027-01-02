@@ -20,7 +20,7 @@ impl App {
     }
     fn plugin_request(&mut self,id:&str,req:&V)->Result<V,&'static str> {
         let p=self.plugins.list.iter().find(|p|p.on && p.id==id && !p.too_new()).ok_or("inactive")?;
-        if p.api>=11 && matches!(req["method"].as_str(),Some("calendar"|"watch"|"notice"|"service"|"discover")){
+        if p.needs_platform() && matches!(req["method"].as_str(),Some("calendar"|"watch"|"notice"|"service"|"discover")){
             return self.platform_request(id,req);
         }
         let require=|perm:&str|if p.may(perm){Ok(())}else{Err("permission denied")};

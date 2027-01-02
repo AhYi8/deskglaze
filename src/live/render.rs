@@ -125,11 +125,16 @@ impl Channel {
             level: u32,
             #[serde(default)]
             perms: Vec<String>,
+            #[serde(default)]
+            req: Vec<String>,
+            #[serde(default)]
+            opt: Vec<String>,
         }
         let info: Options = serde_json::from_str(&format!("{{{rest}}}"))?;
+        let needs_platform = crate::plugin::Plugin::needs_platform_for(info.level, &info.req, &info.opt);
         let layers = info.perms.iter().any(|p| p == "layer");
-        let files = info.level >= 11 && info.perms.iter().any(|p| p == "files");
-        let wide = info.level >= 8;
+        let files = needs_platform && info.perms.iter().any(|p| p == "files");
+        let wide = info.level >= 8 || crate::plugin::Plugin::has_declared(&info.req, &info.opt, "dock.poke");
         let feed = Arc::new(Feed::new(256, 4 << 20));
         feed.send(&format!(r#"{{"id":{},"dir":{},"layout":{layout},"layers":{layers},"files":{files},"wide":{wide},"repeated_rows":true}}"#,quote(id),quote(&info.dir)));
         Ok(Arc::new(Self {

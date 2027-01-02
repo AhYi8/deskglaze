@@ -26,7 +26,7 @@ struct Category { name: String, en: String }
 pub struct Item { id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>, #[serde(default)] about: BTreeMap<String, Vec<String>>, #[serde(default)] notes: BTreeMap<String, Vec<String>>, releases: Vec<Release> }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, #[serde(default)] news: BTreeMap<String, Vec<String>>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
+struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, #[serde(default)] requires: Option<Vec<String>>, #[serde(default)] news: BTreeMap<String, Vec<String>>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Source { /** 老插件：插件仓库里固定的提交 */ Legacy { repo: String, #[serde(rename = "ref")] at: String }, /** 作者自己仓库的发布 */ GithubRelease { repo: String, tag: String } }
@@ -64,12 +64,12 @@ impl Release {
         from && pack && (1..=20).contains(&self.files.len()) && self.files.iter().try_fold(0usize, |a, f| a.checked_add(f.size)).is_some_and(|n| n <= TOTAL) && self.files.iter().all(|f| f.ok(TOTAL) && names.insert(f.name.to_ascii_lowercase())) && names.contains("plugin.ini")
     }
     /// 这个程序能用
-    fn fits(&self) -> bool { !plugin::above(self.api) && self.min_app.as_ref().is_none_or(|v| crate::update::ver(v).is_some_and(|v| v <= crate::update::mine())) && self.permissions.iter().all(|p| PERMS.contains(&p.as_str())) && self.capabilities.iter().all(|p| CAPS.contains(&p.as_str())) }
+    fn fits(&self) -> bool { !plugin::above(self.api) && self.min_app.as_ref().is_none_or(|v| crate::update::ver(v).is_some_and(|v| v <= crate::update::mine())) && self.permissions.iter().all(|p| PERMS.contains(&p.as_str())) && self.capabilities.iter().all(|p| CAPS.contains(&p.as_str())) && self.requires.as_ref().is_none_or(|req| req.iter().all(|c| plugin::capabilities::supported(c))) }
 }
 
 /// 选中的那个版本
 #[derive(Clone, Debug, PartialEq)]
-pub struct Pick { pub source: Source, pub pack: File, pub caps: Vec<String>, /** 比装着的那个多要的权限和能力 */ pub more: Vec<String> }
+pub struct Pick { pub source: Source, pub pack: File, pub caps: Vec<String>, /** 索引声明的必需能力；None 表示旧索引未带此字段 */ pub requires: Option<Vec<String>>, /** 比装着的那个多要的权限和能力 */ pub more: Vec<String> }
 impl Pick {
     pub fn repo(&self) -> &str { match &self.source { Source::Legacy { repo, .. } | Source::GithubRelease { repo, .. } => repo } }
     fn mirror(&self, id: &str, name: &str) -> String {
@@ -125,7 +125,7 @@ impl StoreDoc {
                 id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 400), about: say_list(&p.about, 8, 400), notes: say_list(&p.notes, 6, 320), news: say_list(&r.news, 6, 320), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
                 run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), version_key: plugin::ver_key(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
                 best: self.featured.iter().position(|x| *x == p.id), installs: self.installs.get(&p.id).copied().unwrap_or(0), touched: false, perms: plugin::perms(&r.permissions.join(",")), files: r.files.iter().map(Asset::file).collect(), icon: picture(&r.icon), preview: picture(&r.preview), have: Have::No,
-                pick: Some(Pick { source: r.source.clone(), pack: r.package.file(), caps: r.capabilities.clone(), more: vec![] }),
+                pick: Some(Pick { source: r.source.clone(), pack: r.package.file(), caps: r.capabilities.clone(), requires: r.requires.clone(), more: vec![] }),
             })
         }).collect()
     }
@@ -231,7 +231,7 @@ fn honest(e: &Entry, p: &Pick, files: &Files) -> bool {
     s.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).all(|(k, v)| {
         let (k, v) = (k.trim().split('.').next().unwrap_or(""), v.trim());
         let has = |c: &str| v.is_empty() || p.caps.iter().any(|x| x == c);
-        match k { "api" => v.parse::<u32>().is_ok_and(|n| n <= e.api), "permissions" => plugin::perms(v).iter().all(|x| e.perms.contains(x)), "run" => has("run"), "js" => has("js"), _ => true }
+        match k { "api" => v.parse::<u32>().is_ok_and(|n| n <= e.api), "permissions" => plugin::perms(v).iter().all(|x| e.perms.contains(x)), "requires" => p.requires.as_ref().is_none_or(|want| plugin::capabilities::parse_list(v).iter().all(|x| want.contains(x))), "run" => has("run"), "js" => has("js"), _ => true }
     })
 }
 
@@ -598,5 +598,45 @@ mod tests {
         let ok = |s: &str| { let f = vec![file("plugin.ini", s)]; let mut e = entry("1.0.0", &f); e.api = 4; honest(&e, e.pick.as_ref().unwrap(), &f) };
         assert!(ok("name=a\napi=4\njs=main.js\n") && ok("run=\n"));
         for s in ["api=5", "permissions=net", "run=x.ps1", "run.en=x.ps1", "permissions.zh = run", "api=x"] { assert!(!ok(s), "{s}"); }
+        // 新索引显式带 requires 时，plugin.ini 声明的必需能力不能超出索引
+        let f = vec![file("plugin.ini", "name=a\napi=4\nrequires=js.runtime,x-future.cap\n")];
+        let mut e = entry("1.0.0", &f);
+        e.api = 4;
+        e.pick.as_mut().unwrap().requires = Some(vec!["js.runtime".into()]);
+        assert!(!honest(&e, e.pick.as_ref().unwrap(), &f));
+        e.pick.as_mut().unwrap().requires = Some(vec!["js.runtime".into(), "x-future.cap".into()]);
+        assert!(honest(&e, e.pick.as_ref().unwrap(), &f));
+        // 旧索引不带 requires 字段时保持兼容
+        e.pick.as_mut().unwrap().requires = None;
+        assert!(honest(&e, e.pick.as_ref().unwrap(), &f));
+    }
+    #[test]
+    fn requires_and_min_app_gate_listing() {
+        let d_req_bad = doc(|v| {
+            v["plugins"][0]["releases"][0]["api"] = json!(12);
+            v["plugins"][0]["releases"][0]["requires"] = json!(["x-future.demo"]);
+        });
+        assert!(d_req_bad.list("zh")[0].too_new());
+
+        let d_opt_ok = doc(|v| {
+            v["plugins"][0]["releases"][0]["api"] = json!(12);
+            v["plugins"][0]["releases"][0]["requires"] = json!(["js.runtime"]);
+            v["plugins"][0]["releases"][0]["optional"] = json!(["x-future.demo"]);
+        });
+        assert!(!d_opt_ok.list("zh")[0].too_new());
+
+        let d_min_app = doc(|v| {
+            v["plugins"][0]["releases"][0]["api"] = json!(12);
+            v["plugins"][0]["releases"][0]["minApp"] = json!("9.9.9");
+        });
+        assert!(d_min_app.list("zh")[0].too_new());
+
+        // 显式 null 的 optional 与空 requires 数组均不得破坏索引解析或放行逻辑
+        let d_null_opt = doc(|v| {
+            v["plugins"][0]["releases"][0]["api"] = json!(12);
+            v["plugins"][0]["releases"][0]["requires"] = json!([]);
+            v["plugins"][0]["releases"][0]["optional"] = Value::Null;
+        });
+        assert!(!d_null_opt.list("zh")[0].too_new());
     }
 }

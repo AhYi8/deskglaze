@@ -3,7 +3,7 @@ name: test
 on:
   push:
     branches: [main]
-    paths: ["src/**", "lang/**", "tests/**", "tools/**", "release.conf", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
+    paths: ["src/**", "lang/**", "sdk/**", "docs/capabilities.md", "tests/**", "tools/**", "release.conf", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
   pull_request:
 permissions:
   contents: read
@@ -37,5 +37,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: node tools/capabilities.mjs --check
       - run: node --test tools/release/donors.test.mjs tools/release/distribute.test.mjs
       - run: python3 tests/assistant_status.py

@@ -2,7 +2,13 @@
 (function(api) {
 'use strict';
 const {desk,n,i,call,rpc,on,toBytes,registerSpectrum}=api;
+const declared=new Set([...(i.req??[]),...(i.opt??[])]);
+const supportedCaps=new Set(i.caps??[]);
+const hasCap=name=>declared.has(name)&&supportedCaps.has(name);
 const api12=i.level>=12;
+const specDetailed=api12||hasCap('spectrum.detailed')||hasCap('spectrum.waveform');
+const mediaProgress=api12||hasCap('media.progress');
+const layerVis=api12||hasCap('layer.visibility');
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
   return v;
@@ -123,14 +129,14 @@ const onSpecEvent=(d,scaled,shared)=>{
     }
   }
 };
-if(api12)registerSpectrum(onSpecEvent);
+if(specDetailed)registerSpectrum(onSpecEvent);
 function syncSpec(){
   let bands=8,fps=1,wave=false;
   for(const s of specSubs){bands=Math.max(bands,s.bands);fps=Math.max(fps,s.fps);wave||=s.wave;}
   syncWatch('spectrum.detail',specSubs.size>0,{bands,fps,wave});
 }
 function watchSpectrum(opts,fn){
-  if(!api12)throw Error('requires API 12');
+  if(!specDetailed)throw Error('requires API 12');
   if(!desk.permissions.includes('spectrum'))throw Error('permission denied');
   if(typeof fn!=='function')throw TypeError('function expected');
   const sub={
@@ -145,7 +151,7 @@ desk.on=(name,a,b)=>{
   if(name==='spectrum'&&a&&typeof a==='object')return watchSpectrum(a,b);
   const snapshot=name==='media.progress'||name==='layer.visibility';
   if(snapshot){
-    if(!api12)throw Error('requires API 12');
+    if(name==='media.progress'?!mediaProgress:!layerVis)throw Error('requires API 12');
     if(!desk.permissions.includes(name==='media.progress'?'media':'layer'))throw Error('permission denied');
   }
   const first=!on.get(name)?.length, off=listen(name,a);
@@ -159,7 +165,7 @@ desk.on=(name,a,b)=>{
   };
 };
 desk.media.onSpectrum=(a,b)=>typeof a==='function'?desk.on('spectrum',a):watchSpectrum(a,b);
-if(api12)desk.media.onProgress=fn=>desk.on('media.progress',fn);
+if(mediaProgress)desk.media.onProgress=fn=>desk.on('media.progress',fn);
 const expose=desk.plugins.expose;
 desk.plugins.expose=(name,allow,handler,version=1)=>{
   key(name);
@@ -328,7 +334,7 @@ desk.layer.animate=(name,target,opts={})=>{
     return Object.fromEntries(keys.map(a=>[a,start[a]+(target[a]-start[a])*k]));
   });
 };
-if(api12)desk.layer.onVisibility=fn=>desk.on('layer.visibility',fn);
+if(layerVis)desk.layer.onVisibility=fn=>desk.on('layer.visibility',fn);
 desk.animation={cancel,sprite(name,{image,columns,rows=1,fps=12,loop=false}){
   const count=columns*rows,s=states.get(name);
   if(!s?.w||!s.h||!Number.isInteger(count)||count<1||count>1024||!Number.isInteger(rows)||!Number.isInteger(columns)||rows<1||columns<1||columns>64||rows>64)throw Error('sprite dimensions');

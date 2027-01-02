@@ -191,9 +191,12 @@ const ui={
     return {update(patch){Object.assign(state,patch);draw();},close(){off();desk.layer(name,null);}};
   }
 };
+const capList = Object.freeze([...(i.caps??[])]);
+const capSet = new Set(capList);
 const desk = {
   webview:{open:(name,w=720,h=480)=>n.web(S(name),w,h), close:()=>n.web("",0,0)},
   ui, permissions: Object.freeze([...(i.perms??[])]),
+  capabilities: Object.freeze({has:name=>typeof name==='string'&&capSet.has(name), list:()=>capList}),
   system: {stats:()=>rpc("stats"),power:()=>native("power"),disk:(letter="C")=>native("disk",letter),
     desktop:()=>rpc("desktop"),screens:()=>native("screens"),network:()=>rpc("network")},
   devices:{microphoneMuted:v=>native("mic",v),radio:(device,on)=>native("radio",device+":"+(on?"on":"off"))},

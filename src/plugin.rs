@@ -24,11 +24,13 @@ pub const MENU: usize = 30;
 /// 10 起提供公共灵动岛、命令、独立进程、跨插件服务和原生能力。
 /// 11 起提供音效、桌面自动化、拖放、服务发现与流式连接。
 /// 12 起 desk.media.onSpectrum(opts, fn) 支持按需 4096 点 RFFT（最高 256 段）频谱与可选波形，画布支持主题色@alpha、渐变、柔光、rrect、curve、cover 原生专辑封面及紧凑批量原语（bars/rbars/mgrid/curveu），图层发送 cover 遮挡事件。
+/// 该整数门槛现已冻结于 12；新增能力请通过 sdk/capabilities.json 与 requires=/optional= 声明，见 docs/capabilities.md。
 pub const API: &str = "12";
 pub const MAC_NAMES: &str = "macos-zh";
 const MAC_MANIFEST: &str = include_str!("../examples/plugins/macos-zh/plugin.ini");
 /// 中文命名沿用原来的启用记录，只在外观主题中管理。
 pub fn listed(id: &str) -> bool { id != MAC_NAMES }
+pub mod capabilities;
 mod extensions;
 mod activities;
 mod bridge;
@@ -396,6 +398,10 @@ pub struct Plugin {
     pub api: u32,
     /// 声明的权限：net、run、window
     pub perms: Vec<String>,
+    /// 必需具名能力（requires=）：任一项不受宿主支持时拒绝加载
+    pub requires: Vec<String>,
+    /// 可选具名能力（optional=）：用于声明和自检降级
+    pub optional: Vec<String>,
     /// 常驻脚本的文件名
     pub js: String,
     /// 清单里 control= 写的，在控制中心里的形状；以及脚本给的内容
@@ -640,6 +646,8 @@ impl Plugin {
                 "tag" => p.tag = v.into(),
                 "version" => { p.version = ver(v); p.version_key = ver_key(v); }
                 "api" => p.api = n,
+                "requires" => p.requires = capabilities::parse_list(v),
+                "optional" => p.optional = capabilities::parse_list(v),
                 "permissions" => {
                     p.perms = perms(v);
                     for name in v.split(',').map(str::trim).filter(|n|!n.is_empty() && !PERMISSIONS.contains(n)) { p.ext.diagnostics.push(format!("permissions: {name}")); }
@@ -697,7 +705,7 @@ impl Plugin {
         // 读完权限再限制脚本回写，所有语言的声明都要看。默认值和主人在设置里填的值照常展开。
         let run = p.may("run");
         for (_, v) in lines().filter(|(k, _)| match k.split('.').next() {
-            Some("permissions" | "provides" | "contribute" | "instance" | "command" | "isolate" | "background" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "cover_wheel" | "cover_player" | "cover_hide" | "anim" | "place" | "text") => true,
+            Some("permissions" | "requires" | "optional" | "provides" | "contribute" | "instance" | "command" | "isolate" | "background" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "cover_wheel" | "cover_player" | "cover_hide" | "anim" | "place" | "text") => true,
             Some("menu" | "ui") => !run,
             _ => false,
         }) {
@@ -776,11 +784,14 @@ impl Plugin {
     fn vals(&self, sets: &[(String, String, String)]) -> Vec<(String, String)> {
         self.fields.iter().map(|f| (f.key.clone(), sets.iter().find(|s| s.0 == self.id && s.1 == f.key).map_or(&f.def, |s| &s.2).clone())).collect()
     }
-    fn load_msg(&self, sets: &[(String, String, String)]) -> String {
+    pub(crate) fn load_msg(&self, sets: &[(String, String, String)]) -> String {
         use crate::live::{object, quote};
         let v = self.vals(sets);
-        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"cancel\":{},\"perms\":[{}],\"level\":{},\"quiet\":{},\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
-            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), quote(t!("island.cancel")), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","), self.api, self.ext.muted || self.ext.quiet)
+        let caps = capabilities::supported_names().into_iter().map(quote).collect::<Vec<_>>().join(",");
+        let req = self.requires.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+        let opt = self.optional.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"cancel\":{},\"perms\":[{}],\"caps\":[{}],\"req\":[{}],\"opt\":[{}],\"level\":{},\"quiet\":{},\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
+            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), quote(t!("island.cancel")), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","), caps, req, opt, self.api, self.ext.muted || self.ext.quiet)
     }
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
@@ -790,6 +801,23 @@ impl Plugin {
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     pub(crate) fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
+    /// 插件显式声明了某项受宿主支持的具名能力（requires 或 optional），用于摆脱对 api= 整数门槛的硬依赖
+    pub(crate) fn has_declared(req: &[String], opt: &[String], name: &str) -> bool {
+        (req.iter().any(|c| c == name) || opt.iter().any(|c| c == name)) && capabilities::supported(name)
+    }
+    pub(crate) fn has_cap(&self, name: &str) -> bool {
+        Self::has_declared(&self.requires, &self.optional, name)
+    }
+    pub(crate) const PLATFORM_CAPS: &[&str] = &[
+        "sound.play", "calendar.read", "spectrum.basic", "spectrum.detailed",
+        "spectrum.waveform", "media.progress", "layer.visibility", "media.cover",
+    ];
+    pub(crate) fn needs_platform_for(level: u32, req: &[String], opt: &[String]) -> bool {
+        level >= 11 || Self::PLATFORM_CAPS.iter().any(|c| Self::has_declared(req, opt, c))
+    }
+    pub(crate) fn needs_platform(&self) -> bool {
+        Self::needs_platform_for(self.api, &self.requires, &self.optional)
+    }
     fn may_open(&self, t: &str) -> bool {
         crate::live::may_open(&self.perms, t) && t.strip_prefix(":settings:").is_none_or(|id| id == self.id || self.may("run"))
     }
@@ -871,8 +899,14 @@ impl Plugin {
         if let Some(old) = out.iter_mut().find(|x| x.0 == self.id && x.1 == k) { old.2 = v; }
         else if out.len() < crate::live::QUEUE { out.push((self.id.clone(), k, v)); }
     }
-    /// 这个程序太旧，满足不了它
-    pub fn too_new(&self) -> bool { above(self.api) }
+    /// 这个程序太旧，满足不了插件的 api 或 requires 能力要求
+    pub fn too_new(&self) -> bool { above(self.api) || !capabilities::missing(&self.requires).is_empty() }
+    /// 不能运行的原因（区分 api 过高与缺少具名能力）
+    pub fn too_new_reason(&self) -> Option<String> {
+        if above(self.api) { return Some(t!("set.plugins.old").into()); }
+        let miss = capabilities::missing(&self.requires);
+        (!miss.is_empty()).then(|| t!("set.plugins.missing.cap", miss.join(", ")))
+    }
     /// 要叠成两行的上下两段；只有一段时是 None，照常一行
     pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
     pub fn dock_visible(&self, playing: bool) -> bool { self.on && (!self.cover || !self.cover_hide || playing) }
@@ -944,7 +978,7 @@ impl Plugin {
     }
     /// 有地方显示才运行：顶栏有「插件」模块，或者能上灵动岛
     /// 要看到多细：0 只有大块，1 每个图标、每一块，2 连名字
-    fn detail(&self) -> usize { if self.api < 8 { 0 } else if self.may("window") { 2 } else { 1 } }
+    fn detail(&self) -> usize { if self.api < 8 && !self.has_cap("dock.poke") { 0 } else if self.may("window") { 2 } else { 1 } }
     fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.ext.commands().next().is_some() || self.ext.background || self.has_dock() || self.search || self.may("layer") || self.shape.is_some() || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
     /// 离 wake 还有多少毫秒
     fn due(&self, now: u64) -> Option<u64> {
@@ -1411,8 +1445,8 @@ impl Host {
                 if n.ext.muted!=p.ext.muted {
                     self.live.event(&n.id,"soundPolicy",if n.ext.muted||self.quiet{"true"}else{"false"});
                 }
-                // 权限变化必须重建 JS 上下文；有效的待回写项仍按已更新的字段校验。
-                if p.perms!=n.perms { n.next=Some(Instant::now()); layout=true; }
+                // 权限或能力声明变化必须重建 JS 上下文；有效的待回写项仍按已更新的字段校验。
+                if p.perms!=n.perms || p.requires!=n.requires || p.optional!=n.optional { n.next=Some(Instant::now()); layout=true; }
                 n.field_opts.retain(|k, _| n.fields.iter().any(|f| f.key == *k && f.ctl == Ctl::Text));
                 let v = n.vals(sets);
                 self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
@@ -1564,7 +1598,7 @@ impl Host {
     }
     /// 新进程也要收到当前封面。若它先于 NOTE_MEDIA 读到了新封面，已有进程一起更新。
     pub fn push_cover(&mut self, new_id: Option<&str>) {
-        let eligible = |p: &Plugin| p.api >= 12 && p.on && !p.js.is_empty() && p.may("media") && p.may("layer");
+        let eligible = |p: &Plugin| (p.api >= 12 || p.has_cap("media.cover")) && p.on && !p.js.is_empty() && p.may("media") && p.may("layer");
         if !self.list.iter().any(|p| eligible(p) && self.live.has(&p.id)) {
             self.cover_rev = None;
             self.cover_msg.clear();
@@ -1697,8 +1731,8 @@ impl Host {
             // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
             let wake = !p.busy && p.due(now) == Some(0);
             let timed = p.next.is_some_and(|t| t <= due);
-            // 程序太旧：说明原因，不去运行它
-            if p.too_new() { p.next = None; p.err = t!("set.plugins.old").into(); continue; }
+            // 程序太旧或缺少必需能力：说明原因，不去运行它
+            if let Some(why) = p.too_new_reason() { p.next = None; p.err = why; continue; }
             // JS 插件自己管时间，这里只负责载入：启用、刷新、文件变了、子进程重启之后
             if !p.js.is_empty() {
                 if !timed && self.live.has(&p.id) { continue; }
@@ -2204,6 +2238,41 @@ mod tests {
         assert!(p("api=9999").too_new() && !p("name=旧的").too_new());
         // 只能是自己文件夹里的脚本
         for s in ["..\\a.js", "a/b.js", "C:a.js", ".js", "a.exe"] { assert_eq!(p(&format!("js={s}")).js, "", "{s}"); }
+    }
+    #[test]
+    fn capabilities_and_compat_fixtures() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for ver in 4..=12 {
+            let dir = root.join("tests/fixtures/api-compat").join(format!("api-{ver}"));
+            let src = std::fs::read_to_string(dir.join("plugin.ini")).unwrap();
+            let p = Plugin::parse(&format!("api-{ver}"), dir, src, &[]);
+            assert_eq!(p.api, ver, "api-{ver}");
+            assert!(!p.too_new(), "api-{ver} should load");
+            assert!(p.too_new_reason().is_none(), "api-{ver} reason");
+        }
+        let load = |dir: PathBuf, id: &str| {
+            let src = std::fs::read_to_string(dir.join("plugin.ini")).unwrap();
+            Plugin::parse(id, dir, src, &[])
+        };
+        let ok = load(root.join("tests/fixtures/api-compat/cap-ok"), "cap-ok");
+        assert_eq!(ok.requires, vec!["js.runtime", "spectrum.detailed"]);
+        assert_eq!(ok.optional, vec!["x-preview.demo"]);
+        assert!(!ok.too_new());
+        assert!(ok.load_msg(&[]).contains("\"caps\":["));
+
+        let miss = load(root.join("tests/fixtures/api-compat/cap-missing-req"), "cap-missing-req");
+        assert!(miss.too_new());
+        let why = miss.too_new_reason().expect("missing reason");
+        assert!(why.contains("x-future.missing"), "{why}");
+        assert_eq!(Plugin::parse("x", PathBuf::new(), "api=9999".into(), &[]).too_new_reason(), Some(t!("set.plugins.old").into()));
+
+        let opt = load(root.join("tests/fixtures/api-compat/cap-optional-missing"), "cap-optional-missing");
+        assert!(!opt.too_new());
+
+        let demo = load(root.join("examples/plugins/cap-demo"), "cap-demo");
+        assert_eq!(demo.api, 12);
+        assert_eq!(demo.requires, vec!["js.runtime"]);
+        assert!(!demo.too_new());
     }
     #[test]
     fn fields() {

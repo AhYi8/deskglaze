@@ -51,7 +51,13 @@ impl Plugin {
         self.ext.platform.get_or_insert_default()
     }
     fn watch_permission(&self, event: &str) -> Result<(), &'static str> {
-        if self.api < 12 && matches!(event, "spectrum.detail" | "media.progress" | "layer.visibility") {
+        let ok_event = match event {
+            "spectrum.detail" => self.api >= 12 || self.has_cap("spectrum.detailed") || self.has_cap("spectrum.waveform"),
+            "media.progress" => self.api >= 12 || self.has_cap("media.progress"),
+            "layer.visibility" => self.api >= 12 || self.has_cap("layer.visibility"),
+            _ => true,
+        };
+        if !ok_event {
             return Err("requires API 12");
         }
         if permission(event)?.is_some_and(|perm| !self.may(perm)) { return Err("permission denied"); }
@@ -605,6 +611,19 @@ mod tests {
         assert!(!p.watches("spectrum.detail"));
         p.ext.clear_live();
         assert!(p.spectrum_request().is_none());
+    }
+
+    #[test]
+    fn capability_declarations_enable_platform_without_api_number() {
+        let p = super::super::test_plugin(
+            "vis-cap",
+            "requires=js.runtime,layer.host,spectrum.detailed,canvas.commands\noptional=media.cover\njs=main.js\npermissions=spectrum,layer,media",
+        );
+        assert_eq!(p.api, 0);
+        assert!(p.needs_platform());
+        assert!(p.watch_permission("spectrum.detail").is_ok());
+        assert!(p.watch_permission("media.progress").is_err());
+        assert!(p.watch_permission("layer.visibility").is_err());
     }
 
     #[test]

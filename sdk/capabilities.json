@@ -1,0 +1,280 @@
+{
+  "schemaVersion": 1,
+  "frozenApi": 12,
+  "permissions": [
+    { "name": "net", "legacyApi": 0, "since": "0.2.2", "status": "stable" },
+    { "name": "run", "legacyApi": 0, "since": "0.2.2", "status": "stable" },
+    { "name": "window", "legacyApi": 0, "since": "0.2.2", "status": "stable" },
+    { "name": "media", "legacyApi": 0, "since": "0.2.2", "status": "stable" },
+    { "name": "layer", "legacyApi": 5, "since": "0.2.3", "status": "stable" },
+    { "name": "layout", "legacyApi": 5, "since": "0.2.3", "status": "stable" },
+    { "name": "ipc", "legacyApi": 7, "since": "0.2.5", "status": "stable" },
+    { "name": "bus", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "audio", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "clipboard", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "apps", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "files", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "wallpaper", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "island", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "notifications", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "manage", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "devices", "legacyApi": 10, "since": "0.2.7", "status": "stable" },
+    { "name": "sound", "legacyApi": 11, "since": "0.2.8", "status": "stable" },
+    { "name": "calendar", "legacyApi": 11, "since": "0.2.8", "status": "stable" },
+    { "name": "spectrum", "legacyApi": 11, "since": "0.2.8", "status": "stable" },
+    { "name": "waveform", "legacyApi": 12, "since": "0.3.0", "status": "stable" }
+  ],
+  "storeCapabilities": [
+    "js",
+    "run",
+    "external-open",
+    "control",
+    "replaces",
+    "search",
+    "theme",
+    "slot",
+    "icons"
+  ],
+  "capabilities": [
+    {
+      "name": "js.runtime",
+      "since": "0.2.2",
+      "legacyApi": 4,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Embedded QuickJS runtime with bar, menu, panel, and island APIs",
+      "fallback": "Provide static text or built-in variables in plugin.ini",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "theme.look",
+      "since": "0.2.2",
+      "legacyApi": 4,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Declarative look_* theme customization keys",
+      "fallback": "Omit look_* overrides on older hosts",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "control.widget",
+      "since": "0.2.2",
+      "legacyApi": 4,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Control Center widget tile, row, or button via control=",
+      "fallback": "Expose actions through the top bar menu or panel",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "replaces.module",
+      "since": "0.2.2",
+      "legacyApi": 4,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Replace built-in top bar modules via replaces=",
+      "fallback": "Render as a normal top bar plugin item",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "search.provider",
+      "since": "0.2.2",
+      "legacyApi": 4,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Contribute launcher search results via search=1",
+      "fallback": "Provide an interactive panel for manual lookup",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "layer.host",
+      "since": "0.2.3",
+      "legacyApi": 5,
+      "status": "stable",
+      "permissions": ["layer"],
+      "summary": "Desktop and top-level canvas layers via desk.layer",
+      "fallback": "Render compact status in the bar, island, or panel",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "layout.metrics",
+      "since": "0.2.3",
+      "legacyApi": 5,
+      "status": "stable",
+      "permissions": ["layout"],
+      "summary": "Screen, Dock, and top bar geometry in space events",
+      "fallback": "Use default centered or fixed relative placement",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "icons.pack",
+      "since": "0.2.4",
+      "legacyApi": 6,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Declarative icon packs via icons=, icon_app=, and icon_sys=",
+      "fallback": "Use built-in glyphs or bundled plugin icons",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "slot.tray-child",
+      "since": "0.2.4",
+      "legacyApi": 6,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Declarative native tray child window slot via slot=tray_child",
+      "fallback": "Provide a top bar text or panel plugin without native window embedding",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "ipc.bridge",
+      "since": "0.2.5",
+      "legacyApi": 7,
+      "status": "stable",
+      "permissions": ["ipc"],
+      "summary": "Local named pipe and WM_COPYDATA bridge plus peer hints",
+      "fallback": "Operate standalone without external IPC",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "dock.poke",
+      "since": "0.2.6",
+      "legacyApi": 8,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Dock item and bar part rectangles plus desk.dock.poke animation",
+      "fallback": "Skip Dock icon bounce interactions",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "layer.material",
+      "since": "0.2.7",
+      "legacyApi": 9,
+      "status": "stable",
+      "permissions": ["layer"],
+      "summary": "Per-layer material, tint opacity, blur, and #RRGGBBAA canvas colors",
+      "fallback": "Use opaque or hex #RRGGBB layer fills",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "island.provider",
+      "since": "0.2.7",
+      "legacyApi": 10,
+      "status": "stable",
+      "permissions": ["island"],
+      "summary": "Declarative Dynamic Island host via provides=island-host",
+      "fallback": "Publish activities to the active island host",
+      "docs": "docs/island-provider.md"
+    },
+    {
+      "name": "commands.register",
+      "since": "0.2.7",
+      "legacyApi": 10,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Plugin command registration via desk.commands.register",
+      "fallback": "Expose triggers as menu or panel buttons",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "bus.service",
+      "since": "0.2.7",
+      "legacyApi": 10,
+      "status": "stable",
+      "permissions": ["bus"],
+      "summary": "Cross-plugin events and versioned RPC services via desk.plugins",
+      "fallback": "Run locally without cross-plugin discovery",
+      "docs": "docs/capabilities.md"
+    },
+    {
+      "name": "sound.play",
+      "since": "0.2.8",
+      "legacyApi": 11,
+      "status": "stable",
+      "permissions": ["sound"],
+      "summary": "Bundled WAV/MP3/OGG playback and speech synthesis",
+      "fallback": "Notify silently without audio playback",
+      "docs": "docs/plugin-api-11.md"
+    },
+    {
+      "name": "calendar.read",
+      "since": "0.2.8",
+      "legacyApi": 11,
+      "status": "stable",
+      "permissions": ["calendar"],
+      "summary": "Read local calendar events via desk.calendar.events",
+      "fallback": "Hide calendar rows or show a manual reminder",
+      "docs": "docs/plugin-api-11.md"
+    },
+    {
+      "name": "spectrum.basic",
+      "since": "0.2.8",
+      "legacyApi": 11,
+      "status": "stable",
+      "permissions": ["spectrum"],
+      "summary": "Legacy 5-band audio spectrum callback desk.media.onSpectrum(fn)",
+      "fallback": "Fall back to a static or idle bar animation",
+      "docs": "docs/plugin-api-11.md"
+    },
+    {
+      "name": "layer.visibility",
+      "since": "0.3.0",
+      "legacyApi": 12,
+      "status": "stable",
+      "permissions": ["layer"],
+      "summary": "Occlusion, display power, fullscreen, and removal events for layers",
+      "fallback": "Assume visible or throttle using space events",
+      "docs": "docs/plugin-api-12.md"
+    },
+    {
+      "name": "media.progress",
+      "since": "0.3.0",
+      "legacyApi": 12,
+      "status": "stable",
+      "permissions": ["media"],
+      "summary": "1 Hz playback progress snapshot subscription via desk.media.onProgress",
+      "fallback": "Poll desk.media.get() on a conservative timer",
+      "docs": "docs/plugin-api-12.md"
+    },
+    {
+      "name": "media.cover",
+      "since": "0.3.0",
+      "legacyApi": 12,
+      "status": "stable",
+      "permissions": ["media", "layer"],
+      "summary": "Native album artwork cover canvas draw command and cover metadata",
+      "fallback": "Draw a themed placeholder icon instead of cover art",
+      "docs": "docs/plugin-api-12.md"
+    },
+    {
+      "name": "spectrum.detailed",
+      "since": "0.3.0",
+      "legacyApi": 12,
+      "status": "stable",
+      "permissions": ["spectrum"],
+      "summary": "On-demand 4096-point RFFT spectrum (8-256 bands, up to 60 fps)",
+      "fallback": "Use legacy 5-band spectrum.basic or static visuals",
+      "docs": "docs/plugin-api-12.md"
+    },
+    {
+      "name": "spectrum.waveform",
+      "since": "0.3.0",
+      "legacyApi": 12,
+      "status": "stable",
+      "permissions": ["spectrum", "waveform"],
+      "summary": "128-point audio waveform samples alongside detailed spectrum",
+      "fallback": "Keep wave disabled and render frequency bands only",
+      "docs": "docs/plugin-api-12.md"
+    },
+    {
+      "name": "canvas.commands",
+      "since": "0.3.0",
+      "legacyApi": 12,
+      "status": "stable",
+      "permissions": [],
+      "summary": "Extended canvas gradients, glow, rrect, curve, bars, rbars, mgrid, and curveu",
+      "fallback": "Use basic rect, circle, and line canvas commands",
+      "docs": "docs/plugin-api-12.md"
+    }
+  ]
+}
