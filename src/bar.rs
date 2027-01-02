@@ -338,6 +338,22 @@ fn balance(l: &mut Vec<Piece>, r: &mut [Piece], [left, _, right]: [f32; 3], lega
     }
 }
 
+/// 计算未测量宽度（p.w=0）的 D::Slot 向右可借用的空闲右边界，避免左侧独放插槽时 slot_right=0 死锁。
+fn slot_room_right(zones: &[Vec<Piece>; 3], pos: &[(f32, usize, usize); 3], at: usize, bar_right: f32) -> f32 {
+    let mut off = 0;
+    for (z, &(_, from, to)) in pos.iter().enumerate() {
+        let len = to - from;
+        if at < off + len {
+            let idx = at - off;
+            let after: f32 = zones[z][from + idx + 1..to].iter().map(|p| p.w).sum();
+            let next = pos[z + 1..].iter().find(|&&(_, f, t)| t > f).map_or(bar_right, |&(sx, _, _)| sx);
+            return next - after;
+        }
+        off += len;
+    }
+    bar_right
+}
+
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
 fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
     let total = x1 - x0;
@@ -939,7 +955,17 @@ impl App {
                     let _born = Sheer::on(g, r, born[at]);
                     if let Some(k) = b.carry.as_ref().filter(|_| last) { g.lifted(R::new(x + 1.0, y + 2.5, p.w - 2.0, bh - 5.0), if c.bar_pill == 2 { bh / 2.0 - 2.5 } else { 6.0f32.max(rad - 2.5) }, k.lift()); }
                     match &p.d {
-                        D::Slot => { slot_right = Some(self.screen.left + ((x + p.w) * s).round() as i32); continue; }
+                        D::Slot => {
+                            let right = if p.w > 0.0 {
+                                x + p.w
+                            } else {
+                                // 未测得宽度时（如左侧仅放 @argus 且 total_w=0），允许借用本区右侧空闲间隙完成首次测量，
+                                // 避免 slot_right=x 导致 room_left 极小而永久死锁。
+                                slot_room_right(&zones, &pos, at, plate.x + plate.w - pad).max(x)
+                            };
+                            slot_right = Some(self.screen.left + (right * s).round() as i32);
+                            continue;
+                        }
                         D::Gap | D::Line | D::TraySpace => continue,
                         D::Logo => match &pics[0] { Some(b) => { let n = bh.min(22.0) - 2.0; g.image(b, R::new(x + 18.0 - n / 2.0, mid - n / 2.0, n, n), 1.0) } None => logo(g, c.logo, x + 18.0, mid, fg, 1.0) },
                         D::User => {
@@ -2141,6 +2167,23 @@ mod tests {
         let mut r = vec![Piece { w: 240.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
         balance(&mut l, &mut r, [400., 200., 400.], |_| true);
         assert_eq!(r[0].w.round() as i32, 240);
+    }
+    #[test]
+    fn slot_room_right_unmeasured() {
+        let p = |w: f32, hit: Hit| Piece { w, hit, d: D::Gap };
+        let slot = || Piece { w: 0.0, hit: Hit::Gap, d: D::Slot };
+        // 左侧独放 @argus 且尚未测得宽度：借用中间区左边界，避免 slot_right=x 死锁
+        let zones = [vec![slot()], vec![p(200.0, Hit::Clock)], vec![p(180.0, Hit::Clock)]];
+        let pos = [(4.0, 0, 1), (500.0, 0, 1), (1000.0, 0, 1)];
+        assert_eq!(super::slot_room_right(&zones, &pos, 0, 1200.0), 500.0);
+        // 中间区为空时借用右侧区左边界
+        let zones_no_mid = [vec![p(36.0, Hit::Logo), slot()], vec![], vec![p(180.0, Hit::Clock)]];
+        let pos_no_mid = [(4.0, 0, 2), (500.0, 0, 0), (1000.0, 0, 1)];
+        assert_eq!(super::slot_room_right(&zones_no_mid, &pos_no_mid, 1, 1200.0), 1000.0);
+        // 左侧插槽后还有模块时扣除后续模块宽度
+        let zones_after = [vec![slot(), p(80.0, Hit::App)], vec![p(200.0, Hit::Clock)], vec![]];
+        let pos_after = [(4.0, 0, 2), (500.0, 0, 1), (1200.0, 0, 0)];
+        assert_eq!(super::slot_room_right(&zones_after, &pos_after, 0, 1200.0), 420.0);
     }
     #[test]
     fn menu_text() {
