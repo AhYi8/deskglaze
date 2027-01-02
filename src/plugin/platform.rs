@@ -627,6 +627,16 @@ mod tests {
     }
 
     #[test]
+    fn bus_service_enables_platform_without_api_number() {
+        let p = super::super::test_plugin(
+            "bus-cap",
+            "requires=bus.service\njs=main.js\npermissions=bus",
+        );
+        assert_eq!(p.api, 0);
+        assert!(p.needs_platform());
+    }
+
+    #[test]
     fn spectrum_scalars_match_three_decimal_wire_format() {
         let frame = crate::beat::Spectrum {
             bands: vec![0.0625; 8], wave: vec![-0.0625],

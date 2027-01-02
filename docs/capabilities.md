@@ -14,7 +14,7 @@ optional=spectrum.detailed,x-preview.demo
 permissions=spectrum
 ```
 
-在 JS 插件中用 `desk.capabilities.has(name)` 做特性检测（与 `desk.permissions.includes(perm)` 正交，前者检测宿主能力，后者检测用户授权）。完整示例见 [examples/plugins/cap-demo](../examples/plugins/cap-demo)。
+在 JS 插件中用 `desk.capabilities.has(name)` 做特性检测（与 `desk.permissions.includes(perm)` 正交，前者检测宿主能力，后者检测用户授权）。注意：`has()` 仅反映宿主是否支持该能力；若插件清单的 `api < 12`，调用受 `platform.js` 门控的能力（`spectrum.detailed`、`spectrum.waveform`、`media.progress`、`layer.visibility`）前还必须在 `requires=` 或 `optional=` 中显式声明。完整示例见 [examples/plugins/cap-demo](../examples/plugins/cap-demo)。
 
 准入门槛、命名生命周期、防能力暴增原则与存量插件策略见 [具名能力管理规范](./capability-governance.md)。
 
@@ -36,7 +36,7 @@ permissions=spectrum
 | `icons.pack` | 0.2.4 | 6 | stable | — | Declarative icon packs via icons=, icon_app=, and icon_sys= | Use built-in glyphs or bundled plugin icons |
 | `slot.tray-child` | 0.2.4 | 6 | stable | — | Declarative native tray child window slot via slot=tray_child | Provide a top bar text or panel plugin without native window embedding |
 | `ipc.bridge` | 0.2.5 | 7 | stable | `ipc` | Local named pipe and WM_COPYDATA bridge plus peer hints | Operate standalone without external IPC |
-| `dock.poke` | 0.2.6 | 8 | stable | — | Dock item and bar part rectangles plus desk.dock.poke animation | Skip Dock icon bounce interactions |
+| `dock.poke` | 0.2.6 | 8 | stable | `layer` | Dock item and bar part rectangles plus desk.dock.poke animation | Skip Dock icon bounce interactions |
 | `layer.material` | 0.2.7 | 9 | stable | `layer` | Per-layer material, tint opacity, blur, and #RRGGBBAA canvas colors | Use opaque or hex #RRGGBB layer fills |
 | `island.provider` | 0.2.7 | 10 | stable | `island` | Declarative Dynamic Island host via provides=island-host | Publish activities to the active island host |
 | `commands.register` | 0.2.7 | 10 | stable | — | Plugin command registration via desk.commands.register | Expose triggers as menu or panel buttons |

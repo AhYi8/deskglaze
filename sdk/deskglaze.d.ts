@@ -91,6 +91,7 @@ type DGEventMap = {
 };
 declare const desk: {
   id:string;instance:string;lang:string;dark:boolean;api:number;settings:Record<string,string>;permissions:readonly DGPermission[];
+  /** Host-supported capabilities (orthogonal to permissions). For plugins with api < 12, capabilities gated by platform.js (spectrum.detailed, spectrum.waveform, media.progress, layer.visibility) must also be declared in requires= or optional=. */
   capabilities:{has(name:DGCapability|(string&{})):boolean;list():readonly string[]};
   on<K extends keyof DGEventMap>(event:K,fn:(e:DGEventMap[K])=>unknown):()=>void;
   on(event:'spectrum',options:DGSpectrumOptions,fn:(frame:DGSpectrumFrame)=>unknown):()=>void;

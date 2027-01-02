@@ -31,7 +31,7 @@ pub const CAPS: &[CapDef] = &[
     CapDef { name: "icons.pack", since: "0.2.4", legacy_api: 6, status: CapStatus::Stable, perms: &[] },
     CapDef { name: "slot.tray-child", since: "0.2.4", legacy_api: 6, status: CapStatus::Stable, perms: &[] },
     CapDef { name: "ipc.bridge", since: "0.2.5", legacy_api: 7, status: CapStatus::Stable, perms: &["ipc"] },
-    CapDef { name: "dock.poke", since: "0.2.6", legacy_api: 8, status: CapStatus::Stable, perms: &[] },
+    CapDef { name: "dock.poke", since: "0.2.6", legacy_api: 8, status: CapStatus::Stable, perms: &["layer"] },
     CapDef { name: "layer.material", since: "0.2.7", legacy_api: 9, status: CapStatus::Stable, perms: &["layer"] },
     CapDef { name: "island.provider", since: "0.2.7", legacy_api: 10, status: CapStatus::Stable, perms: &["island"] },
     CapDef { name: "commands.register", since: "0.2.7", legacy_api: 10, status: CapStatus::Stable, perms: &[] },

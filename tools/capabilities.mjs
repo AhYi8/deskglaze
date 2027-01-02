@@ -205,7 +205,7 @@ optional=spectrum.detailed,x-preview.demo
 permissions=spectrum
 \`\`\`
 
-在 JS 插件中用 \`desk.capabilities.has(name)\` 做特性检测（与 \`desk.permissions.includes(perm)\` 正交，前者检测宿主能力，后者检测用户授权）。完整示例见 [examples/plugins/cap-demo](../examples/plugins/cap-demo)。
+在 JS 插件中用 \`desk.capabilities.has(name)\` 做特性检测（与 \`desk.permissions.includes(perm)\` 正交，前者检测宿主能力，后者检测用户授权）。注意：\`has()\` 仅反映宿主是否支持该能力；若插件清单的 \`api < ${reg.frozenApi}\`，调用受 \`platform.js\` 门控的能力（\`spectrum.detailed\`、\`spectrum.waveform\`、\`media.progress\`、\`layer.visibility\`）前还必须在 \`requires=\` 或 \`optional=\` 中显式声明。完整示例见 [examples/plugins/cap-demo](../examples/plugins/cap-demo)。
 
 准入门槛、命名生命周期、防能力暴增原则与存量插件策略见 [具名能力管理规范](./capability-governance.md)。
 

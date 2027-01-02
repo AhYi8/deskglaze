@@ -767,7 +767,7 @@ impl Plugin {
     pub fn is_slot(&self) -> bool { self.slot == SlotKind::TrayChild }
     /// 是否为有效的可托管插槽声明
     pub fn slot_spec(&self) -> Option<SlotSpec> {
-        (self.on && self.slot == SlotKind::TrayChild && !self.slot_class.is_empty()).then(|| SlotSpec {
+        (!self.too_new() && self.on && self.slot == SlotKind::TrayChild && !self.slot_class.is_empty()).then(|| SlotSpec {
             id: self.id.clone(), class: self.slot_class.clone(), title: self.slot_title.clone(), classic: self.slot_classic, max_w: self.slot_max, seek: self.slot_seek,
         })
     }
@@ -809,7 +809,7 @@ impl Plugin {
         Self::has_declared(&self.requires, &self.optional, name)
     }
     pub(crate) const PLATFORM_CAPS: &[&str] = &[
-        "sound.play", "calendar.read", "spectrum.basic", "spectrum.detailed",
+        "bus.service", "sound.play", "calendar.read", "spectrum.basic", "spectrum.detailed",
         "spectrum.waveform", "media.progress", "layer.visibility", "media.cover",
     ];
     pub(crate) fn needs_platform_for(level: u32, req: &[String], opt: &[String]) -> bool {
@@ -1542,7 +1542,7 @@ impl Host {
     /// 当前所有启用的有效托盘子窗口插槽声明（按插件 ID 排序）
     pub fn slots(&self) -> Vec<SlotSpec> { self.list.iter().filter_map(Plugin::slot_spec).collect() }
     /// 是否存在任意启用的有效托盘子窗口插槽（无分配）
-    pub fn has_slots(&self) -> bool { self.list.iter().any(|p| p.on && p.slot == SlotKind::TrayChild && !p.slot_class.is_empty()) }
+    pub fn has_slots(&self) -> bool { self.list.iter().any(|p| !p.too_new() && p.on && p.slot == SlotKind::TrayChild && !p.slot_class.is_empty()) }
     /// (需要媒体信息, 需要歌词, 允许联网查歌词)
     pub fn media_needs(&self) -> (bool, bool, bool) {
         let provider = self.isle().map(|p| p.id.as_str());
@@ -2249,7 +2249,19 @@ mod tests {
             assert_eq!(p.api, ver, "api-{ver}");
             assert!(!p.too_new(), "api-{ver} should load");
             assert!(p.too_new_reason().is_none(), "api-{ver} reason");
+            if ver == 6 {
+                assert!(!p.art.sys.is_empty(), "api-6 should parse valid system icon mapping");
+            }
         }
+        let slot_ok = Plugin { on: true, ..Plugin::parse("slot-ok", PathBuf::new(), "slot=tray_child\nslot_class=TestWnd\nrun=app.exe".into(), &[]) };
+        let slot_miss = Plugin { on: true, ..Plugin::parse("slot-miss", PathBuf::new(), "slot=tray_child\nslot_class=TestWnd\nrun=app.exe\nrequires=x-future.missing".into(), &[]) };
+        assert!(slot_ok.slot_spec().is_some());
+        assert!(slot_miss.too_new() && slot_miss.slot_spec().is_none());
+        let mut slot_host = Host::default();
+        slot_host.list.push(slot_miss);
+        assert!(!slot_host.has_slots() && slot_host.slots().is_empty());
+        slot_host.list.push(slot_ok);
+        assert!(slot_host.has_slots() && slot_host.slots().len() == 1);
         let load = |dir: PathBuf, id: &str| {
             let src = std::fs::read_to_string(dir.join("plugin.ini")).unwrap();
             Plugin::parse(id, dir, src, &[])

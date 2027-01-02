@@ -141,7 +141,7 @@
       "since": "0.2.6",
       "legacyApi": 8,
       "status": "stable",
-      "permissions": [],
+      "permissions": ["layer"],
       "summary": "Dock item and bar part rectangles plus desk.dock.poke animation",
       "fallback": "Skip Dock icon bounce interactions",
       "docs": "docs/capabilities.md"

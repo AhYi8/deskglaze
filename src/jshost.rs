@@ -3082,5 +3082,16 @@ mod tests {
         let raw = format!("{{\"t\":\"load\",\"id\":\"wire\",{}}}", p.load_msg(&[]));
         let wire_out = t.send(&raw);
         assert!(wire_out.contains("ok:zero:function:true"), "{wire_out}");
+
+        // 仅声明 requires=bus.service 且 api=0 时，应加载 platform.js 以支持版本化 RPC 服务注册
+        let bus_src = "const rel = desk.plugins.expose('svc', ['caller'], () => 1, 2); desk.sub('ok:bus:' + (typeof rel === 'function') + ':' + (typeof rel?.ready?.then === 'function'));";
+        std::fs::write(t.dir.join("bus.js"), bus_src).unwrap();
+        let bus_msg = serde_json::json!({
+            "t": "load", "id": "bus-svc", "dir": t.dir, "file": "bus.js",
+            "data": t.dir.join("data"), "lang": "zh", "perms": ["bus"],
+            "caps": caps, "req": ["bus.service"], "opt": [], "level": 0, "api": 12
+        });
+        let bus_out = t.send(&bus_msg.to_string());
+        assert!(bus_out.contains("ok:bus:true:true"), "{bus_out}");
     }
 }
