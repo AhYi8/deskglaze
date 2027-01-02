@@ -207,6 +207,8 @@ permissions=spectrum
 
 在 JS 插件中用 \`desk.capabilities.has(name)\` 做特性检测（与 \`desk.permissions.includes(perm)\` 正交，前者检测宿主能力，后者检测用户授权）。完整示例见 [examples/plugins/cap-demo](../examples/plugins/cap-demo)。
 
+准入门槛、命名生命周期、防能力暴增原则与存量插件策略见 [具名能力管理规范](./capability-governance.md)。
+
 - **实验能力**（\`x-\` 前缀）：不承诺兼容，默认不计入宿主稳定支持集合，推荐写在 \`optional=\` 中。
 - **弃用能力**（\`deprecated\`）：缓冲期内宿主仍视为支持，校验器仅提示警告。
 - **旧客户端兼容**：商店构建 \`index-v2.json\` 时会根据 \`requires=\` 中各能力的最大 \`since\` 自动推导 \`minApp\`，避免旧客户端装到无法运行的新版本。
